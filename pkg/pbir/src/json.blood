@@ -51,6 +51,33 @@ priv fn loose_text(object: std.json.DocNode, key: str) -> str {
     node.as_str() ?? ""
 }
 
+/// The text of a string or line-array property, or an empty string for any other value.
+priv fn loose_text_lines(object: std.json.DocNode, key: str) -> str {
+    let .Some(node) = property(object, key) else { return "" }
+    if node.as_str() is .Some(text) { return text }
+    if !node.is_array() { return "" }
+
+    let text = ""
+    let count: u64 = 0
+    let lines = node.elems()
+    while lines.next(node) is .Some(entry) {
+        if entry.as_str() is .Some(line) {
+            if count > 0 { text.push("\n") }
+            text.push(line)
+            count += 1
+        }
+    }
+    text
+}
+
+/// The first non-empty string in a list, or an empty string when every entry is empty.
+priv fn first_non_empty(candidates: [str]) -> str {
+    for candidate in candidates {
+        if !candidate.is_empty() { return candidate.clone() }
+    }
+    ""
+}
+
 priv fn text_or(object: std.json.DocNode, key: str, fallback: str, path: str) -> str fails { Error } {
     let .Some(node) = property(object, key) else { return fallback.clone() }
     let .Some(value) = node.as_str() else { fail property_error(.WrongType, key, path) }

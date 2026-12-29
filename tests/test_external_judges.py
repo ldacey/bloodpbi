@@ -715,7 +715,10 @@ def test_catalog_holds_the_fixture(artifact_paths: dict[str, Path], library: Blo
         for row in tables["storage_footprints"]
         if row["column_name"] == "Order Comment"
     ] == [(UNUSED_COLUMN_STORAGE.distinct_count, 5 * 1024 * 1024)]
-    assert [(row["visual_id"], row["height"]) for row in tables["visuals"]] == [("v1", 320.5), ("v2", 120.0)]
+    assert [(row["visual_id"], row["height"], row["z"]) for row in tables["visuals"]] == [
+        ("v1", 320.5, 0.0),
+        ("v2", 120.0, 1.0),
+    ]
 
 
 def test_duckdb_queries_exported_files(
@@ -1115,3 +1118,167 @@ def test_dataflow_gen2_folder_and_standalone_pq_extract_queries(
         "Staging Orders",
         "Sales",
     ]
+
+
+def test_report_extensions_visual_calculations_and_z_order_end_to_end(
+    command_line_path: Path, library: BloodPbiLibrary, tmp_path: Path
+) -> None:
+    """PBIR and legacy reports expose visual z coordinates, extension measures and visual calculations.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    extension_payload = {
+        "name": "extension",
+        "entities": [
+            {
+                "name": "Sales",
+                "measures": [
+                    {
+                        "name": "Total Sales",
+                        "expression": "0",
+                        "dataType": "Double",
+                    },
+                    {
+                        "name": "Report Net Margin",
+                        "expression": "SUM(Sales[Net Amount]) * 0.25",
+                        "formatString": "#,0.00",
+                        "dataType": "Decimal",
+                    },
+                ],
+            }
+        ],
+    }
+
+    pbip_files = dict(fixture_builders.build_pbip_files(has_broken_visual=False))
+    pbip_files["Sales.Report/definition/reportExtensions.json"] = json.dumps(extension_payload).encode("utf-8")
+    pbip_card = {
+        "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.1.0/schema.json",
+        "name": "v2",
+        "position": {"x": 640, "y": 40, "z": 2500, "width": 200, "height": 120, "tabOrder": 1},
+        "visual": {
+            "visualType": "tableEx",
+            "query": {
+                "queryState": {
+                    "Values": {
+                        "projections": [
+                            {
+                                "field": {
+                                    "Measure": {
+                                        "Expression": {"SourceRef": {"Entity": "Sales"}},
+                                        "Property": "Report Net Margin",
+                                    }
+                                },
+                                "queryRef": "Sales.Report Net Margin",
+                            },
+                            {
+                                "field": {
+                                    "NativeVisualCalculation": {
+                                        "Language": "dax",
+                                        "Expression": "RUNNINGSUM([Report Net Margin])",
+                                        "Name": "Running Margin",
+                                    }
+                                },
+                                "queryRef": "Sales.Running Margin",
+                            },
+                        ]
+                    }
+                }
+            },
+        },
+    }
+    pbip_files["Sales.Report/definition/pages/Page1/visuals/v2/visual.json"] = json.dumps(pbip_card).encode("utf-8")
+
+    pbip_dir = tmp_path / "pbip"
+    for relative_path, content in pbip_files.items():
+        target = pbip_dir / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    pbip_path = pbip_dir / "Sales.pbip"
+
+    legacy_layout = fixture_builders.build_layout(has_broken_visual=False)
+    legacy_config = json.loads(legacy_layout["config"])
+    legacy_config["modelExtensions"] = [extension_payload]
+    legacy_layout["config"] = fixture_builders.encode_json(legacy_config)
+    legacy_card_container = legacy_layout["sections"][0]["visualContainers"][1]
+    legacy_card_container["z"] = 2500
+    legacy_card_config = json.loads(legacy_card_container["config"])
+    legacy_card_config["layouts"][0]["position"]["z"] = 2500
+    legacy_card_config["singleVisual"]["projections"] = {
+        "Values": [
+            {"queryRef": "Sales.Report Net Margin"},
+            {"queryRef": "Sales.Running Margin"},
+        ]
+    }
+    legacy_card_config["singleVisual"]["prototypeQuery"] = {
+        "Version": 2,
+        "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+        "Select": [
+            {
+                "Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Report Net Margin"},
+                "Name": "Sales.Report Net Margin",
+            },
+            {
+                "NativeVisualCalculation": {
+                    "Language": "dax",
+                    "Expression": "RUNNINGSUM([Report Net Margin])",
+                    "Name": "Running Margin",
+                },
+                "Name": "Sales.Running Margin",
+            },
+        ],
+    }
+    legacy_card_container["config"] = fixture_builders.encode_json(legacy_card_config)
+    legacy_parts = fixture_builders.build_package_parts(has_broken_visual=False) | {
+        "Report/Layout": fixture_builders.encode_json(legacy_layout).encode("utf-16-le"),
+        "DataModelSchema": json.dumps(fixture_builders.build_database_definition()).encode("utf-16-le"),
+    }
+    pbit_path = tmp_path / "Sales.pbit"
+    pbit_path.write_bytes(fixture_builders.build_archive(legacy_parts))
+
+    for source_path in (pbip_path, pbit_path):
+        inspected = read_program_json(command_line_path, "inspect", source_path)
+        expected = inspect_artifact(library, source_path)
+        for part in ("kind", "name", "semantic_model", "report", "mashup", "storage", "diagnostics"):
+            assert inspected[part] == expected[part]
+
+        visuals = inspected["report"]["pages"][0]["visuals"]
+        assert [(visual["id"], visual["z"]) for visual in visuals] == [("v1", 0.0), ("v2", 2500.0)]
+        assert visuals[1]["calculations"] == [
+            {"name": "Running Margin", "expression": "RUNNINGSUM([Report Net Margin])"}
+        ]
+        assert [(item["table"], item["name"]) for item in inspected["report"]["extension_measures"]] == [
+            ("Sales", "Total Sales"),
+            ("Sales", "Report Net Margin"),
+        ]
+
+        audit = read_program_json(command_line_path, "audit", source_path)
+        assert [finding for finding in audit["findings"] if finding["rule_id"] == "broken-visual-ref"] == []
+
+        expressions = extract_expressions(library, source_path)
+        extension_rows = [row for row in expressions if row["name"] == "Report Net Margin"]
+        calculation_rows = [row for row in expressions if row["kind"] == "visualCalculation"]
+        assert len(extension_rows) == 1
+        assert extension_rows[0]["path"] == "report/extensions/tables/Sales/measures/Report Net Margin"
+        assert calculation_rows == [
+            {
+                "id": calculation_rows[0]["id"],
+                "source_lang": "dax",
+                "mode": "expr",
+                "kind": "visualCalculation",
+                "table": "",
+                "name": "Running Margin",
+                "path": "report/pages/Page1/visuals/v2/calculations/Running Margin",
+                "expression": "RUNNINGSUM([Report Net Margin])",
+                "text": "RUNNINGSUM([Report Net Margin])",
+            }
+        ]
+
+        catalog_streams = export_catalog(library, source_path, "ipc")
+        visual_rows = read_ipc(catalog_streams["visuals"]).to_pylist()
+        measure_rows = read_ipc(catalog_streams["measures"]).to_pylist()
+        assert [(row["visual_id"], row["z"]) for row in visual_rows] == [("v1", 0.0), ("v2", 2500.0)]
+        assert [row["measure_name"] for row in measure_rows].count("Total Sales") == 1
+        assert "Report Net Margin" in [row["measure_name"] for row in measure_rows]

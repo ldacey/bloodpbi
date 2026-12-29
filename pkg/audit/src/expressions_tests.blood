@@ -92,3 +92,53 @@ test "objects that share a name get numbered identifiers" {
     let extracted = extract_expressions(bloodpbi.model.Artifact { kind: .Bim, semantic_model: .Some(model) })
     assert extracted[1].id == "${extracted[0].id}-2"
 }
+
+test "extract_expressions includes report extension measures and visual calculations" {
+    let artifact = expression_artifact()
+    artifact.report = .Some(bloodpbi.model.Report {
+        extension_measures: [
+            bloodpbi.model.ReportMeasure {
+                table: "sales"
+                measure: bloodpbi.model.Measure { name: "TOTAL", expression: "DUPLICATE()" }
+            },
+            bloodpbi.model.ReportMeasure {
+                table: "Sales"
+                measure: bloodpbi.model.Measure { name: "Blank Ext", expression: "  " }
+            },
+            bloodpbi.model.ReportMeasure {
+                table: "Sales"
+                measure: bloodpbi.model.Measure { name: "Report Net", expression: "[Total] * 0.9" }
+            },
+        ]
+        pages: [bloodpbi.model.ReportPage {
+            id: "p1"
+            visuals: [
+                bloodpbi.model.Visual {
+                    id: "v1"
+                    calculations: [
+                        bloodpbi.model.VisualCalculation { name: "Running Total", expression: "RUNNINGSUM([Total])" },
+                        bloodpbi.model.VisualCalculation { name: "Empty", expression: " \t " },
+                    ]
+                },
+                bloodpbi.model.Visual {
+                    id: "v2"
+                    calculations: [
+                        bloodpbi.model.VisualCalculation { name: "Running Total", expression: "RUNNINGSUM([Report Net])" },
+                    ]
+                },
+            ]
+        }]
+    })
+    let extracted = extract_expressions(artifact)
+    let tail = extracted.slice(extracted.len() - 3, extracted.len())
+    assert [
+        "${item.source_lang} ${item.mode} ${item.kind} ${item.table} ${item.name} ${item.path}" for item in tail
+    ] == [
+        "dax expr measure Sales Report Net report/extensions/tables/Sales/measures/Report Net",
+        "dax expr visualCalculation  Running Total report/pages/p1/visuals/v1/calculations/Running Total",
+        "dax expr visualCalculation  Running Total report/pages/p1/visuals/v2/calculations/Running Total",
+    ]
+    assert tail[0].expression == "[Total] * 0.9"
+    assert tail[1].expression == "RUNNINGSUM([Total])"
+    assert tail[2].id == "${tail[1].id}-2"
+}

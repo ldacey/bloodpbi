@@ -46,6 +46,9 @@ pub fn parse_pbir(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.Report 
     read_identity(files, parts, root, mut report)?
     let list = new_ref_list()
     read_report_part(files[parts[report_part].index].bytes, path, mut report, mut list)?
+    if find_exact(parts, "${root}definition/reportExtensions.json") is .Some(index) {
+        read_report_extensions(files[parts[index].index].bytes, parts[index].path, mut report)?
+    }
     report.pages = read_pages(files, parts, root)?
     let bookmarks_root = bloodpbi.model.to_ascii_lower("${root}definition/bookmarks/")
     for part in parts {
@@ -135,6 +138,15 @@ priv fn add_filter_config(
 ) fails { Error } {
     let .Some(config) = property(root, "filterConfig") else { return }
     add_filters(mut list, property(config, "filters"), join_path(path, "filterConfig.filters"), origin)?
+}
+
+priv fn read_report_extensions(bytes: [u8], file_path: str, mut report: bloodpbi.model.Report) fails { Error } {
+    let path = "$file_path#"
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, path, mut document)?
+    let root = document.root()
+    require_object(root, path)?
+    read_extension_entities(root, mut report.extension_measures)
 }
 
 priv fn read_bookmark(bytes: [u8], file_path: str, mut list: RefList) fails { Error } {
@@ -265,6 +277,7 @@ priv fn read_visual(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.
     }
     add_filter_config(mut list, root, path, .VisualFilter)?
     visual.field_refs = finish_refs(list, path)?
+    visual.calculations = list.calculations
     visual
 }
 
@@ -303,9 +316,19 @@ priv fn add_state_projection(
     mut list: RefList,
 ) {
     let query_ref = loose_text(entry, "queryRef")
+    let fallback_name = first_non_empty([
+        loose_text(entry, "displayName"),
+        loose_text(entry, "nativeQueryRef"),
+        query_ref.clone(),
+    ])
     let fields: Vec<Field> = []
-    if property(entry, "field") is .Some(field) { collect_fields(field, mut names, mut fields) }
-    if fields.is_empty() && !query_ref.is_empty() { fields.push(field_of_query_ref(query_ref)) }
+    let has_calculation = if property(entry, "field") is .Some(field) {
+        collect_fields(field, fallback_name, mut names, mut fields)
+    } else {
+        false
+    }
+    if !has_calculation && fields.is_empty() && !query_ref.is_empty() { fields.push(field_of_query_ref(query_ref)) }
     add_fields(mut list, fields, .Projection, role)
+    flush_calculations(mut list, mut names)
     if !query_ref.is_empty() && !names.selects.contains(query_ref) { names.selects.insert(query_ref, fields) }
 }

@@ -264,3 +264,41 @@ test "a page header is a Thrift compact struct" {
     assert zigzag(std.i64.MAX) == std.u64.MAX - 1
     assert zigzag(std.i64.MIN) == std.u64.MAX
 }
+
+test "visuals catalog exports z coordinate and measures catalog merges extension measures" {
+    let artifact = full_artifact()
+    let report = full_report()
+    report.pages[0].visuals[0].z = 1500.0
+    report.pages[0].visuals[1].z = 2000.5
+    report.extension_measures = [
+        bloodpbi.model.ReportMeasure {
+            table: "sales"
+            measure: bloodpbi.model.Measure { name: "total \"net\" umsätze", expression: "0" }
+        },
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure {
+                name: "Report Ratio"
+                expression: "DIVIDE([Total \"Net\" Umsätze], 100)"
+                data_type: .Double
+            }
+        },
+    ]
+    artifact.report = .Some(report)
+
+    let audit = bloodpbi.audit.run(artifact)
+    let visuals = build_catalog_table(artifact, audit, "visuals")?
+    assert visuals.columns[12].name == "height"
+    assert visuals.columns[13].name == "z"
+    assert visuals.columns[13].values == .Real([1500.0, 2000.5])
+
+    let measures = build_catalog_table(artifact, audit, "measures")?
+    assert measures.row_count == 2
+    assert measures.columns[2].values == .Text(["Total \"Net\" Umsätze", "Report Ratio"])
+    check_round_trip(artifact, "visuals") catch { _ => assert false }
+    check_round_trip(artifact, "measures") catch { _ => assert false }
+
+    let thin = bloodpbi.model.Artifact { kind: .Pbir, name: "thin.pbip", report: artifact.report.clone() }
+    let thin_measures = build_catalog_table(thin, bloodpbi.audit.run(thin), "measures")?
+    assert thin_measures.row_count == 2
+}

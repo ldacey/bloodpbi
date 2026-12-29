@@ -359,6 +359,7 @@ test "reads PBIR visuals with every reference origin" {
         y: 6.5
         width: 100.0
         height: 50.0
+        z: 1.0
         is_hidden: true
         field_refs: [
             field_ref(.Column, .Projection, "Date", "Year", "Category"),
@@ -420,4 +421,223 @@ test "malformed PBIR folders name the file and property" {
     assert (try parse(orphans)).err() == .Some(Error { kind: .MissingPart, path: "$root/pages/p2/page.json" })
     let legacy = [json_file("X.Report/report.json", "{\"sections\":1}")]
     assert (try parse(legacy)).err() == .Some(Error { kind: .WrongType, path: "X.Report/report.json#sections" })
+}
+
+test "reads visual z layer coordinates from layout container and fallback position" {
+    let container_z = "{\"sections\":[{\"visualContainers\":[{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"z\":1200,\"config\":${quoted("{\"name\":\"v1\"}")}}]}]}"
+    let visual = parse_layout(container_z)?.pages[0].visuals[0].clone()
+    assert visual.z == 1200.0
+
+    let fallback_config = "{\"name\":\"v2\",\"layouts\":[{\"id\":0,\"position\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"z\":2500.5}}]}"
+    let fallback_z = "{\"sections\":[{\"visualContainers\":[{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"config\":${quoted(fallback_config)}}]}]}"
+    assert parse_layout(fallback_z)?.pages[0].visuals[0].z == 2500.5
+
+    let group_config = "{\"name\":\"g1\",\"layouts\":[{\"id\":0,\"position\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"z\":500}}],\"singleVisualGroup\":{\"displayName\":\"G\"}}"
+    let group_layout = "{\"sections\":[{\"visualContainers\":[{\"config\":${quoted(group_config)}}]}]}"
+    assert parse_layout(group_layout)?.pages[0].visuals[0].z == 500.0
+}
+
+test "reads PBIR reportExtensions.json and legacy config.modelExtensions measures" {
+    let extensions_json = """
+        {
+          "name": "extension",
+          "entities": [
+            {
+              "name": "Sales",
+              "measures": [
+                {
+                  "name": "Report Sales",
+                  "expression": ["SUM(", "  Sales[Amount]", ")"],
+                  "description": ["Line 1", "Line 2"],
+                  "formatString": "#,0.00",
+                  "formatStringDefinition": { "expression": "\\\"0.00\\\"" },
+                  "displayFolder": "Thin",
+                  "dataType": "Double",
+                  "lineageTag": "ext-1",
+                  "isHidden": true
+                },
+                {
+                  "name": "Fallback Type",
+                  "expression": "1",
+                  "dataType": "UnrecognizedType"
+                }
+              ]
+            }
+          ]
+        }
+        """
+    let files = pbir_files()
+    files.push(json_file("work/Sales.Report/definition/reportExtensions.json", extensions_json))
+    let pbir_report = parse(files)?
+    assert pbir_report.extension_measures == [
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure {
+                name: "Report Sales"
+                expression: "SUM(\n  Sales[Amount]\n)"
+                description: "Line 1\nLine 2"
+                format_string: "#,0.00"
+                format_string_expression: "\"0.00\""
+                display_folder: "Thin"
+                data_type: .Double
+                lineage_tag: "ext-1"
+                is_hidden: true
+            }
+        },
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure { name: "Fallback Type", expression: "1", data_type: .Unknown }
+        },
+    ]
+
+    let legacy_config = "{\"modelExtensions\":[$extensions_json]}"
+    let legacy_report = parse_layout("{\"config\":${quoted(legacy_config)},\"sections\":[]}")?
+    assert legacy_report.extension_measures == pbir_report.extension_measures
+
+    let bad_files = pbir_files()
+    bad_files.push(json_file("work/Sales.Report/definition/reportExtensions.json", "[]"))
+    assert (try parse(bad_files)).err()
+        == .Some(Error { kind: .WrongType, path: "work/Sales.Report/definition/reportExtensions.json#" })
+}
+
+test "reads NativeVisualCalculation without emitting broken field refs" {
+    let pbir_visual = """
+        {
+          "name": "vc1",
+          "position": { "x": 0, "y": 0, "z": 3, "width": 200, "height": 100 },
+          "visual": {
+            "visualType": "tableEx",
+            "query": {
+              "queryState": {
+                "Values": {
+                  "projections": [
+                    {
+                      "field": {
+                        "NativeVisualCalculation": {
+                          "Language": "dax",
+                          "Expression": "RUNNINGSUM([Total])",
+                          "Name": "Running Total"
+                        }
+                      },
+                      "queryRef": "Sales.Running Total"
+                    },
+                    {
+                      "field": {
+                        "NativeVisualCalculation": {
+                          "Language": "dax",
+                          "Expression": "MOVINGAVERAGE([Total], 3)"
+                        }
+                      },
+                      "queryRef": "Moving Avg",
+                      "displayName": "3-Month Avg"
+                    },
+                    {
+                      "field": {
+                        "NativeVisualCalculation": {
+                          "Language": "dax",
+                          "Expression": "   ",
+                          "Name": "Blank Calc"
+                        }
+                      },
+                      "queryRef": "Sales.Blank Calc"
+                    }
+                  ]
+                }
+              },
+              "sortDefinition": {
+                "sort": [
+                  {
+                    "field": {
+                      "NativeVisualCalculation": {
+                        "Language": "dax",
+                        "Expression": "RUNNINGSUM([Total])",
+                        "Name": "Running Total"
+                      }
+                    },
+                    "direction": "Descending"
+                  }
+                ]
+              }
+            },
+            "objects": {
+              "values": [
+                {
+                  "properties": {
+                    "color": { "expr": { "SelectRef": { "ExpressionName": "Sales.Running Total" } } }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+    let files = [
+        json_file("r/definition/report.json", "{}"),
+        json_file("r/definition/pages/p1/page.json", "{\"name\":\"p1\"}"),
+        json_file("r/definition/pages/p1/visuals/vc1/visual.json", pbir_visual),
+    ]
+    let visual = parse(files)?.pages[0].visuals[0].clone()
+    assert visual.z == 3.0
+    assert visual.field_refs == []
+    assert visual.calculations == [
+        bloodpbi.model.VisualCalculation { name: "Running Total", expression: "RUNNINGSUM([Total])" },
+        bloodpbi.model.VisualCalculation { name: "3-Month Avg", expression: "MOVINGAVERAGE([Total], 3)" },
+    ]
+
+    let legacy_config = """
+        {
+          "name": "vc2",
+          "singleVisual": {
+            "visualType": "tableEx",
+            "projections": {
+              "Values": [{ "queryRef": "Sales.Running Total" }, { "queryRef": "Moving Avg" }]
+            },
+            "prototypeQuery": {
+              "Version": 2,
+              "From": [],
+              "Select": [
+                {
+                  "NativeVisualCalculation": {
+                    "Language": "dax",
+                    "Expression": "RUNNINGSUM([Total])",
+                    "Name": "Running Total"
+                  },
+                  "Name": "Sales.Running Total"
+                },
+                {
+                  "NativeVisualCalculation": {
+                    "Language": "dax",
+                    "Expression": "   ",
+                    "Name": "Blank"
+                  },
+                  "Name": "Sales.Blank"
+                }
+              ]
+            }
+          }
+        }
+        """
+    let transforms = """
+        {
+          "selects": [
+            {
+              "queryName": "Moving Avg",
+              "displayName": "3-Month Avg",
+              "roles": { "Values": true },
+              "expr": {
+                "NativeVisualCalculation": {
+                  "Language": "dax",
+                  "Expression": "MOVINGAVERAGE([Total], 3)"
+                }
+              }
+            }
+          ]
+        }
+        """
+    let legacy_visual = parse_layout(single_visual(legacy_config, ",\"dataTransforms\":${quoted(transforms)}"))?
+        .pages[0]
+        .visuals[0]
+        .clone()
+    assert legacy_visual.field_refs == []
+    assert legacy_visual.calculations == visual.calculations
 }

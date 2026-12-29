@@ -18,14 +18,25 @@ priv struct Field {
 priv struct QueryNames {
     scopes: Vec<std.BTreeMap<str, str>>
     selects: std.BTreeMap<str, Vec<Field>>
+    calculations: Vec<bloodpbi.model.VisualCalculation> = []
     used_bytes: u64 = 0
 }
 
-/// Field references in the order found, without repeats.
+/// Field references and visual calculations in the order found, without repeats.
 priv struct RefList {
     refs: Vec<bloodpbi.model.FieldRef>
     seen: std.BTreeSet<str>
+    calculations: Vec<bloodpbi.model.VisualCalculation> = []
+    seen_calculations: std.BTreeSet<str>
     used_bytes: u64 = 0
+}
+
+/// What a matched expression node held.
+@derive(Copy, Eq, Show)
+priv enum ExpressionMatch {
+    None
+    Field
+    VisualCalculation
 }
 
 /// What the source of a field expression names.
@@ -41,7 +52,7 @@ priv fn new_query_names() -> QueryNames {
 }
 
 priv fn new_ref_list() -> RefList {
-    RefList { refs: [], seen: std.BTreeSet.new() }
+    RefList { refs: [], seen: std.BTreeSet.new(), seen_calculations: std.BTreeSet.new() }
 }
 
 /// The references of a finished list, or a failure when the input held too many.
@@ -55,11 +66,44 @@ priv fn field_bytes(field: Field) -> u64 {
     64 + field.table.len() + field.name.len() + field.hierarchy.len()
 }
 
+/// The memory one visual calculation takes, with a fixed part for its record.
+priv fn calculation_bytes(calculation: bloodpbi.model.VisualCalculation) -> u64 {
+    64 + calculation.name.len() + calculation.expression.len()
+}
+
 /// Adds a field while the names have room for it.
 priv fn push_field(mut names: QueryNames, mut fields: Vec<Field>, move field: Field) {
     if names.used_bytes > MAX_FIELD_BYTES { return }
     names.used_bytes += field_bytes(field)
     fields.push(field)
+}
+
+/// Adds a visual calculation while the names have room for it.
+priv fn push_calculation(mut names: QueryNames, move calculation: bloodpbi.model.VisualCalculation) {
+    if names.used_bytes > MAX_FIELD_BYTES { return }
+    names.used_bytes += calculation_bytes(calculation)
+    names.calculations.push(calculation)
+}
+
+/// Adds one calculation for each item unless the list already holds it.
+priv fn add_calculations(mut list: RefList, calculations: [bloodpbi.model.VisualCalculation]) {
+    for calculation in calculations {
+        if list.used_bytes > MAX_FIELD_BYTES { return }
+        list.used_bytes += calculation_bytes(calculation)
+        let key = "${calculation.name.len()} ${calculation.expression.len()}\n"
+        key.push(calculation.name)
+        key.push(calculation.expression)
+        if list.seen_calculations.insert(key) {
+            list.calculations.push(calculation.clone())
+        }
+    }
+}
+
+/// Moves buffered visual calculations from query names into the visual reference list.
+priv fn flush_calculations(mut list: RefList, mut names: QueryNames) {
+    add_calculations(mut list, names.calculations.view_of())
+    names.calculations.clear()
+    if names.used_bytes > MAX_FIELD_BYTES { list.used_bytes = names.used_bytes }
 }
 
 /// Adds one reference for each field unless the list already holds it.
@@ -96,30 +140,43 @@ priv fn add_node(
 ) {
     let .Some(root) = node else { return }
     let fields: Vec<Field> = []
-    collect_fields(root, mut names, mut fields)
+    let _ = collect_fields(root, "", mut names, mut fields)
     add_fields(mut list, fields, origin, role)
-    if names.used_bytes > MAX_FIELD_BYTES { list.used_bytes = names.used_bytes }
+    flush_calculations(mut list, mut names)
 }
 
-/// Collects the fields below a node. The JSON parser bounds the nesting this follows.
-priv fn collect_fields(node: std.json.DocNode, mut names: QueryNames, mut fields: Vec<Field>) {
+/// Collects the fields below a node and reports whether it held a visual calculation.
+priv fn collect_fields(
+    node: std.json.DocNode,
+    fallback_name: str,
+    mut names: QueryNames,
+    mut fields: Vec<Field>,
+) -> bool {
     if node.is_array() {
+        let has_calculation = false
         let items = node.elems()
         while items.next(node) is .Some(item) {
-            collect_fields(item, mut names, mut fields)
+            if collect_fields(item, fallback_name, mut names, mut fields) { has_calculation = true }
         }
-        return
+        return has_calculation
     }
-    if !node.is_object() { return }
+    if !node.is_object() { return false }
 
     let has_scope = open_scope(node, mut names)
-    if !collect_expression(node, mut names, mut fields) {
-        let members = node.fields()
-        while members.next(node) is .Some(member) {
-            collect_fields(member.value, mut names, mut fields)
+    let has_calculation = match collect_expression(node, fallback_name, mut names, mut fields) {
+        .VisualCalculation => true,
+        .Field => false,
+        .None => {
+            let found = false
+            let members = node.fields()
+            while members.next(node) is .Some(member) {
+                if collect_fields(member.value, fallback_name, mut names, mut fields) { found = true }
+            }
+            found
         }
     }
     if has_scope { let _ = names.scopes.try_pop() }
+    has_calculation
 }
 
 /// Opens a scope for the From list of a query and reports whether the node has one.
@@ -137,41 +194,54 @@ priv fn open_scope(node: std.json.DocNode, mut names: QueryNames) -> bool {
     true
 }
 
-/// Reads a node that is itself a field expression and reports whether it was one.
-priv fn collect_expression(node: std.json.DocNode, mut names: QueryNames, mut fields: Vec<Field>) -> bool {
+/// Reads a node that is itself a field or visual calculation expression.
+priv fn collect_expression(
+    node: std.json.DocNode,
+    fallback_name: str,
+    mut names: QueryNames,
+    mut fields: Vec<Field>,
+) -> ExpressionMatch {
+    if property(node, "NativeVisualCalculation") is .Some(calculation) {
+        let expression = loose_text_lines(calculation, "Expression")
+        if !expression.trim_view().is_empty() {
+            let name = first_non_empty([loose_text(calculation, "Name"), fallback_name.clone()])
+            push_calculation(mut names, bloodpbi.model.VisualCalculation { name, expression })
+        }
+        return .VisualCalculation
+    }
     if property(node, "Column") is .Some(column) && is_property_expression(column) {
         push_property(column, .Column, mut names, mut fields)
-        return true
+        return .Field
     }
     if property(node, "Measure") is .Some(measure) && is_property_expression(measure) {
         push_property(measure, .Measure, mut names, mut fields)
-        return true
+        return .Field
     }
     if property(node, "HierarchyLevel") is .Some(level)
         && property(level, "Expression") is .Some(expression)
         && property(expression, "Hierarchy") is .Some(hierarchy) {
         push_hierarchy_level(hierarchy, loose_text(level, "Level"), mut names, mut fields)
-        return true
+        return .Field
     }
     if property(node, "Aggregation") is .Some(aggregation)
         && property(aggregation, "Expression") is .Some(argument) {
         let start = fields.len()
-        collect_fields(argument, mut names, mut fields)
+        let has_calculation = collect_fields(argument, fallback_name, mut names, mut fields)
         for index in start..fields.len() {
             if fields[index].kind is .Column { fields[index].kind = .Aggregation }
         }
-        return true
+        return if has_calculation && fields.len() == start { .VisualCalculation } else { .Field }
     }
     if property(node, "SelectRef") is .Some(reference) {
-        if names.used_bytes > MAX_FIELD_BYTES { return true }
+        if names.used_bytes > MAX_FIELD_BYTES { return .Field }
         if names.selects.get_cloned(loose_text(reference, "ExpressionName")) is .Some(selected) {
             for field in move selected {
                 push_field(mut names, mut fields, field)
             }
         }
-        return true
+        return .Field
     }
-    false
+    .None
 }
 
 priv fn nested_text(node: std.json.DocNode, key: str, child_key: str) -> str {

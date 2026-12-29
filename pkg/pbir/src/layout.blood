@@ -28,6 +28,13 @@ priv fn read_layout(root: std.json.DocNode) -> bloodpbi.model.Report fails { Err
     let names = new_query_names()
     add_node(mut list, property(config.root(), "objects"), mut names, .Formatting, "")
     add_node(mut list, property(config.root(), "bookmarks"), mut names, .Bookmark, "")
+    let extension_measures: Vec<bloodpbi.model.ReportMeasure> = []
+    if property(config.root(), "modelExtensions") is .Some(extensions) && extensions.is_array() {
+        let entries = extensions.elems()
+        while entries.next(extensions) is .Some(extension) {
+            read_extension_entities(extension, mut extension_measures)
+        }
+    }
 
     let pages: Vec<bloodpbi.model.ReportPage> = []
     let index: u64 = 0
@@ -41,6 +48,7 @@ priv fn read_layout(root: std.json.DocNode) -> bloodpbi.model.Report fails { Err
         pages
         custom_visuals: read_custom_visuals(root, "")?
         field_refs: finish_refs(list, "")?
+        extension_measures
     }
 }
 
@@ -120,6 +128,7 @@ priv fn read_container(
     }
     add_filters(mut list, present(filters.root()), join_path(path, "filters"), .VisualFilter)?
     visual.field_refs = finish_refs(list, path)?
+    visual.calculations = list.calculations
     visual
 }
 
@@ -137,6 +146,12 @@ priv fn read_position(
         place_visual(position, join_path(path, "config.layouts[0].position"), mut visual)?
     } else {
         place_visual(container, path, mut visual)?
+        if property(container, "z") is .None
+            && property(config, "layouts") is .Some(layouts)
+            && layouts.at(0) is .Some(layout)
+            && property(layout, "position") is .Some(position) {
+            visual.z = f64_or(position, "z", 0.0, join_path(path, "config.layouts[0].position"))?
+        }
     }
 }
 
@@ -175,7 +190,7 @@ priv fn add_query_visual(
     let has_scope = open_scope(query, mut names)
     add_selects(property(query, "Select"), "Name", "", mut names)
     add_selects(property(transforms, "selects"), "queryName", "expr", mut names)
-    if names.used_bytes > MAX_FIELD_BYTES { list.used_bytes = names.used_bytes }
+    flush_calculations(mut list, mut names)
 
     let projected = std.BTreeSet.new<str>()
     if property(single, "projections") is .Some(projections) {
@@ -221,10 +236,15 @@ priv fn add_selects(
         let name = loose_text(entry, name_key)
         if name.is_empty() || names.selects.contains(name) { continue }
 
+        let fallback_name = first_non_empty([
+            loose_text(entry, "displayName"),
+            loose_text(entry, "NativeReferenceName"),
+            name.clone(),
+        ])
         let expression = if expression_key.is_empty() { entry } else { property(entry, expression_key) ?? entry }
         let fields: Vec<Field> = []
-        collect_fields(expression, mut names, mut fields)
-        if !fields.is_empty() { names.selects.insert(name, fields) }
+        let has_calculation = collect_fields(expression, fallback_name, mut names, mut fields)
+        if !fields.is_empty() || has_calculation { names.selects.insert(name, fields) }
     }
 }
 

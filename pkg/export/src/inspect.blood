@@ -105,15 +105,7 @@ priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
         put_flag(mut json, "is_nullable", column.is_nullable)
     }
     put_objects(mut json, "measures", table.measures) { mut json, measure =>
-        put_text(mut json, "name", measure.name)
-        put_text(mut json, "expression", measure.expression)
-        put_text(mut json, "description", measure.description)
-        put_text(mut json, "format_string", measure.format_string)
-        put_text(mut json, "format_string_expression", measure.format_string_expression)
-        put_text(mut json, "display_folder", measure.display_folder)
-        put_text(mut json, "data_type", measure.data_type.as_str())
-        put_text(mut json, "lineage_tag", measure.lineage_tag)
-        put_flag(mut json, "is_hidden", measure.is_hidden)
+        put_measure_fields(mut json, measure)
     }
     put_objects(mut json, "partitions", table.partitions) { mut json, partition =>
         put_text(mut json, "name", partition.name)
@@ -146,6 +138,18 @@ priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
     }
 }
 
+priv fn put_measure_fields(mut json: JsonWriter, measure: bloodpbi.model.Measure) {
+    put_text(mut json, "name", measure.name)
+    put_text(mut json, "expression", measure.expression)
+    put_text(mut json, "description", measure.description)
+    put_text(mut json, "format_string", measure.format_string)
+    put_text(mut json, "format_string_expression", measure.format_string_expression)
+    put_text(mut json, "display_folder", measure.display_folder)
+    put_text(mut json, "data_type", measure.data_type.as_str())
+    put_text(mut json, "lineage_tag", measure.lineage_tag)
+    put_flag(mut json, "is_hidden", measure.is_hidden)
+}
+
 priv fn put_report_fields(mut json: JsonWriter, report: bloodpbi.model.Report) {
     put_text(mut json, "name", report.name)
     put_text(mut json, "dataset_path", report.dataset_path)
@@ -168,9 +172,18 @@ priv fn put_report_fields(mut json: JsonWriter, report: bloodpbi.model.Report) {
             put_real(mut json, "y", visual.y)
             put_real(mut json, "width", visual.width)
             put_real(mut json, "height", visual.height)
+            put_real(mut json, "z", visual.z)
             put_flag(mut json, "is_hidden", visual.is_hidden)
             put_field_refs(mut json, visual.field_refs)
+            put_objects(mut json, "calculations", visual.calculations) { mut json, calculation =>
+                put_text(mut json, "name", calculation.name)
+                put_text(mut json, "expression", calculation.expression)
+            }
         }
+    }
+    put_objects(mut json, "extension_measures", report.extension_measures) { mut json, item =>
+        put_text(mut json, "table", item.table)
+        put_measure_fields(mut json, item.measure)
     }
 }
 

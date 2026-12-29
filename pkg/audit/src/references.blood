@@ -55,19 +55,20 @@ pub fn visual_path(page: bloodpbi.model.ReportPage, visual: bloodpbi.model.Visua
 priv fn audit_field_refs(
     model: bloodpbi.model.SemanticModel,
     index: ModelIndex,
+    extension_measures: [bloodpbi.model.ReportMeasure],
     located_refs: Vec<LocatedFieldRef>,
 ) -> Vec<Finding> {
     let findings: Vec<Finding> = []
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for located in located_refs {
         let reference = located.reference
-        if reference.table.is_empty() || is_field_resolved(model, index, reference) { continue }
+        if reference.table.is_empty() || is_field_resolved(model, index, extension_measures, reference) { continue }
 
         let label = field_ref_label(reference)
         if !seen.insert("${located.path}\n${reference.kind.as_str()}\n$label") { continue }
 
         let place = field_ref_place(located)
-        if find_relocated_measure(model, index, reference) is .Some(home) {
+        if find_relocated_measure(model, index, extension_measures, reference) is .Some(home) {
             findings.push(new_finding(
                 .RelocatedMeasureRef,
                 reference.kind.as_str(),
@@ -77,7 +78,7 @@ priv fn audit_field_refs(
                 "$place reads measure '${reference.name}' from table '${reference.table}', but table '$home' holds it.",
             ))
         } else {
-            let problem = describe_missing_field(index, reference)
+            let problem = describe_missing_field(index, extension_measures, reference)
             findings.push(new_finding(
                 .BrokenVisualRef,
                 reference.kind.as_str(),
@@ -105,8 +106,13 @@ priv fn field_ref_place(located: LocatedFieldRef) -> str {
 priv fn is_field_resolved(
     model: bloodpbi.model.SemanticModel,
     index: ModelIndex,
+    extension_measures: [bloodpbi.model.ReportMeasure],
     reference: bloodpbi.model.FieldRef,
 ) -> bool {
+    if reference.kind is .Measure | .Unknown
+        && has_extension_measure(extension_measures, reference.table, reference.name) {
+        return true
+    }
     let .Some(table_index) = index.tables.find(reference.table) else { return false }
     let has_column = index.table_columns[table_index].contains(reference.name)
     let has_measure = index.table_measures[table_index].contains(reference.name)
@@ -121,6 +127,17 @@ priv fn is_field_resolved(
                 || has_hierarchy_level(model, table_index, reference)
                 || model.tables[table_index].find_hierarchy_index(reference.name) is .Some(_)
         }
+    }
+}
+
+priv fn has_extension_measure(
+    extension_measures: [bloodpbi.model.ReportMeasure],
+    table: str,
+    name: str,
+) -> bool {
+    extension_measures.any { item =>
+        bloodpbi.model.eq_ignore_ascii_case(item.table, table)
+            && bloodpbi.model.eq_ignore_ascii_case(item.measure.name, name)
     }
 }
 
@@ -147,20 +164,35 @@ priv fn table_holds_level(table: bloodpbi.model.Table, reference: bloodpbi.model
 priv fn find_relocated_measure(
     model: bloodpbi.model.SemanticModel,
     index: ModelIndex,
+    extension_measures: [bloodpbi.model.ReportMeasure],
     reference: bloodpbi.model.FieldRef,
 ) -> Option<str> {
-    if !(reference.kind is .Measure | .Unknown) || !index.every_measure.contains(reference.name) { return .None }
-    let .Some(location) = model.find_any_measure(reference.name) else { return .None }
-    .Some(model.tables[location.table_index].name.clone())
+    if !(reference.kind is .Measure | .Unknown) { return .None }
+    if index.every_measure.contains(reference.name) {
+        if model.find_any_measure(reference.name) is .Some(location) {
+            return .Some(model.tables[location.table_index].name.clone())
+        }
+    }
+    for item in extension_measures {
+        if bloodpbi.model.eq_ignore_ascii_case(item.measure.name, reference.name) {
+            return .Some(item.table.clone())
+        }
+    }
+    .None
 }
 
-priv fn describe_missing_field(index: ModelIndex, reference: bloodpbi.model.FieldRef) -> str {
+priv fn describe_missing_field(
+    index: ModelIndex,
+    extension_measures: [bloodpbi.model.ReportMeasure],
+    reference: bloodpbi.model.FieldRef,
+) -> str {
     let .Some(table_index) = index.tables.find(reference.table) else {
         return "the model has no table '${reference.table}'"
     }
     match reference.kind {
         .Column | .Aggregation => {
-            if index.table_measures[table_index].contains(reference.name) {
+            if index.table_measures[table_index].contains(reference.name)
+                || has_extension_measure(extension_measures, reference.table, reference.name) {
                 "the table holds a measure of that name, not a column"
             } else {
                 "the table has no such column"

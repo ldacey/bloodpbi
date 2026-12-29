@@ -62,8 +62,10 @@ priv fn audit_with_storage(
 ) -> Report {
     let report = Report { artifact_name: artifact.name.clone() }
     let located_refs: Vec<LocatedFieldRef> = []
+    let extension_measures: Vec<bloodpbi.model.ReportMeasure> = []
     if artifact.report is .Some(source) {
         located_refs = locate_field_refs(source)
+        extension_measures = source.extension_measures.clone()
         report.page_count = source.pages.len()
         for page in source.pages { report.visual_count += page.visuals.len() }
         report.field_ref_count = located_refs.len()
@@ -80,7 +82,7 @@ priv fn audit_with_storage(
         report.relationship_count = model.relationships.len()
         report.role_count = model.roles.len()
 
-        report.findings.append_move(audit_field_refs(model, index, located_refs))
+        report.findings.append_move(audit_field_refs(model, index, extension_measures, located_refs))
         report.findings.append_move(audit_relationships(model, index))
         report.findings.append_move(audit_roles(model))
 

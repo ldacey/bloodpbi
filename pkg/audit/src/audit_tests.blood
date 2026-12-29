@@ -238,3 +238,21 @@ test "diagnostics keep the rule, severity, message and path" {
     assert diagnostics[0].message == report.findings[0].message
     assert diagnostics[0].path == "report/pages/p1/visuals/v1"
 }
+
+test "report extension measures resolve visual measure and unknown references" {
+    let source = report_with([
+        measure_ref("Sales", "Report Margin"),
+        bloodpbi.model.FieldRef { kind: .Unknown, origin: .Projection, table: "sales", name: "report margin" },
+        measure_ref("Date", "Report Margin"),
+        column_ref("Sales", "Report Margin"),
+    ])
+    source.extension_measures = [bloodpbi.model.ReportMeasure {
+        table: "Sales"
+        measure: bloodpbi.model.Measure { name: "Report Margin", expression: "SUM(Sales[Amount]) - SUM(Sales[Cost])" }
+    }]
+    let report = run(artifact_with(retail_model(), move source))
+    assert objects_of(report, .RelocatedMeasureRef) == ["Date[Report Margin]"]
+    let broken = findings_of(report, .BrokenVisualRef)
+    assert objects_of(report, .BrokenVisualRef) == ["Sales[Report Margin]"]
+    assert broken[0].message.contains("a measure of that name")
+}

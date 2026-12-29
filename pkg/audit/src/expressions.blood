@@ -27,6 +27,7 @@ priv enum ExpressionKind {
     CalculatedTable
     CalculationItem
     RlsFilter
+    VisualCalculation
 }
 
 priv fn expression_kind_name(kind: ExpressionKind) -> str {
@@ -40,6 +41,7 @@ priv fn expression_kind_name(kind: ExpressionKind) -> str {
         .CalculatedTable => "calculatedTable",
         .CalculationItem => "calculationItem",
         .RlsFilter => "rlsFilter",
+        .VisualCalculation => "visualCalculation",
     }
 }
 
@@ -47,7 +49,7 @@ priv fn expression_language(kind: ExpressionKind) -> str {
     match kind {
         .Partition | .SharedExpression | .MashupQuery => "m_query",
         .NativeQuery => "tsql",
-        .Measure | .CalculatedColumn | .CalculatedTable | .CalculationItem | .RlsFilter => "dax",
+        .Measure | .CalculatedColumn | .CalculatedTable | .CalculationItem | .RlsFilter | .VisualCalculation => "dax",
     }
 }
 
@@ -61,8 +63,14 @@ priv struct ExpressionOwner {
 /// Lists every non-blank M, DAX and native SQL text, tables first, in model order.
 pub fn extract_expressions(artifact: bloodpbi.model.Artifact) -> Vec<ExtractedExpression> {
     let extracted: Vec<ExtractedExpression> = []
+    let seen_measures: std.BTreeSet<str> = std.BTreeSet.new()
     if artifact.semantic_model is .Some(model) {
-        for table in model.tables { extract_table(mut extracted, table) }
+        for table in model.tables {
+            for measure in table.measures {
+                let _ = seen_measures.insert(measure_identity(table.name, measure.name))
+            }
+            extract_table(mut extracted, table)
+        }
         for shared in model.expressions {
             let owner = ExpressionOwner { name: shared.name.clone(), path: "expressions/${shared.name}" }
             push_expression(mut extracted, .SharedExpression, owner, shared.expression)
@@ -84,8 +92,37 @@ pub fn extract_expressions(artifact: bloodpbi.model.Artifact) -> Vec<ExtractedEx
             push_expression(mut extracted, .MashupQuery, owner, query.expression)
         }
     }
+    if artifact.report is .Some(report) {
+        for extension in report.extension_measures {
+            if seen_measures.insert(measure_identity(extension.table, extension.measure.name)) {
+                let owner = ExpressionOwner {
+                    table: extension.table.clone()
+                    name: extension.measure.name.clone()
+                    path: "report/extensions/tables/${extension.table}/measures/${extension.measure.name}"
+                }
+                push_expression(mut extracted, .Measure, owner, extension.measure.expression)
+            }
+        }
+        for page in report.pages {
+            for visual in page.visuals {
+                for calculation in visual.calculations {
+                    let owner = ExpressionOwner {
+                        name: calculation.name.clone()
+                        path: "report/pages/${page.id}/visuals/${visual.id}/calculations/${calculation.name}"
+                    }
+                    push_expression(mut extracted, .VisualCalculation, owner, calculation.expression)
+                }
+            }
+        }
+    }
     number_repeated_ids(mut extracted)
     extracted
+}
+
+priv fn measure_identity(table: str, name: str) -> str {
+    let lower_table = bloodpbi.model.to_ascii_lower(table)
+    let lower_name = bloodpbi.model.to_ascii_lower(name)
+    "${lower_table.len()}\n$lower_table\n$lower_name"
 }
 
 priv fn extract_table(mut extracted: Vec<ExtractedExpression>, table: bloodpbi.model.Table) {

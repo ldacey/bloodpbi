@@ -81,7 +81,7 @@ Row grain: one row per column in `semantic_model.tables[].columns`, including en
 
 ### 3. `measures`
 
-Row grain: one row per measure in `semantic_model.tables[].measures`.
+Row grain: one row per measure in `semantic_model.tables[].measures`, followed by any report-level extension measures in `report.extension_measures` whose `(table_name, measure_name)` pair is not already present in `semantic_model` (ASCII case-insensitive).
 
 | Ordinal | Column | Type | Description |
 |---:|---|---|---|
@@ -179,8 +179,9 @@ Row grain: one row per visual in `report.pages[].visuals` (`0` rows when no repo
 | 10 | `y` | `Float64` | Vertical canvas coordinate |
 | 11 | `width` | `Float64` | Visual width |
 | 12 | `height` | `Float64` | Visual height |
-| 13 | `is_hidden` | `Boolean` | Whether the visual is hidden |
-| 14 | `field_ref_count` | `Int64` | Number of field references attached to this visual |
+| 13 | `z` | `Float64` | Visual layer order coordinate |
+| 14 | `is_hidden` | `Boolean` | Whether the visual is hidden |
+| 15 | `field_ref_count` | `Int64` | Number of field references attached to this visual |
 
 ### 9. `field_refs`
 
@@ -249,9 +250,9 @@ Row grain: one row per non-blank extracted expression from `audit.extract_expres
 | 1 | `id` | `Utf8` | Deterministic BLAKE3 identifier (`<kind>-<32-hex>`, suffixed `-2`, `-3` on collisions) |
 | 2 | `source_lang` | `Utf8` | `m_query`, `dax`, or `tsql` |
 | 3 | `mode` | `Utf8` | `expr` (M and DAX) or `stmt` (native T-SQL) |
-| 4 | `kind` | `Utf8` | One of the 9 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
-| 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions and mashup queries) |
-| 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, role, shared expression, or mashup query) |
+| 4 | `kind` | `Utf8` | One of the 10 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
+| 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions, mashup queries, and visual calculations) |
+| 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, role, shared expression, mashup query, or visual calculation) |
 | 7 | `path` | `Utf8` | Canonical artifact path to the expression owner |
 | 8 | `expression` | `Utf8` | Raw expression text |
 
@@ -329,7 +330,7 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 
 ## Extracted Expressions
 
-`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, and native T-SQL expression in deterministic model order: table partitions, calculated columns, measures, calculation items, shared model expressions, RLS table filter expressions, and `DataMashup` queries. Whitespace-only expressions are skipped.
+`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, and native T-SQL expression in deterministic order: table partitions, calculated columns, measures, calculation items, shared model expressions, RLS table filter expressions, `DataMashup` queries, report extension measures, and visual calculations. Whitespace-only expressions are skipped.
 
 ### Expression Kinds
 
@@ -339,11 +340,12 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 | `nativeQuery` | `tsql` | `stmt` | Table partitions with `kind` of `query` | `tables/<table>/partitions/<partition>` |
 | `sharedExpression` | `m_query` | `expr` | `semantic_model.expressions[]` | `expressions/<name>` |
 | `mashupQuery` | `m_query` | `expr` | `mashup.queries[]` (`Formulas/Section1.m`, Dataflow `pbi:mashup.document`, or `mashup.pq`) | `mashup/queries/<name>` |
-| `measure` | `dax` | `expr` | `semantic_model.tables[].measures[]` | `tables/<table>/measures/<measure>` |
+| `measure` | `dax` | `expr` | `semantic_model.tables[].measures[]` and non-duplicate `report.extension_measures[]` | `tables/<table>/measures/<measure>` or `report/extensions/tables/<table>/measures/<measure>` |
 | `calculatedColumn` | `dax` | `expr` | `semantic_model.tables[].columns[]` with non-blank `expression` | `tables/<table>/columns/<column>` |
 | `calculatedTable` | `dax` | `expr` | Table partitions with `kind` of `calculated` | `tables/<table>/partitions/<partition>` |
 | `calculationItem` | `dax` | `expr` | `semantic_model.tables[].calculation_items[]` | `tables/<table>/calculationItems/<item>` |
 | `rlsFilter` | `dax` | `expr` | `semantic_model.roles[].table_permissions[]` with non-blank `filter_expression` | `roles/<role>/tables/<table>` |
+| `visualCalculation` | `dax` | `expr` | `report.pages[].visuals[].calculations[]` (`NativeVisualCalculation`) | `report/pages/<page_id>/visuals/<visual_id>/calculations/<name>` |
 
 Partitions with `kind` of `none`, `entity`, `calculationGroup`, or `inferred` are not extracted.
 

@@ -45,7 +45,7 @@ priv fn build_catalog_table(
     match table_name {
         "tables" => with_model(artifact) { model => tables_catalog(source, model) },
         "columns" => with_model(artifact) { model => columns_catalog(source, model) },
-        "measures" => with_model(artifact) { model => measures_catalog(source, model) },
+        "measures" => measures_catalog(artifact),
         "relationships" => with_model(artifact) { model => relationships_catalog(source, model) },
         "partitions" => with_model(artifact) { model => partitions_catalog(source, model) },
         "roles" => with_model(artifact) { model => roles_catalog(source, model) },
@@ -149,27 +149,47 @@ priv fn columns_catalog(source: str, model: bloodpbi.model.SemanticModel) -> Cat
     }
 }
 
-priv fn measures_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
-    let tables = model.tables
-    let rows = list_members([table.measures.len() for table in tables])
+priv fn measures_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
+    let source = artifact.name
+    let rows: Vec<bloodpbi.model.ReportMeasure> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    if artifact.semantic_model is .Some(model) {
+        for table in model.tables {
+            for measure in table.measures {
+                let _ = seen.insert(measure_catalog_key(table.name, measure.name))
+                rows.push(bloodpbi.model.ReportMeasure { table: table.name.clone(), measure: measure.clone() })
+            }
+        }
+    }
+    if artifact.report is .Some(report) {
+        for extension in report.extension_measures {
+            if seen.insert(measure_catalog_key(extension.table, extension.measure.name)) {
+                rows.push(extension.clone())
+            }
+        }
+    }
     CatalogTable {
         row_count: rows.len()
         columns: [
             text_column("artifact_name", rows, { _ => source.clone() }),
-            text_column("table_name", rows, { row => tables[row.owner].name.clone() }),
-            text_column("measure_name", rows, { row => tables[row.owner].measures[row.item].name.clone() }),
-            text_column("expression", rows, { row => tables[row.owner].measures[row.item].expression.clone() }),
-            text_column("description", rows, { row => tables[row.owner].measures[row.item].description.clone() }),
-            text_column("format_string", rows, { row => tables[row.owner].measures[row.item].format_string.clone() }),
-            text_column("format_string_expression", rows, { row =>
-                tables[row.owner].measures[row.item].format_string_expression.clone()
-            }),
-            text_column("display_folder", rows, { row => tables[row.owner].measures[row.item].display_folder.clone() }),
-            text_column("data_type", rows, { row => tables[row.owner].measures[row.item].data_type.as_str() }),
-            text_column("lineage_tag", rows, { row => tables[row.owner].measures[row.item].lineage_tag.clone() }),
-            flag_column("is_hidden", rows, { row => tables[row.owner].measures[row.item].is_hidden }),
+            text_column("table_name", rows, { row => row.table.clone() }),
+            text_column("measure_name", rows, { row => row.measure.name.clone() }),
+            text_column("expression", rows, { row => row.measure.expression.clone() }),
+            text_column("description", rows, { row => row.measure.description.clone() }),
+            text_column("format_string", rows, { row => row.measure.format_string.clone() }),
+            text_column("format_string_expression", rows, { row => row.measure.format_string_expression.clone() }),
+            text_column("display_folder", rows, { row => row.measure.display_folder.clone() }),
+            text_column("data_type", rows, { row => row.measure.data_type.as_str() }),
+            text_column("lineage_tag", rows, { row => row.measure.lineage_tag.clone() }),
+            flag_column("is_hidden", rows, { row => row.measure.is_hidden }),
         ]
     }
+}
+
+priv fn measure_catalog_key(table: str, name: str) -> str {
+    let lower_table = bloodpbi.model.to_ascii_lower(table)
+    let lower_name = bloodpbi.model.to_ascii_lower(name)
+    "${lower_table.len()}\n$lower_table\n$lower_name"
 }
 
 priv fn relationships_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
@@ -280,6 +300,7 @@ priv fn visuals_catalog(source: str, report: bloodpbi.model.Report) -> CatalogTa
             real_column("y", rows, { row => pages[row.owner].visuals[row.item].y }),
             real_column("width", rows, { row => pages[row.owner].visuals[row.item].width }),
             real_column("height", rows, { row => pages[row.owner].visuals[row.item].height }),
+            real_column("z", rows, { row => pages[row.owner].visuals[row.item].z }),
             flag_column("is_hidden", rows, { row => pages[row.owner].visuals[row.item].is_hidden }),
             count_column("field_ref_count", rows, { row => pages[row.owner].visuals[row.item].field_refs.len() }),
         ]

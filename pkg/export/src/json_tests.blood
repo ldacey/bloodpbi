@@ -42,11 +42,42 @@ test "inspect describes every part of an artifact" {
     assert model.field("roles")?.index(1)?.field("members")?.index(1)?.as_str()? == "b@example.com"
     let visual = root.field("report")?.field("pages")?.index(0)?.field("visuals")?.index(0)?
     assert visual.field("x")?.as_f64()? == 10.5
+    assert visual.field("z")?.as_f64()? == 0.0
     assert visual.field("field_refs")?.index(1)?.field("origin")?.as_str()? == "sort"
     assert !root.field("mashup")?.field("queries")?.index(0)?.field("is_load_enabled")?.as_bool()?
     assert root.field("storage")?.field("total_bytes")?.as_u64()? == 562
     assert root.field("files")?.index(0)?.field("byte_count")?.as_u64()? == 3
     assert root.field("diagnostics")?.index(0)?.field("severity")?.as_str()? == "warning"
+}
+
+test "inspect serializes visual z, visual calculations and report extension measures" {
+    let artifact = full_artifact()
+    let report = full_report()
+    report.pages[0].visuals[0].z = 42.5
+    report.pages[0].visuals[0].calculations = [
+        bloodpbi.model.VisualCalculation { name: "Running Total", expression: "RUNNINGSUM([Amount])" },
+    ]
+    report.extension_measures = [bloodpbi.model.ReportMeasure {
+        table: "Sales"
+        measure: bloodpbi.model.Measure {
+            name: "Report Measure"
+            expression: "SUM(Sales[Amount])"
+            format_string: "#,0"
+            data_type: .Decimal
+        }
+    }]
+    artifact.report = .Some(report)
+
+    let root = std.json.Cursor.new(to_inspect_json(artifact))
+    let visual = root.field("report")?.field("pages")?.index(0)?.field("visuals")?.index(0)?
+    assert visual.field("z")?.as_f64()? == 42.5
+    let calc = visual.field("calculations")?.index(0)?
+    assert calc.field("name")?.as_str()? == "Running Total"
+    assert calc.field("expression")?.as_str()? == "RUNNINGSUM([Amount])"
+    let ext = root.field("report")?.field("extension_measures")?.index(0)?
+    assert ext.field("table")?.as_str()? == "Sales"
+    assert ext.field("name")?.as_str()? == "Report Measure"
+    assert ext.field("data_type")?.as_str()? == "decimal"
 }
 
 test "inspect writes null for a missing part" {

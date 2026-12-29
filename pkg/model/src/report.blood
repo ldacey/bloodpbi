@@ -13,6 +13,20 @@ pub struct FieldRef {
     pub role: str = ""
 }
 
+/// One report-level measure added by a thin or composite report extension.
+@derive(Eq, Show)
+pub struct ReportMeasure {
+    pub table: str
+    pub measure: Measure
+}
+
+/// One visual-local DAX calculation attached to a visual.
+@derive(Eq, Show)
+pub struct VisualCalculation {
+    pub name: str
+    pub expression: str = ""
+}
+
 /// One visual with its position in page pixels.
 @derive(Eq, Show)
 pub struct Visual {
@@ -24,8 +38,10 @@ pub struct Visual {
     pub y: f64 = 0.0
     pub width: f64 = 0.0
     pub height: f64 = 0.0
+    pub z: f64 = 0.0
     pub is_hidden: bool = false
     pub field_refs: Vec<FieldRef> = []
+    pub calculations: Vec<VisualCalculation> = []
 }
 
 /// One report page. Its own field_refs hold page filters, not those of its visuals.
@@ -49,4 +65,5 @@ pub struct Report {
     pub pages: Vec<ReportPage> = []
     pub custom_visuals: Vec<str> = []
     pub field_refs: Vec<FieldRef> = []
+    pub extension_measures: Vec<ReportMeasure> = []
 }

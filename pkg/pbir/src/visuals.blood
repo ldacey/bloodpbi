@@ -41,12 +41,13 @@ priv fn unquote_literal(value: str) -> str {
     inner.replace("''", "'")
 }
 
-/// Sets the position and size of a visual from a node with x, y, width and height.
+/// Sets the position, layer order and size of a visual from a node with x, y, z, width and height.
 priv fn place_visual(node: std.json.DocNode, path: str, mut visual: bloodpbi.model.Visual) fails { Error } {
     visual.x = f64_or(node, "x", 0.0, path)?
     visual.y = f64_or(node, "y", 0.0, path)?
     visual.width = f64_or(node, "width", 0.0, path)?
     visual.height = f64_or(node, "height", 0.0, path)?
+    visual.z = f64_or(node, "z", 0.0, path)?
 }
 
 /// Whether page settings hide the page from readers.
@@ -88,4 +89,42 @@ priv fn read_custom_visuals(root: std.json.DocNode, path: str) -> Vec<str> fails
 priv fn is_visual_package(package: std.json.DocNode) -> bool {
     let .Some(kind) = property(package, "type") else { return false }
     kind.as_u64() == .Some(0) || kind.as_str() == .Some("CustomVisual")
+}
+
+/// Appends the report-level measures from an extension object whose entities list holds measures.
+priv fn read_extension_entities(root: std.json.DocNode, mut measures: Vec<bloodpbi.model.ReportMeasure>) {
+    let .Some(entities) = property(root, "entities") else { return }
+    if !entities.is_array() { return }
+
+    let entity_entries = entities.elems()
+    while entity_entries.next(entities) is .Some(entity) {
+        let table = loose_text(entity, "name")
+        if table.is_empty() { continue }
+        let .Some(measure_nodes) = property(entity, "measures") else { continue }
+        if !measure_nodes.is_array() { continue }
+
+        let entries = measure_nodes.elems()
+        while entries.next(measure_nodes) is .Some(node) {
+            let name = loose_text(node, "name")
+            if name.is_empty() { continue }
+            let format_string_expression = if property(node, "formatStringDefinition") is .Some(definition) {
+                loose_text_lines(definition, "expression")
+            } else {
+                ""
+            }
+            let is_hidden = if property(node, "isHidden") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            let measure = bloodpbi.model.Measure {
+                name
+                expression: loose_text_lines(node, "expression")
+                description: loose_text_lines(node, "description")
+                format_string: loose_text(node, "formatString")
+                format_string_expression
+                display_folder: loose_text(node, "displayFolder")
+                data_type: bloodpbi.model.DataType.from_name(loose_text(node, "dataType")) ?? .Unknown
+                lineage_tag: loose_text(node, "lineageTag")
+                is_hidden
+            }
+            measures.push(bloodpbi.model.ReportMeasure { table: table.clone(), measure })
+        }
+    }
 }
