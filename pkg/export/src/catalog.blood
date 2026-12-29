@@ -1,0 +1,391 @@
+/// Builds the flat catalog tables that the Arrow and Parquet exporters share.
+namespace bloodpbi.export
+
+/// The catalog tables, in the order a full export writes them.
+pub const CATALOG_TABLE_NAMES: [str; 12] = [
+    "tables", "columns", "measures", "relationships", "partitions", "roles", "mashup_queries", "visuals", "field_refs",
+    "storage_footprints", "audit_findings", "expressions",
+]
+
+/// The values of one column. No value is null: text the source does not set is empty.
+@derive(Eq, Show)
+priv enum ColumnValues {
+    Text(Vec<str>)
+    Integer(Vec<i64>)
+    Real(Vec<f64>)
+    Flag(Vec<bool>)
+}
+
+@derive(Eq, Show)
+priv struct CatalogColumn {
+    name: str
+    values: ColumnValues
+}
+
+/// One table with columns of equal length.
+@derive(Eq, Show)
+priv struct CatalogTable {
+    row_count: u64
+    columns: Vec<CatalogColumn>
+}
+
+/// The position of an object inside the object that owns it.
+@derive(Copy, Eq, Show)
+priv struct Member {
+    owner: u64
+    item: u64
+}
+
+priv fn build_catalog_table(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    table_name: str,
+) -> CatalogTable fails { Error } {
+    let source = artifact.name
+    match table_name {
+        "tables" => with_model(artifact) { model => tables_catalog(source, model) },
+        "columns" => with_model(artifact) { model => columns_catalog(source, model) },
+        "measures" => with_model(artifact) { model => measures_catalog(source, model) },
+        "relationships" => with_model(artifact) { model => relationships_catalog(source, model) },
+        "partitions" => with_model(artifact) { model => partitions_catalog(source, model) },
+        "roles" => with_model(artifact) { model => roles_catalog(source, model) },
+        "mashup_queries" => mashup_queries_catalog(artifact),
+        "visuals" => with_report(artifact) { pages => visuals_catalog(source, pages) },
+        "field_refs" => with_report(artifact) { pages => field_refs_catalog(source, pages) },
+        "storage_footprints" => storage_catalog(artifact),
+        "audit_findings" => findings_catalog(report),
+        "expressions" => expressions_catalog(artifact),
+        _ => fail .UnknownTable { name: table_name.clone() },
+    }
+}
+
+priv fn with_model(
+    artifact: bloodpbi.model.Artifact,
+    build: bloodpbi.model.SemanticModel -> CatalogTable,
+) -> CatalogTable {
+    if artifact.semantic_model is .Some(model) { return build(model) }
+    build(bloodpbi.model.SemanticModel {})
+}
+
+priv fn with_report(artifact: bloodpbi.model.Artifact, build: bloodpbi.model.Report -> CatalogTable) -> CatalogTable {
+    if artifact.report is .Some(report) { return build(report) }
+    build(bloodpbi.model.Report {})
+}
+
+priv fn text_column<R>(name: str, rows: Vec<R>, cell: R -> str) -> CatalogColumn {
+    CatalogColumn { name: name.clone(), values: .Text([cell(row) for row in rows]) }
+}
+
+/// A column of counts and sizes. A value beyond the signed 64-bit range becomes its maximum.
+priv fn count_column<R>(name: str, rows: Vec<R>, cell: R -> u64) -> CatalogColumn {
+    let limit = std.i64.MAX.to_u64()
+    CatalogColumn { name: name.clone(), values: .Integer([std.num.min(cell(row), limit).to_i64() for row in rows]) }
+}
+
+priv fn real_column<R>(name: str, rows: Vec<R>, cell: R -> f64) -> CatalogColumn {
+    CatalogColumn { name: name.clone(), values: .Real([cell(row) for row in rows]) }
+}
+
+priv fn flag_column<R>(name: str, rows: Vec<R>, cell: R -> bool) -> CatalogColumn {
+    CatalogColumn { name: name.clone(), values: .Flag([cell(row) for row in rows]) }
+}
+
+/// Every item of every owner, given how many items each owner holds.
+priv fn list_members(counts: Vec<u64>) -> Vec<Member> {
+    let members: Vec<Member> = []
+    for owner in 0..counts.len() {
+        for item in 0..counts[owner] { members.push(Member { owner, item }) }
+    }
+    members
+}
+
+priv fn tables_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
+    let rows = model.tables
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("table_name", rows, { row => row.name.clone() }),
+            text_column("description", rows, { row => row.description.clone() }),
+            text_column("data_category", rows, { row => row.data_category.clone() }),
+            text_column("lineage_tag", rows, { row => row.lineage_tag.clone() }),
+            flag_column("is_hidden", rows, { row => row.is_hidden }),
+            flag_column("is_private", rows, { row => row.is_private }),
+            flag_column("is_auto_date_table", rows, { row => bloodpbi.audit.is_auto_date_table(row.name) }),
+            count_column("column_count", rows, { row => row.columns.len() }),
+            count_column("measure_count", rows, { row => row.measures.len() }),
+            count_column("partition_count", rows, { row => row.partitions.len() }),
+            count_column("hierarchy_count", rows, { row => row.hierarchies.len() }),
+            count_column("calculation_item_count", rows, { row => row.calculation_items.len() }),
+        ]
+    }
+}
+
+priv fn columns_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
+    let tables = model.tables
+    let rows = list_members([table.columns.len() for table in tables])
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("table_name", rows, { row => tables[row.owner].name.clone() }),
+            text_column("column_name", rows, { row => tables[row.owner].columns[row.item].name.clone() }),
+            count_column("column_ordinal", rows, { row => row.item }),
+            text_column("kind", rows, { row => tables[row.owner].columns[row.item].kind.as_str() }),
+            text_column("data_type", rows, { row => tables[row.owner].columns[row.item].data_type.as_str() }),
+            text_column("source_column", rows, { row => tables[row.owner].columns[row.item].source_column.clone() }),
+            text_column("expression", rows, { row => tables[row.owner].columns[row.item].expression.clone() }),
+            text_column("description", rows, { row => tables[row.owner].columns[row.item].description.clone() }),
+            text_column("format_string", rows, { row => tables[row.owner].columns[row.item].format_string.clone() }),
+            text_column("display_folder", rows, { row => tables[row.owner].columns[row.item].display_folder.clone() }),
+            text_column("data_category", rows, { row => tables[row.owner].columns[row.item].data_category.clone() }),
+            text_column("summarize_by", rows, { row => tables[row.owner].columns[row.item].summarize_by.clone() }),
+            text_column("sort_by_column", rows, { row => tables[row.owner].columns[row.item].sort_by_column.clone() }),
+            text_column("lineage_tag", rows, { row => tables[row.owner].columns[row.item].lineage_tag.clone() }),
+            flag_column("is_hidden", rows, { row => tables[row.owner].columns[row.item].is_hidden }),
+            flag_column("is_key", rows, { row => tables[row.owner].columns[row.item].is_key }),
+            flag_column("is_nullable", rows, { row => tables[row.owner].columns[row.item].is_nullable }),
+        ]
+    }
+}
+
+priv fn measures_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
+    let tables = model.tables
+    let rows = list_members([table.measures.len() for table in tables])
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("table_name", rows, { row => tables[row.owner].name.clone() }),
+            text_column("measure_name", rows, { row => tables[row.owner].measures[row.item].name.clone() }),
+            text_column("expression", rows, { row => tables[row.owner].measures[row.item].expression.clone() }),
+            text_column("description", rows, { row => tables[row.owner].measures[row.item].description.clone() }),
+            text_column("format_string", rows, { row => tables[row.owner].measures[row.item].format_string.clone() }),
+            text_column("format_string_expression", rows, { row =>
+                tables[row.owner].measures[row.item].format_string_expression.clone()
+            }),
+            text_column("display_folder", rows, { row => tables[row.owner].measures[row.item].display_folder.clone() }),
+            text_column("data_type", rows, { row => tables[row.owner].measures[row.item].data_type.as_str() }),
+            text_column("lineage_tag", rows, { row => tables[row.owner].measures[row.item].lineage_tag.clone() }),
+            flag_column("is_hidden", rows, { row => tables[row.owner].measures[row.item].is_hidden }),
+        ]
+    }
+}
+
+priv fn relationships_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
+    let rows = model.relationships
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("relationship_name", rows, { row => row.name.clone() }),
+            text_column("from_table", rows, { row => row.from_table.clone() }),
+            text_column("from_column", rows, { row => row.from_column.clone() }),
+            text_column("to_table", rows, { row => row.to_table.clone() }),
+            text_column("to_column", rows, { row => row.to_column.clone() }),
+            text_column("from_cardinality", rows, { row => row.from_cardinality.as_str() }),
+            text_column("to_cardinality", rows, { row => row.to_cardinality.as_str() }),
+            text_column("cross_filter", rows, { row => row.cross_filter.as_str() }),
+            flag_column("is_active", rows, { row => row.is_active }),
+            flag_column("relies_on_referential_integrity", rows, { row => row.relies_on_referential_integrity }),
+        ]
+    }
+}
+
+priv fn partitions_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
+    let tables = model.tables
+    let rows = list_members([table.partitions.len() for table in tables])
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("table_name", rows, { row => tables[row.owner].name.clone() }),
+            text_column("partition_name", rows, { row => tables[row.owner].partitions[row.item].name.clone() }),
+            text_column("kind", rows, { row => tables[row.owner].partitions[row.item].kind.as_str() }),
+            text_column("mode", rows, { row => tables[row.owner].partitions[row.item].mode.as_str() }),
+            text_column("expression", rows, { row => tables[row.owner].partitions[row.item].expression.clone() }),
+            text_column("data_source", rows, { row => tables[row.owner].partitions[row.item].data_source.clone() }),
+            text_column("entity_name", rows, { row => tables[row.owner].partitions[row.item].entity_name.clone() }),
+            text_column("schema_name", rows, { row => tables[row.owner].partitions[row.item].schema_name.clone() }),
+            text_column("expression_source", rows, { row =>
+                tables[row.owner].partitions[row.item].expression_source.clone()
+            }),
+        ]
+    }
+}
+
+/// One row for each table a role names. A role that names none gets one row with no table.
+priv fn roles_catalog(source: str, model: bloodpbi.model.SemanticModel) -> CatalogTable {
+    let roles = model.roles
+    let rows = list_members([std.num.max(role.table_permissions.len(), 1) for role in roles])
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("role_name", rows, { row => roles[row.owner].name.clone() }),
+            text_column("description", rows, { row => roles[row.owner].description.clone() }),
+            text_column("model_permission", rows, { row => roles[row.owner].model_permission.clone() }),
+            text_column("table_name", rows, { row =>
+                if roles[row.owner].table_permissions.get_view(row.item) is .Some(entry) { entry.table.clone() } else { "" }
+            }),
+            text_column("filter_expression", rows, { row =>
+                if roles[row.owner].table_permissions.get_view(row.item) is .Some(entry) {
+                    entry.filter_expression.clone()
+                } else {
+                    ""
+                }
+            }),
+            count_column("member_count", rows, { row => roles[row.owner].members.len() }),
+        ]
+    }
+}
+
+priv fn mashup_queries_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
+    let empty: Vec<bloodpbi.model.MashupQuery> = []
+    if artifact.mashup is .Some(package) { return queries_catalog(artifact.name, package.queries) }
+    queries_catalog(artifact.name, empty)
+}
+
+priv fn queries_catalog(source: str, rows: Vec<bloodpbi.model.MashupQuery>) -> CatalogTable {
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("query_name", rows, { row => row.name.clone() }),
+            text_column("expression", rows, { row => row.expression.clone() }),
+            text_column("description", rows, { row => row.description.clone() }),
+            text_column("query_group", rows, { row => row.query_group.clone() }),
+            text_column("result_type", rows, { row => row.result_type.clone() }),
+            flag_column("is_load_enabled", rows, { row => row.is_load_enabled }),
+        ]
+    }
+}
+
+priv fn visuals_catalog(source: str, report: bloodpbi.model.Report) -> CatalogTable {
+    let pages = report.pages
+    let rows = list_members([page.visuals.len() for page in pages])
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("page_id", rows, { row => pages[row.owner].id.clone() }),
+            text_column("page_name", rows, { row => pages[row.owner].display_name.clone() }),
+            count_column("page_ordinal", rows, { row => pages[row.owner].ordinal }),
+            flag_column("is_page_hidden", rows, { row => pages[row.owner].is_hidden }),
+            text_column("visual_id", rows, { row => pages[row.owner].visuals[row.item].id.clone() }),
+            text_column("visual_type", rows, { row => pages[row.owner].visuals[row.item].visual_type.clone() }),
+            text_column("title", rows, { row => pages[row.owner].visuals[row.item].title.clone() }),
+            text_column("parent_group", rows, { row => pages[row.owner].visuals[row.item].parent_group.clone() }),
+            real_column("x", rows, { row => pages[row.owner].visuals[row.item].x }),
+            real_column("y", rows, { row => pages[row.owner].visuals[row.item].y }),
+            real_column("width", rows, { row => pages[row.owner].visuals[row.item].width }),
+            real_column("height", rows, { row => pages[row.owner].visuals[row.item].height }),
+            flag_column("is_hidden", rows, { row => pages[row.owner].visuals[row.item].is_hidden }),
+            count_column("field_ref_count", rows, { row => pages[row.owner].visuals[row.item].field_refs.len() }),
+        ]
+    }
+}
+
+priv fn field_refs_catalog(source: str, report: bloodpbi.model.Report) -> CatalogTable {
+    let rows = bloodpbi.audit.locate_field_refs(report)
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("path", rows, { row => row.path.clone() }),
+            text_column("page_id", rows, { row => row.page_id.clone() }),
+            text_column("page_name", rows, { row => row.page_name.clone() }),
+            text_column("visual_id", rows, { row => row.visual_id.clone() }),
+            text_column("origin", rows, { row => row.reference.origin.as_str() }),
+            text_column("role", rows, { row => row.reference.role.clone() }),
+            text_column("kind", rows, { row => row.reference.kind.as_str() }),
+            text_column("table_name", rows, { row => row.reference.table.clone() }),
+            text_column("hierarchy_name", rows, { row => row.reference.hierarchy.clone() }),
+            text_column("field_name", rows, { row => row.reference.name.clone() }),
+        ]
+    }
+}
+
+/// One storage row. A row without a column holds the relationship and hierarchy bytes of its table.
+priv struct StorageRow {
+    table: str
+    row_count: u64
+    relationship_bytes: u64 = 0
+    user_hierarchy_bytes: u64 = 0
+    column: bloodpbi.model.ColumnFootprint
+}
+
+/// One row for each table and one for each column, so that total_bytes adds up to the whole model.
+priv fn storage_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
+    let rows: Vec<StorageRow> = []
+    if artifact.storage is .Some(storage) {
+        for table in storage.tables {
+            rows.push(StorageRow {
+                table: table.table.clone()
+                row_count: table.row_count
+                relationship_bytes: table.relationship_bytes
+                user_hierarchy_bytes: table.user_hierarchy_bytes
+                column: bloodpbi.model.ColumnFootprint { column: "" }
+            })
+            for column in table.columns {
+                rows.push(StorageRow { table: table.table.clone(), row_count: table.row_count, column: column.clone() })
+            }
+        }
+    }
+
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => artifact.name.clone() }),
+            text_column("table_name", rows, { row => row.table.clone() }),
+            text_column("column_name", rows, { row => row.column.column.clone() }),
+            text_column("encoding_hint", rows, { row => row.column.encoding_hint.clone() }),
+            count_column("row_count", rows, { row => row.row_count }),
+            count_column("distinct_count", rows, { row => row.column.distinct_count }),
+            count_column("data_bytes", rows, { row => row.column.data_bytes }),
+            count_column("dictionary_bytes", rows, { row => row.column.dictionary_bytes }),
+            count_column("hierarchy_bytes", rows, { row => row.column.hierarchy_bytes }),
+            count_column("relationship_bytes", rows, { row => row.relationship_bytes }),
+            count_column("user_hierarchy_bytes", rows, { row => row.user_hierarchy_bytes }),
+            count_column("total_bytes", rows, { row =>
+                row.column.total_bytes().saturating_add(row.relationship_bytes).saturating_add(row.user_hierarchy_bytes)
+            }),
+        ]
+    }
+}
+
+priv fn findings_catalog(report: bloodpbi.audit.Report) -> CatalogTable {
+    let rows = report.findings
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => report.artifact_name.clone() }),
+            text_column("rule_id", rows, { row => row.rule_id.clone() }),
+            text_column("severity", rows, { row => row.severity.as_str() }),
+            text_column("category", rows, { row => row.category.clone() }),
+            text_column("object_type", rows, { row => row.object_type.clone() }),
+            text_column("object_name", rows, { row => row.object_name.clone() }),
+            text_column("path", rows, { row => row.path.clone() }),
+            count_column("wasted_bytes", rows, { row => row.wasted_bytes }),
+            text_column("message", rows, { row => row.message.clone() }),
+        ]
+    }
+}
+
+priv fn expressions_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
+    let rows = bloodpbi.audit.extract_expressions(artifact)
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => artifact.name.clone() }),
+            text_column("id", rows, { row => row.id.clone() }),
+            text_column("source_lang", rows, { row => row.source_lang.clone() }),
+            text_column("mode", rows, { row => row.mode.clone() }),
+            text_column("kind", rows, { row => row.kind.clone() }),
+            text_column("table_name", rows, { row => row.table.clone() }),
+            text_column("name", rows, { row => row.name.clone() }),
+            text_column("path", rows, { row => row.path.clone() }),
+            text_column("expression", rows, { row => row.expression.clone() }),
+        ]
+    }
+}

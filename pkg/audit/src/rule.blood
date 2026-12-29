@@ -1,0 +1,76 @@
+/// The audit rules with the severity and category each one reports.
+namespace bloodpbi.audit
+
+/// One audit rule.
+@derive(Copy, Eq, Show)
+pub enum Rule {
+    BrokenVisualRef
+    RelocatedMeasureRef
+    BrokenRelationshipRef
+    BidirectionalRelationship
+    ManyToManyRelationship
+    InactiveRelationship
+    RlsEmptyRole
+    RlsUnfilteredTable
+    UnusedColumn
+    HighCardinalityColumn
+    AutoDateTableBloat
+}
+
+/// Every Rule in declaration order, which is also the order of findings in a report.
+pub const Rule.ALL: [Rule; 11] = [
+    Rule.BrokenVisualRef,
+    Rule.RelocatedMeasureRef,
+    Rule.BrokenRelationshipRef,
+    Rule.BidirectionalRelationship,
+    Rule.ManyToManyRelationship,
+    Rule.InactiveRelationship,
+    Rule.RlsEmptyRole,
+    Rule.RlsUnfilteredTable,
+    Rule.UnusedColumn,
+    Rule.HighCardinalityColumn,
+    Rule.AutoDateTableBloat,
+]
+
+/// The stable rule identifier used in findings and exported catalogs.
+pub fn Rule.as_str(rule: Rule) -> str {
+    match rule {
+        .BrokenVisualRef => "broken-visual-ref",
+        .RelocatedMeasureRef => "relocated-measure-ref",
+        .BrokenRelationshipRef => "broken-relationship-ref",
+        .BidirectionalRelationship => "bidirectional-relationship",
+        .ManyToManyRelationship => "many-to-many-relationship",
+        .InactiveRelationship => "inactive-relationship",
+        .RlsEmptyRole => "rls-empty-role",
+        .RlsUnfilteredTable => "rls-unfiltered-table",
+        .UnusedColumn => "unused-column",
+        .HighCardinalityColumn => "high-cardinality-column",
+        .AutoDateTableBloat => "auto-date-table-bloat",
+    }
+}
+
+/// How serious a finding of this rule is by default.
+pub fn Rule.severity(rule: Rule) -> bloodpbi.model.Severity {
+    match rule {
+        .BrokenVisualRef | .BrokenRelationshipRef => .Error,
+        .InactiveRelationship => .Info,
+        .RelocatedMeasureRef
+        | .BidirectionalRelationship
+        | .ManyToManyRelationship
+        | .RlsEmptyRole
+        | .RlsUnfilteredTable
+        | .UnusedColumn
+        | .HighCardinalityColumn
+        | .AutoDateTableBloat => .Warning,
+    }
+}
+
+/// The area a rule belongs to: reference, relationship, security or storage.
+pub fn Rule.category(rule: Rule) -> str {
+    match rule {
+        .BrokenVisualRef | .RelocatedMeasureRef | .BrokenRelationshipRef => "reference",
+        .BidirectionalRelationship | .ManyToManyRelationship | .InactiveRelationship => "relationship",
+        .RlsEmptyRole | .RlsUnfilteredTable => "security",
+        .UnusedColumn | .HighCardinalityColumn | .AutoDateTableBloat => "storage",
+    }
+}

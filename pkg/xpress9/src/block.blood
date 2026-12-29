@@ -1,0 +1,249 @@
+/// Decodes the Huffman-coded literals and matches of one block.
+namespace bloodpbi.xpress9
+
+const SYMBOL_ALPHABET: u64 = 704
+const LENGTH_CODE_ALPHABET: u64 = 256
+const ROOT_BITS: u64 = 12
+const LITERALS: u64 = 256
+const SHORT_LENGTH_LIMIT: u64 = 15
+const PLAIN_LONG_LENGTHS: u64 = 232
+
+/// The state that links the blocks of one session. Matches reach back to the start offset.
+@derive(Copy)
+priv struct Session {
+    start: u64
+    next_index: u32
+    signature: u32
+    profile: Option<Profile>
+}
+
+/// The state before the first block of a session.
+priv fn new_session(start: u64) -> Session {
+    Session { start, next_index: 0, signature: 0, profile: .None }
+}
+
+/// The most recent match distances, newest first.
+@derive(Copy)
+priv struct RecentDistances {
+    items: [u64; 4]
+    follows_match: bool
+}
+
+/// The two decoding tables of a block.
+priv struct BlockTables {
+    symbols: HuffmanTable
+    lengths: HuffmanTable
+}
+
+/// How far the bits of a block were read. The pending match is the part that did not fit into the
+/// output of the last call.
+@derive(Copy)
+priv struct BlockCursor {
+    bit: u64
+    recent: RecentDistances
+    pending_length: u64
+    pending_distance: u64
+}
+
+/// Decodes the block at a byte offset, appends its bytes to output, and returns the offset after it.
+priv fn decode_block(
+    bytes: [u8],
+    at: u64,
+    max_output_bytes: u64,
+    mut session: Session,
+    mut output: Vec<u8>,
+) -> u64 fails { Error } {
+    let header = join_block(bytes[at..], at, bytes.len() - at, mut session)?
+    if output.len() > max_output_bytes || max_output_bytes - output.len() < header.original_bytes {
+        fail Error { kind: .OutputTooLarge, at }
+    }
+    let end = at + header.encoded_bytes()
+    let block = bytes[at..end]
+
+    let cursor = new_cursor()
+    let tables = read_tables(block, header, at, mut cursor)?
+    decode_symbols(block, header, tables, session.start, at, header.original_bytes, 0, mut cursor, mut output)?
+    require_block_end(header, cursor, at)?
+    end
+}
+
+/// Reads the header in the first bytes of a block, which has to continue its session and fit into
+/// the input_bytes that are left.
+priv fn join_block(
+    block: [u8],
+    at: u64,
+    input_bytes: u64,
+    mut session: Session,
+) -> BlockHeader fails { Error } {
+    let header = parse_block_header(block, at)?
+    join_session(mut session, header, at)?
+    if input_bytes < header.encoded_bytes() { fail Error { kind: .Truncated, at } }
+    header
+}
+
+/// Checks that a block continues its session, or starts it.
+priv fn join_session(mut session: Session, header: BlockHeader, at: u64) fails { Error } {
+    if header.index != session.next_index { fail Error { kind: .BadSequence, at } }
+
+    if session.profile is .Some(profile) {
+        if header.session != session.signature { fail Error { kind: .BadSequence, at } }
+        if header.profile != profile { fail Error { kind: .BadHeader, at } }
+    } else {
+        session.signature = header.session
+        session.profile = .Some(header.profile)
+    }
+    if session.next_index == std.u32.MAX { fail Error { kind: .BadSequence, at } }
+    session.next_index += 1
+}
+
+/// The cursor of a block whose tables were not read yet.
+priv fn new_cursor() -> BlockCursor {
+    BlockCursor {
+        bit: BLOCK_HEADER_BYTES * 8
+        recent: RecentDistances { items: [0, 0, 0, 0], follows_match: false }
+        pending_length: 0
+        pending_distance: 0
+    }
+}
+
+/// Reads the recent distances and the tables between the header and the symbols.
+priv fn read_tables(
+    block: [u8],
+    header: BlockHeader,
+    at: u64,
+    mut cursor: BlockCursor,
+) -> BlockTables fails { Error } {
+    let bit = cursor.bit
+    cursor.recent = take_recent_distances(block, mut bit, header.profile, at)?
+    let symbols = build_table(take_code_lengths(block, mut bit, SYMBOL_ALPHABET, at)?, ROOT_BITS, at)?
+    let lengths = build_table(take_code_lengths(block, mut bit, LENGTH_CODE_ALPHABET, at)?, ROOT_BITS, at)?
+    if bit != BLOCK_HEADER_BYTES * 8 + header.table_bits { fail Error { kind: .BadHuffmanTable, at } }
+
+    cursor.bit = bit
+    BlockTables { symbols, lengths }
+}
+
+/// Decodes the next count bytes of a block that still holds later_bytes after them. Every match has
+/// to stay inside the session, its window and the block.
+priv fn decode_symbols(
+    block: [u8],
+    header: BlockHeader,
+    tables: BlockTables,
+    session_start: u64,
+    at: u64,
+    count: u64,
+    later_bytes: u64,
+    mut cursor: BlockCursor,
+    mut output: Vec<u8>,
+) fails { Error } {
+    let bit = cursor.bit
+    let recent = cursor.recent
+    let pending_length = cursor.pending_length
+    let pending_distance = cursor.pending_distance
+    let profile = header.profile
+    output.write_spare_u8(count, { mut writer =>
+        if pending_length > 0 {
+            let length = std.num.min(pending_length, writer.remaining())
+            writer.copy_within(pending_distance, length)
+            pending_length -= length
+        }
+
+        while writer.remaining() > 0 {
+            if bit > header.encoded_bits { fail Error { kind: .Truncated, at } }
+
+            let symbol = take_symbol(tables.symbols, block, mut bit)
+            if symbol < LITERALS {
+                writer.push(symbol.to_u8())
+                recent.follows_match = false
+                continue
+            }
+
+            let length = (symbol - LITERALS) & SHORT_LENGTH_LIMIT
+            if length == SHORT_LENGTH_LIMIT { length += take_long_length(tables.lengths, block, mut bit) }
+
+            let slot = (symbol - LITERALS) >> 4
+            let distance: u64 = 0
+            if slot < profile.recent_distances {
+                length += profile.min_recent_match
+                distance = reuse_distance(mut recent, slot, profile.recent_distances, at)?
+            } else {
+                length += profile.min_match
+                distance = take_power(block, mut bit, slot - profile.recent_distances)
+                remember_distance(mut recent, distance, 3)
+            }
+            recent.follows_match = true
+
+            let reachable = std.num.min(writer.total_len() - session_start, profile.window_bytes)
+            if distance > reachable || length > writer.remaining() + later_bytes { fail Error { kind: .BadMatch, at } }
+            if length > writer.remaining() {
+                pending_length = length - writer.remaining()
+                pending_distance = distance
+                length = writer.remaining()
+            }
+            writer.copy_within(distance, length)
+        }
+    })
+    cursor = BlockCursor { bit, recent, pending_length, pending_distance }
+}
+
+/// Checks that the symbols of a block end where its header says.
+priv fn require_block_end(header: BlockHeader, cursor: BlockCursor, at: u64) fails { Error } {
+    if cursor.bit != header.encoded_bits { fail Error { kind: .SizeMismatch, at } }
+}
+
+/// Reads the recent distances a block starts with.
+priv fn take_recent_distances(
+    block: [u8],
+    mut bit: u64,
+    profile: Profile,
+    at: u64,
+) -> RecentDistances fails { Error } {
+    let recent = RecentDistances { items: [0, 0, 0, 0], follows_match: false }
+    if profile.recent_distances == 0 { return recent }
+
+    recent.follows_match = take_bits(block, mut bit, 1) == 1
+    for index in 0..profile.recent_distances {
+        let power = take_bits(block, mut bit, 5)
+        let one: u64 = 1
+        if one << power >= profile.window_bytes { fail Error { kind: .BadMatch, at } }
+        recent.items[index] = take_power(block, mut bit, power)
+    }
+    recent
+}
+
+/// Reads a number whose highest set bit is known and not stored.
+@inline
+priv fn take_power(block: [u8], mut bit: u64, power: u64) -> u64 {
+    let one: u64 = 1
+    (one << power) + take_bits(block, mut bit, power)
+}
+
+@inline
+priv fn take_long_length(table: HuffmanTable, block: [u8], mut bit: u64) -> u64 {
+    let symbol = take_symbol(table, block, mut bit)
+    if symbol < PLAIN_LONG_LENGTHS { return symbol }
+    take_power(block, mut bit, symbol - PLAIN_LONG_LENGTHS) + PLAIN_LONG_LENGTHS - 1
+}
+
+/// Moves a recent distance to the front and returns it. The distance of the match just before
+/// this one is never coded, so the slot then counts from the second entry.
+@inline
+priv fn reuse_distance(mut recent: RecentDistances, slot: u64, count: u64, at: u64) -> u64 fails { Error } {
+    let index = if recent.follows_match { slot + 1 } else { slot }
+    if index >= count { fail Error { kind: .BadMatch, at } }
+
+    let distance = recent.items[index]
+    remember_distance(mut recent, distance, index)
+    distance
+}
+
+/// Puts a distance in front and drops the entry at the given index.
+@inline
+priv fn remember_distance(mut recent: RecentDistances, distance: u64, dropped: u64) {
+    let index = dropped
+    while index > 0 {
+        recent.items[index] = recent.items[index - 1]
+        index -= 1
+    }
+    recent.items[0] = distance
+}

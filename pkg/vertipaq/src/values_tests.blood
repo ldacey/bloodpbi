@@ -1,0 +1,112 @@
+/// Tests for turning data IDs into Arrow arrays.
+namespace bloodpbi.vertipaq
+
+/// Decodes data IDs of a column that stores its values in a dictionary file.
+priv fn decode_hashed(data_type: bloodpbi.model.DataType, move file: Vec<u8>, ids: [u32]) -> arrow.Array fails { Error } {
+    decode_values(resolve_values(data_type, read_dictionary(move file)?, .None, .None)?, ids)?
+}
+
+/// Decodes data IDs of a value-encoded column.
+priv fn decode_scaled(
+    data_type: bloodpbi.model.DataType,
+    base_id: i64,
+    magnitude: f64,
+    ids: [u32],
+) -> arrow.Array fails { Error } {
+    let first: u32 = std.u32.MAX
+    let last: u32 = 0
+    for id in ids {
+        first = std.num.min(first, id)
+        last = std.num.max(last, id)
+    }
+    let scale = read_scale(base_id, magnitude)?
+    decode_values(resolve_values(data_type, empty_dictionary(), .Some(scale), .Some((first.to_u64(), last.to_u64())))?, ids)?
+}
+
+test "every dictionary type decodes with its NULLs" {
+    let integers = decode_hashed(.Int64, long_dictionary([-5, 9], 4), [4, 2, 3])?
+    assert integers.data_type() == arrow.DataType.Int64
+    assert show_values(integers)? == ["9", "NULL", "-5"]
+    assert integers.null_count() == 1
+
+    let currency = decode_hashed(.Decimal, long_dictionary([-15_000, 25_000_000_000], 8), [3, 4, 2])?
+    assert currency.data_type() == arrow.DataType.Decimal128 { precision: 38, scale: 4 }
+    assert show_values(currency)? == ["-15000", "25000000000", "NULL"]
+
+    let doubles = decode_hashed(.Double, real_dictionary([0.1, -2.5]), [3, 4, 4])?
+    assert doubles.data_type() == arrow.DataType.Float64
+    assert show_values(doubles)? == ["0.1", "-2.5", "-2.5"]
+    assert doubles.null_count() == 0
+
+    let flags = decode_hashed(.Boolean, long_dictionary([0, 1], 4), [4, 3, 2, 4])?
+    assert flags.data_type() == arrow.DataType.Boolean
+    assert show_values(flags)? == ["true", "false", "NULL", "true"]
+
+    let texts = decode_hashed(.String, plain_dictionary("é\u{0}\u{0}", 2), [4, 3, 2, 3])?
+    assert texts.data_type() == arrow.DataType.LargeUtf8
+    assert show_values(texts)? == ["", "é", "NULL", "é"]
+}
+
+test "value encoding adds the base and divides by the magnitude" {
+    assert show_values(decode_scaled(.Int64, 97, 1.0, [3, 2, 5])?)? == ["100", "NULL", "102"]
+    assert show_values(decode_scaled(.Int64, -4, 0.1, [3, 14])?)? == ["-10", "100"]
+    assert show_values(decode_scaled(.Decimal, -10, 0.0001, [9, 11, 2])?)? == ["-10000", "10000", "NULL"]
+    assert show_values(decode_scaled(.Double, 0, 1000.0, [3, 1500])?)? == ["0.003", "1.5"]
+    assert show_values(decode_scaled(.Boolean, -3, 1.0, [3, 4])?)? == ["false", "true"]
+}
+
+test "all rows can be NULL whatever the type" {
+    for data_type in bloodpbi.model.DataType.ALL {
+        let array = decode_values(resolve_values(data_type, empty_dictionary(), .None, .None)?, [2, 2, 2])?
+        assert array.len() == 3 && array.null_count() == 3
+        assert decode_values(resolve_values(data_type, empty_dictionary(), .None, .None)?, [])?.is_empty()
+    }
+}
+
+test "dates become nanosecond timestamps" {
+    let dates = decode_hashed(.DateTime, real_dictionary([25569.0, 42005.45763888889, 2.5]), [3, 4, 5, 2])?
+    assert dates.data_type() == arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None }
+    assert show_values(dates)? == ["0", "1420109940000000018", "-2208945600000000000", "NULL"]
+    assert show_values(decode_scaled(.DateTime, 42_002, 1.0, [3])?)? == ["1420070400000000000"]
+}
+
+test "a negative date counts its fraction forward from midnight" {
+    assert show_values(decode_hashed(.DateTime, real_dictionary([-1.25, -1.0]), [3, 4])?)? == ["-2209226400000000000", "-2209248000000000000"]
+}
+
+test "dates outside the nanosecond range become microseconds" {
+    let dates = decode_hashed(.DateTime, real_dictionary([2_958_465.5, 25569.0]), [3, 4])?
+    assert dates.data_type() == arrow.DataType.Timestamp { unit: .Microsecond, timezone: .None }
+    assert show_values(dates)? == ["253402257600000000", "0"]
+    assert decode_scaled(.DateTime, 0, 1.0, [3, 200_000])?.data_type() == arrow.DataType.Timestamp { unit: .Microsecond, timezone: .None }
+}
+
+test "values that do not fit their type are refused" {
+    for data_id in [0u32, 1, 5] {
+        let .Some(error) = (try decode_hashed(.Int64, long_dictionary([1, 2], 4), [3, data_id])).err() else { fail NotFound {} }
+        assert error == Error { kind: .BadDataId, at: data_id.to_u64() }
+    }
+    assert (try decode_scaled(.Int64, 0, 1.0, [1])).is_err()
+    assert (try decode_scaled(.Int64, std.i64.MAX, 1.0, [3])).is_err()
+    assert (try decode_scaled(.Decimal, 0, 0.000_000_000_000_01, [4_000_000_000])).is_err()
+    assert (try decode_scaled(.Int64, 0, 10.0, [3])).is_err()
+    assert (try decode_hashed(.DateTime, real_dictionary([std.f64.NAN]), [3])).is_err()
+    assert (try decode_hashed(.DateTime, real_dictionary([1.0e300]), [3])).is_err()
+}
+
+test "encodings that contradict the column type are refused" {
+    assert (try decode_hashed(.Int64, plain_dictionary("a\u{0}", 1), [3])).is_err()
+    assert (try decode_hashed(.String, long_dictionary([1], 4), [3])).is_err()
+    assert (try decode_hashed(.Decimal, real_dictionary([1.0]), [3])).is_err()
+    assert (try decode_scaled(.String, 0, 1.0, [3])).is_err()
+    for magnitude in [0.3f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert (try read_scale(0, magnitude)).is_err()
+    }
+}
+
+test "a column without a known type follows its dictionary" {
+    assert decode_hashed(.Variant, long_dictionary([1], 4), [3])?.data_type() == arrow.DataType.Int64
+    assert decode_hashed(.Automatic, real_dictionary([1.0]), [3])?.data_type() == arrow.DataType.Float64
+    assert decode_hashed(.Binary, plain_dictionary("a\u{0}", 1), [3])?.data_type() == arrow.DataType.LargeUtf8
+    assert decode_hashed(.Double, long_dictionary([7], 4), [3])?.data_type() == arrow.DataType.Float64
+}

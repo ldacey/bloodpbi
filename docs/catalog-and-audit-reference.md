@@ -1,0 +1,417 @@
+# Reference
+
+Schemas, type mappings, Parquet V2 layout, audit rules, expression identifiers, and diff rules implemented in `bloodpbi`.
+
+## Catalog Tables
+
+`bloodpbi export-catalog` and the C ABI catalog entry points (`bloodpbi_export_parquet_into`, `bloodpbi_export_ipc_into`, `bloodpbi_export_all_catalog_into`, and `bloodpbi_catalog_arrow_stream_open`) emit twelve flat tables in fixed `CATALOG_TABLE_NAMES` order:
+
+1. `tables`
+2. `columns`
+3. `measures`
+4. `relationships`
+5. `partitions`
+6. `roles`
+7. `mashup_queries`
+8. `visuals`
+9. `field_refs`
+10. `storage_footprints`
+11. `audit_findings`
+12. `expressions`
+
+`bloodpbi_export_all_catalog_into` decodes the input once and returns all twelve tables concatenated in the order above, with each table preceded by its byte length as a little-endian `u64`.
+
+### Types
+
+Every column across all twelve catalog tables is non-nullable (`nullable = false` in Arrow IPC and Arrow C Stream, and `REQUIRED` repetition in Parquet V2).
+
+| Catalog Type | Arrow IPC / C Stream Type | Parquet V2 Physical and Logical Type | Encoding Details |
+|---|---|---|---|
+| `Utf8` | `Utf8` | `BYTE_ARRAY` (`ConvertedType::UTF8`, `LogicalType::String`) | Absent strings encode as `""`, using Zstd `DATA_PAGE_V2` with `RLE_DICTIONARY` or `PLAIN` fallback |
+| `Int64` | `Int64` | `INT64` | Unsigned 64-bit counts and byte sizes clamp at `Int64::MAX` (`9,223,372,036,854,775,807`), using Zstd `DATA_PAGE_V2` with `RLE_DICTIONARY` or `PLAIN` fallback |
+| `Float64` | `Float64` | `DOUBLE` | IEEE 754 64-bit floating-point using Zstd `DATA_PAGE_V2` with `RLE_DICTIONARY` or `PLAIN` fallback |
+| `Boolean` | `Boolean` | `BOOLEAN` | Bit-packed booleans using Zstd `DATA_PAGE_V2` with `PLAIN` encoding |
+
+Catalog Parquet files write `FileMetaData.version = 2` with `TypeDefinedOrder` `column_orders`, `DATA_PAGE_V2` pages capped at `20,480` rows or `1,048,576` bytes (`1 MiB`), Zstd (`CODEC_ZSTD = 6`) compression, column and page `Statistics` (with `64`-byte valid UTF-8 truncation on string bounds), `ColumnIndex` and `OffsetIndex` page indexes, and a single row group when `row_count > 0` (or `0` row groups with the full schema preserved when `row_count == 0`). Catalog Arrow IPC streams write one schema message followed by one `RecordBatch` (preserving all columns even when `row_count == 0`) and the end-of-stream marker.
+
+### 1. `tables`
+
+Row grain: one row per table in `semantic_model.tables` (`0` rows when the artifact has no semantic model).
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `table_name` | `Utf8` | Table name |
+| 2 | `description` | `Utf8` | Table description (`""` if unset) |
+| 3 | `data_category` | `Utf8` | Table data category such as `Time` (`""` if unset) |
+| 4 | `lineage_tag` | `Utf8` | Lineage GUID tag (`""` if unset) |
+| 5 | `is_hidden` | `Boolean` | Whether the table is hidden |
+| 6 | `is_private` | `Boolean` | Whether the table is marked private |
+| 7 | `is_auto_date_table` | `Boolean` | `true` when `table_name` starts with `LocalDateTable_` or `DateTableTemplate_` (ASCII case-insensitive) |
+| 8 | `column_count` | `Int64` | Number of columns in the table |
+| 9 | `measure_count` | `Int64` | Number of measures in the table |
+| 10 | `partition_count` | `Int64` | Number of partitions in the table |
+| 11 | `hierarchy_count` | `Int64` | Number of user hierarchies in the table |
+| 12 | `calculation_item_count` | `Int64` | Number of calculation items in the table |
+
+### 2. `columns`
+
+Row grain: one row per column in `semantic_model.tables[].columns`, including engine-internal `rowNumber` columns when present in the decoded metadata.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `table_name` | `Utf8` | Owning table name |
+| 2 | `column_name` | `Utf8` | Column name |
+| 3 | `column_ordinal` | `Int64` | Zero-based column index within the owning table |
+| 4 | `kind` | `Utf8` | `data`, `calculated`, `rowNumber`, or `calculatedTableColumn` |
+| 5 | `data_type` | `Utf8` | `automatic`, `string`, `int64`, `double`, `dateTime`, `decimal`, `boolean`, `binary`, `unknown`, or `variant` |
+| 6 | `source_column` | `Utf8` | Source column binding (`""` if unset) |
+| 7 | `expression` | `Utf8` | DAX expression for calculated columns (`""` if unset) |
+| 8 | `description` | `Utf8` | Column description (`""` if unset) |
+| 9 | `format_string` | `Utf8` | Display format string (`""` if unset) |
+| 10 | `display_folder` | `Utf8` | Display folder path (`""` if unset) |
+| 11 | `data_category` | `Utf8` | Column data category (`""` if unset) |
+| 12 | `summarize_by` | `Utf8` | Default summarization behavior (`""` if unset) |
+| 13 | `sort_by_column` | `Utf8` | Companion sort column name within the same table (`""` if unset) |
+| 14 | `lineage_tag` | `Utf8` | Lineage GUID tag (`""` if unset) |
+| 15 | `is_hidden` | `Boolean` | Whether the column is hidden |
+| 16 | `is_key` | `Boolean` | Whether the column is marked as a table key |
+| 17 | `is_nullable` | `Boolean` | Model metadata nullability flag |
+
+### 3. `measures`
+
+Row grain: one row per measure in `semantic_model.tables[].measures`.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `table_name` | `Utf8` | Owning table name |
+| 2 | `measure_name` | `Utf8` | Measure name |
+| 3 | `expression` | `Utf8` | DAX expression |
+| 4 | `description` | `Utf8` | Measure description (`""` if unset) |
+| 5 | `format_string` | `Utf8` | Static format string (`""` if unset) |
+| 6 | `format_string_expression` | `Utf8` | Dynamic format string DAX expression (`""` if unset) |
+| 7 | `display_folder` | `Utf8` | Display folder path (`""` if unset) |
+| 8 | `data_type` | `Utf8` | TMSL/TMDL data type spelling (`unknown` when omitted by source format) |
+| 9 | `lineage_tag` | `Utf8` | Lineage GUID tag (`""` if unset) |
+| 10 | `is_hidden` | `Boolean` | Whether the measure is hidden |
+
+### 4. `relationships`
+
+Row grain: one row per relationship in `semantic_model.relationships`.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `relationship_name` | `Utf8` | Relationship name or GUID |
+| 2 | `from_table` | `Utf8` | Source ("from") table name |
+| 3 | `from_column` | `Utf8` | Source ("from") column name |
+| 4 | `to_table` | `Utf8` | Target ("to") table name |
+| 5 | `to_column` | `Utf8` | Target ("to") column name |
+| 6 | `from_cardinality` | `Utf8` | `none`, `one`, or `many` |
+| 7 | `to_cardinality` | `Utf8` | `none`, `one`, or `many` |
+| 8 | `cross_filter` | `Utf8` | `oneDirection`, `bothDirections`, or `automatic` |
+| 9 | `is_active` | `Boolean` | Whether the relationship is active by default |
+| 10 | `relies_on_referential_integrity` | `Boolean` | Whether the relationship assumes referential integrity |
+
+### 5. `partitions`
+
+Row grain: one row per partition in `semantic_model.tables[].partitions`.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `table_name` | `Utf8` | Owning table name |
+| 2 | `partition_name` | `Utf8` | Partition name |
+| 3 | `kind` | `Utf8` | `query`, `calculated`, `none`, `m`, `entity`, `policyRange`, `calculationGroup`, or `inferred` |
+| 4 | `mode` | `Utf8` | `import`, `directQuery`, `default`, `push`, `dual`, or `directLake` |
+| 5 | `expression` | `Utf8` | Partition M, DAX, or SQL expression (`""` if unset) |
+| 6 | `data_source` | `Utf8` | Legacy data source name (`""` if unset) |
+| 7 | `entity_name` | `Utf8` | Entity partition source name (`""` if unset) |
+| 8 | `schema_name` | `Utf8` | Entity partition schema name (`""` if unset) |
+| 9 | `expression_source` | `Utf8` | Named expression reference (`""` if unset) |
+
+### 6. `roles`
+
+Row grain: one row per `(role, table_permission)` pair in `semantic_model.roles`. A role that defines zero table permissions still emits exactly one row with `table_name == ""` and `filter_expression == ""` so empty RLS roles remain visible in SQL queries without losing the role metadata.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `role_name` | `Utf8` | Security role name |
+| 2 | `description` | `Utf8` | Role description (`""` if unset) |
+| 3 | `model_permission` | `Utf8` | Model-level permission such as `read` (`""` if unset) |
+| 4 | `table_name` | `Utf8` | Filtered table name (`""` when the role has zero table permissions) |
+| 5 | `filter_expression` | `Utf8` | DAX row filter expression (`""` when unset or when the role has zero table permissions) |
+| 6 | `member_count` | `Int64` | Number of role members defined in the model |
+
+### 7. `mashup_queries`
+
+Row grain: one row per Power Query item in `mashup.queries` from `DataMashup` (`Formulas/Section1.m`), Power BI Dataflow `model.json` (`pbi:mashup.document`), Fabric Dataflow Gen2 (`mashup.pq` and `queryMetadata.json`), or standalone `.pq` section files (`0` rows when no mashup package is present).
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `query_name` | `Utf8` | Query identifier from the M section document |
+| 2 | `expression` | `Utf8` | Power Query M expression |
+| 3 | `description` | `Utf8` | Query description (`""` if unset) |
+| 4 | `query_group` | `Utf8` | Query group path (`""` if unset) |
+| 5 | `result_type` | `Utf8` | Result type metadata (`""` if unset) |
+| 6 | `is_load_enabled` | `Boolean` | Whether the query loads into the semantic model |
+
+### 8. `visuals`
+
+Row grain: one row per visual in `report.pages[].visuals` (`0` rows when no report is present).
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `page_id` | `Utf8` | Report page identifier |
+| 2 | `page_name` | `Utf8` | Report page display name |
+| 3 | `page_ordinal` | `Int64` | Page order index |
+| 4 | `is_page_hidden` | `Boolean` | Whether the owning page is hidden |
+| 5 | `visual_id` | `Utf8` | Visual identifier |
+| 6 | `visual_type` | `Utf8` | Visual type name such as `clusteredColumnChart` |
+| 7 | `title` | `Utf8` | Visual title text (`""` if unset) |
+| 8 | `parent_group` | `Utf8` | Parent visual group identifier (`""` if ungrouped) |
+| 9 | `x` | `Float64` | Horizontal canvas coordinate |
+| 10 | `y` | `Float64` | Vertical canvas coordinate |
+| 11 | `width` | `Float64` | Visual width |
+| 12 | `height` | `Float64` | Visual height |
+| 13 | `is_hidden` | `Boolean` | Whether the visual is hidden |
+| 14 | `field_ref_count` | `Int64` | Number of field references attached to this visual |
+
+### 9. `field_refs`
+
+Row grain: one row per located field reference across report-level filters (`page_id == ""`, `visual_id == ""`), page-level filters (`visual_id == ""`), and visual projections, sorts, filters, formatting, and bookmarks.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `path` | `Utf8` | `report`, `report/pages/<page_id>`, or `report/pages/<page_id>/visuals/<visual_id>` |
+| 2 | `page_id` | `Utf8` | Page identifier (`""` for report-level references) |
+| 3 | `page_name` | `Utf8` | Page display name (`""` for report-level references) |
+| 4 | `visual_id` | `Utf8` | Visual identifier (`""` for report-level and page-level references) |
+| 5 | `origin` | `Utf8` | `projection`, `sort`, `visualFilter`, `pageFilter`, `reportFilter`, `formatting`, or `bookmark` |
+| 6 | `role` | `Utf8` | Visual data role such as `Category` or `Y` (`""` if unset) |
+| 7 | `kind` | `Utf8` | `column`, `measure`, `hierarchyLevel`, `aggregation`, or `unknown` |
+| 8 | `table_name` | `Utf8` | Referenced table name |
+| 9 | `hierarchy_name` | `Utf8` | Referenced hierarchy name (`""` if not a hierarchy reference) |
+| 10 | `field_name` | `Utf8` | Referenced column, measure, or hierarchy level name |
+
+### 10. `storage_footprints`
+
+Row grain: for each table in `storage.tables`, one table-summary row with `column_name == ""` followed by one row per stored column (`0` rows when the artifact has no VertiPaq storage).
+
+- **Table-summary rows (`column_name == ""`)** carry `relationship_bytes` and `user_hierarchy_bytes` (with `data_bytes`, `dictionary_bytes`, and `hierarchy_bytes` set to `0`).
+- **Column rows (`column_name != ""`)** carry `data_bytes`, `dictionary_bytes`, and `hierarchy_bytes` (with `relationship_bytes` and `user_hierarchy_bytes` set to `0`).
+- Because table-level and column-level byte components occupy disjoint rows, `SUM(total_bytes)` across all rows of an artifact equals `storage.total_bytes` without double counting. To inspect only column footprints, filter with `WHERE column_name <> ''`.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `table_name` | `Utf8` | Table name |
+| 2 | `column_name` | `Utf8` | Column name, or `""` for the table-summary row |
+| 3 | `encoding_hint` | `Utf8` | VertiPaq encoding hint (`""` on table-summary rows or when unset) |
+| 4 | `row_count` | `Int64` | Total rows in the table |
+| 5 | `distinct_count` | `Int64` | Distinct values in the column (`0` on table-summary rows) |
+| 6 | `data_bytes` | `Int64` | Column segment (`.idf`) bytes (`0` on table-summary rows) |
+| 7 | `dictionary_bytes` | `Int64` | Column dictionary (`.dictionary`) bytes (`0` on table-summary rows) |
+| 8 | `hierarchy_bytes` | `Int64` | Column attribute hierarchy (`.hidx` / `.idf` hierarchy) bytes (`0` on table-summary rows) |
+| 9 | `relationship_bytes` | `Int64` | Table relationship index bytes (`0` on column rows) |
+| 10 | `user_hierarchy_bytes` | `Int64` | Table user hierarchy bytes (`0` on column rows) |
+| 11 | `total_bytes` | `Int64` | Saturating sum of `data_bytes + dictionary_bytes + hierarchy_bytes + relationship_bytes + user_hierarchy_bytes` |
+
+### 11. `audit_findings`
+
+Row grain: one row per finding in `audit.Report.findings`, in `Rule.ALL` declaration order (and descending `wasted_bytes` within each storage rule).
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `rule_id` | `Utf8` | Kebab-case rule identifier (see [Audit Rules](#audit-rules)) |
+| 2 | `severity` | `Utf8` | `error`, `warning`, or `info` |
+| 3 | `category` | `Utf8` | `reference`, `relationship`, `security`, or `storage` |
+| 4 | `object_type` | `Utf8` | Audited object type (for example `column`, `measure`, `relationship`, `role`, `tablePermission`, or `table`) |
+| 5 | `object_name` | `Utf8` | Human-readable object label (such as `Sales[Order Comment]` or `Sales[ProductID] -> Product[ProductID]`) |
+| 6 | `path` | `Utf8` | Canonical artifact path pointing to the finding location |
+| 7 | `wasted_bytes` | `Int64` | Estimated wasted bytes for storage rules (`0` for non-storage rules) |
+| 8 | `message` | `Utf8` | Diagnostic message |
+
+### 12. `expressions`
+
+Row grain: one row per non-blank extracted expression from `audit.extract_expressions(artifact)`.
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `id` | `Utf8` | Deterministic BLAKE3 identifier (`<kind>-<32-hex>`, suffixed `-2`, `-3` on collisions) |
+| 2 | `source_lang` | `Utf8` | `m_query`, `dax`, or `tsql` |
+| 3 | `mode` | `Utf8` | `expr` (M and DAX) or `stmt` (native T-SQL) |
+| 4 | `kind` | `Utf8` | One of the 9 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
+| 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions and mashup queries) |
+| 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, role, shared expression, or mashup query) |
+| 7 | `path` | `Utf8` | Canonical artifact path to the expression owner |
+| 8 | `expression` | `Utf8` | Raw expression text |
+
+## Table Rows
+
+Unlike the non-null catalog tables, VertiPaq table-row exports (`bloodpbi export-table`, `bloodpbi export-tables`, `bloodpbi.export.TableStream`, `bloodpbi_table_stream_*`, `bloodpbi_model_*`, and `bloodpbi_*_arrow_stream_open`) preserve SQL `NULL` values decoded from VertiPaq `NULL_DATA_ID` entries. Every emitted field has `nullable = true` in Arrow IPC and Arrow C Stream (`ARROW_FLAG_NULLABLE = 2`) and `OPTIONAL` repetition in Parquet V2.
+
+### Type Mapping
+
+| VertiPaq / Model `DataType` | Arrow IPC Type | Arrow C Format | Parquet V2 Physical Type | Parquet V2 Logical / Converted Annotation | Notes |
+|---|---|---|---|---|---|
+| `int64` | `Int64` | `l` | `INT64` | None | 64-bit signed integer supporting dictionary and value (`base_id`, `magnitude`) encoding |
+| `double` | `Float64` | `g` | `DOUBLE` | None | 64-bit IEEE 754 floating-point |
+| `boolean` | `Boolean` | `b` | `BOOLEAN` | None | Non-null booleans packed 8 per byte in Parquet after `NULL`s are omitted |
+| `decimal` | `Decimal128(38, 4)` | `d:38,4` | `FIXED_LEN_BYTE_ARRAY(16)` | `ConvertedType::DECIMAL` (`scale=4`, `precision=38`) and `LogicalType::Decimal(scale=4, precision=38)` | VertiPaq currency values store ten-thousandths as signed 64-bit integers, sign-extended to 128-bit big-endian two's complement in Parquet and little-endian in Arrow |
+| `dateTime` (in nanosecond range) | `Timestamp(ns)` (timezone `None`) | `tsn:` | `INT64` | `LogicalType::Timestamp(isAdjustedToUTC=false, unit=NANOS)` | Converted from OLE Automation days since `1899-12-30` (with negative-day fractional handling) when all values satisfy `\|day - 1970-01-01\| < 106,751` days |
+| `dateTime` (outside nanosecond range) | `Timestamp(us)` (timezone `None`) | `tsu:` | `INT64` | `LogicalType::Timestamp(isAdjustedToUTC=false, unit=MICROS)` | Selected automatically whenever any date in the column exceeds the nanosecond window, up to `100,000,000` days from `1970-01-01` |
+| `string` | `LargeUtf8` | `U` | `BYTE_ARRAY` | `ConvertedType::UTF8` and `LogicalType::String` | Decoded from UTF-16LE or XM Huffman (`0xABA91`/`0xABA92`) `.dictionary` pages into UTF-8 |
+| `automatic`, `binary`, `unknown`, `variant` | Inferred from storage | Matches inferred Arrow type | Matches inferred Arrow type | Matches inferred Arrow type | Dictionary `Long` maps to `Int64`, `Real` to `Float64`, and `Text` to `LargeUtf8`, while an empty dictionary maps to `Float64` if value-encoded and `LargeUtf8` otherwise |
+
+### Parquet V2 Layout
+
+- Every Parquet V2 file sets `FileMetaData.version = 2` and `TypeDefinedOrder` `column_orders`, using `REPETITION_OPTIONAL` on VertiPaq table-row columns and `REPETITION_REQUIRED` on catalog columns.
+- Data pages use `DATA_PAGE_V2` (`PAGE_MAX_ROWS = 20,480`, `PAGE_TARGET_BYTES = 1,048_576`). Optional columns write hybrid `RLE` / 8-bit bit-packed definition levels directly without a 4-byte length prefix (`definition_levels_byte_length` in `DataPageHeaderV2`) and keep definition levels uncompressed, compressing only the value bytes with `std.compress.zstd` (`CODEC_ZSTD = 6`, setting `is_compressed = false` on empty or all-`NULL` value payloads).
+- Non-boolean column chunks build a candidate dictionary up to `32,768` distinct entries and `2,097,152` uncompressed bytes (`2 MiB`). When the raw dictionary plus estimated bit-packed indices are smaller than `PLAIN` encoding, the chunk emits one Zstd-compressed `DICTIONARY_PAGE` followed by `RLE_DICTIONARY` (`Encoding = 8`) `DATA_PAGE_V2` pages, and otherwise falls back automatically to `PLAIN`.
+- Every column chunk and data page records `Statistics` (`min_value`, `max_value`, `null_count`, and `distinct_count` when dictionary-encoded), normalizing `-0.0` to `+0.0`, omitting floating-point bounds when `NaN` appears, and truncating `BYTE_ARRAY` bounds above `64` bytes on valid UTF-8 scalar boundaries (`truncated_min <= actual_min` and `truncated_max >= actual_max`).
+- Before the `FileMetaData` footer, the writer emits `ColumnIndex` (`null_pages`, `min_values`, `max_values`, `boundary_order`, `null_counts`) and `OffsetIndex` (`offset`, `compressed_page_size` including the Thrift page header, `first_row_index`) structures for every column chunk so DuckDB, Polars, and PyArrow skip non-matching `20,480`-row pages inside a row group.
+- Each non-empty decoded batch (up to `--batch-rows`, default `65536`) writes one Parquet row group in `parquet` mode, or one Arrow `RecordBatch` message in `ipc` mode.
+
+### Column Selection and Edge Cases
+
+- **Default `rowNumber` omission**: when `--column` (CLI) or `columns_json` (C ABI) is omitted, `TableStream` exports every column of the table except engine-internal `ColumnKind.RowNumber` columns. Table and column names match ASCII case-insensitively, and engine system tables (`SystemFlags` bit set) are hidden.
+- **Explicit projection**: repeated `--column` flags (or a non-empty JSON array of names in `columns_json`) export only the requested columns in the exact order given.
+- **0-row tables**: tables with one or more columns and `0` rows succeed in both formats and preserve the full column schema (`0` row groups in Parquet, or a schema message followed immediately by the end-of-stream marker in Arrow IPC).
+- **0-column measure-only tables**: Parquet cannot represent a 0-column file, so `parquet` and `parquet_batches` return `EmptySchema` before opening or committing any output file (the CLI exits with status `2` and suggests `--format ipc`). Arrow IPC (`ipc`) succeeds and emits a 0-column, 0-row Arrow IPC stream.
+- **Streaming formats**: the CLI exposes `parquet` (one multi-row-group Parquet file) and `ipc` (one Arrow IPC stream). `TableStream` and `bloodpbi_table_stream_open` also accept `parquet_batches` (one complete Parquet file per batch) and `ipc_batches` (one complete Arrow IPC stream per batch).
+
+## Audit Rules
+
+`bloodpbi audit` runs eleven rules against the decoded artifact. Rules that depend on an absent section (for example visual reference checks when no report is present, or dictionary checks when no VertiPaq storage is present) are skipped.
+
+### Rules
+
+| # | `rule_id` | Default Severity | Category | Trigger Condition | `wasted_bytes` |
+|---:|---|---|---|---|---|
+| 1 | `broken-visual-ref` | `error` | `reference` | A report, page, or visual field reference targets a missing table, missing column, missing measure, missing hierarchy level, or column/measure kind mismatch (deduplicated per `(path, kind, field_label)`) | `0` |
+| 2 | `relocated-measure-ref` | `warning` | `reference` | A report, page, or visual `measure` (or `unknown`) field reference targets a measure name that does not exist on the referenced table but does exist on another table in the model | `0` |
+| 3 | `broken-relationship-ref` | `error` | `reference` | Either the `from` or `to` endpoint of a relationship references a table or column that does not exist in the semantic model | `0` |
+| 4 | `bidirectional-relationship` | `warning` | `relationship` | A relationship has `cross_filter == bothDirections` | `0` |
+| 5 | `many-to-many-relationship` | `warning` | `relationship` | A relationship has both `from_cardinality == many` and `to_cardinality == many` | `0` |
+| 6 | `inactive-relationship` | `info` | `relationship` | A relationship has `is_active == false` | `0` |
+| 7 | `rls-empty-role` | `warning` | `security` | A security role has zero table permissions or every table permission filter expression is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) | `0` |
+| 8 | `rls-unfiltered-table` | `warning` | `security` | A role names a table permission whose `filter_expression` is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) | `0` |
+| 9 | `unused-column` | `warning` (`info` without a report) | `storage` | A column is unreachable from report field references, measures, calculation items, calculated table expressions, hierarchies, date table key columns (`data_category == "Time"` and `is_key == true`), relationships, RLS filters, and transitive dependencies of used columns (calculated expressions and `sort_by_column`). Excludes `rowNumber` columns, auto-date tables, and calculation group tables. Downgraded to `info` when no report is audited alongside the model | Stored column `total_bytes` (`data_bytes + dictionary_bytes + hierarchy_bytes`, or `0` without storage) |
+| 10 | `high-cardinality-column` | `warning` | `storage` | A stored column meets BOTH `distinct_count >= 100,000` AND `dictionary_bytes >= 1,048,576` (`1 MiB`). Excludes auto-date tables and columns whose name starts with `RowNumber-` (ASCII case-insensitive). Both thresholds are configurable via `bloodpbi.audit.Options` | Column `dictionary_bytes` |
+| 11 | `auto-date-table-bloat` | `warning` | `storage` | Any table in the semantic model or VertiPaq storage whose name starts with `LocalDateTable_` or `DateTableTemplate_` (ASCII case-insensitive) | Whole table `total_bytes` from VertiPaq storage (`0` without storage) |
+
+### Ordering and `reclaimable_bytes`
+
+- Findings appear in `Rule.ALL` declaration order (1 through 11). Within each storage rule (`unused-column`, `high-cardinality-column`, `auto-date-table-bloat`), findings sort by `wasted_bytes` descending, preserving model order on ties.
+- `reclaimable_bytes` equals the saturating sum of `wasted_bytes` across `unused-column` and `auto-date-table-bloat` findings only. Because `unused-column` excludes auto-date tables, these two sets never overlap.
+- `high-cardinality-column` reports `dictionary_bytes` in `wasted_bytes` to rank dictionary bloat, but does not add to `reclaimable_bytes` because high-cardinality columns may still be actively required by queries or already counted under `unused-column`.
+
+### JSON Output
+
+Default `audit` JSON contains:
+
+- `artifact_name`: artifact basename
+- `counts`: object with keys `tables`, `columns`, `measures`, `relationships`, `roles`, `pages`, `visuals`, `field_refs`, `unused_columns`, `errors`, `warnings`, `infos`
+- `total_bytes`: total VertiPaq bytes across all tables (`0` without storage)
+- `reclaimable_bytes`: non-overlapping reclaimable byte total
+- `findings`: array of objects with keys `rule_id`, `severity`, `category`, `object_type`, `object_name`, `path`, `wasted_bytes`, `message`
+
+With `--jsonl`, each line is one finding JSON object containing `artifact_name` followed by the eight finding keys above.
+
+## Extracted Expressions
+
+`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, and native T-SQL expression in deterministic model order: table partitions, calculated columns, measures, calculation items, shared model expressions, RLS table filter expressions, and `DataMashup` queries. Whitespace-only expressions are skipped.
+
+### Expression Kinds
+
+| `kind` | `source_lang` | `mode` | Source in Canonical Model | `path` Pattern |
+|---|---|---|---|---|
+| `partition` | `m_query` | `expr` | Table partitions with `kind` of `m` or `policyRange` | `tables/<table>/partitions/<partition>` |
+| `nativeQuery` | `tsql` | `stmt` | Table partitions with `kind` of `query` | `tables/<table>/partitions/<partition>` |
+| `sharedExpression` | `m_query` | `expr` | `semantic_model.expressions[]` | `expressions/<name>` |
+| `mashupQuery` | `m_query` | `expr` | `mashup.queries[]` (`Formulas/Section1.m`, Dataflow `pbi:mashup.document`, or `mashup.pq`) | `mashup/queries/<name>` |
+| `measure` | `dax` | `expr` | `semantic_model.tables[].measures[]` | `tables/<table>/measures/<measure>` |
+| `calculatedColumn` | `dax` | `expr` | `semantic_model.tables[].columns[]` with non-blank `expression` | `tables/<table>/columns/<column>` |
+| `calculatedTable` | `dax` | `expr` | Table partitions with `kind` of `calculated` | `tables/<table>/partitions/<partition>` |
+| `calculationItem` | `dax` | `expr` | `semantic_model.tables[].calculation_items[]` | `tables/<table>/calculationItems/<item>` |
+| `rlsFilter` | `dax` | `expr` | `semantic_model.roles[].table_permissions[]` with non-blank `filter_expression` | `roles/<role>/tables/<table>` |
+
+Partitions with `kind` of `none`, `entity`, `calculationGroup`, or `inferred` are not extracted.
+
+### JSONL vs Catalog Fields
+
+Each line emitted by `bloodpbi expressions` (and `bloodpbi_expressions_jsonl_into`) contains nine fields:
+
+- `id`, `source_lang`, `mode`, `kind`, `table`, `name`, `path`, `expression`, and `text`
+
+The `text` key repeats `expression` so the output pipes directly into `bloodglot batch` without transformation. In the `expressions` catalog table (`export-catalog`), `artifact_name` is added at ordinal 0, `table` is named `table_name`, and the duplicate `text` column is omitted.
+
+### BLAKE3 Identifiers
+
+Each expression receives a stable identifier derived solely from its `(kind, table, name)` triple, so edits to expression bodies or unrelated objects do not churn identifiers:
+
+1. Lowercase `table` and `name` using ASCII case folding (`kind` is already canonical).
+2. Concatenate three length-prefixed parts into a byte buffer: `[kind, ascii_lower(table), ascii_lower(name)]`, writing each part as a little-endian `u64` byte length followed by its UTF-8 bytes.
+3. Compute the BLAKE3 hash of the buffer, take the first 16 bytes (128 bits), and lowercase hex-encode them into 32 characters.
+4. Format the base identifier as `<kind>-<32-char-hex>`.
+5. If multiple extracted expressions produce the same base identifier, keep the first unchanged and append `-2`, `-3`, and so on in traversal order.
+
+## Model Diff
+
+`bloodpbi diff <BEFORE_PATH> <AFTER_PATH>` and `bloodpbi_diff_bytes_into` compare two Power BI artifacts across any combination of supported formats (for example `.pbix` against `.pbit`, `.pbix` against `.pbip`, or `model.bim` against `definition/*.tmdl`).
+
+### Output Fields
+
+| Key | Type | Description |
+|---|---|---|
+| `before_name` | `string` | Basename of the older artifact |
+| `after_name` | `string` | Basename of the newer artifact |
+| `summary` | `object` | Per-object counts keyed by `table`, `column`, `measure`, `relationship`, `role`, and `visual`, each holding `{ "added", "removed", "modified" }` |
+| `changes` | `array` | Ordered list of `ModelChange` objects: `{ "kind", "object_type", "object_name", "path", "changed_properties" }` |
+| `storage` | `object` | Byte-footprint comparison: `{ "before_bytes", "after_bytes", "delta_bytes", "deltas" }` |
+
+Each change `kind` is one of `added`, `removed`, or `modified`. Only `modified` entries populate `changed_properties`, while `added` and `removed` entries emit an empty array `[]`.
+
+### Compared Objects
+
+Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`, `relationship`, `role`, `visual`). Pairing keys match ASCII case-insensitively, and when duplicate keys appear on a side, occurrence `N` pairs with occurrence `N` on the other side.
+
+| `object_type` | Pairing Key | `object_name` Format | Compared Properties (`changed_properties`) |
+|---|---|---|---|
+| `table` | `table.name` | `<table_name>` | `name`, `description`, `data_category`, `is_hidden`, `is_private`, `partitions`, `hierarchies`, `calculation_items` |
+| `column` | `<table.name>\n<column.name>` | `<table>[<column>]` | `name`, `kind`, `data_type`, `source_column`, `expression`, `description`, `format_string`, `display_folder`, `data_category`, `summarize_by`, `sort_by_column`, `is_hidden`, `is_key`, `is_nullable` |
+| `measure` | `measure.name` (matched across tables) | `<table>[<measure>]` | `name`, `table`, `expression`, `description`, `format_string`, `format_string_expression`, `display_folder`, `data_type`, `is_hidden` |
+| `relationship` | `from_table[from_column] -> to_table[to_column]` | `from_table[from_column] -> to_table[to_column]` | `from_cardinality`, `to_cardinality`, `cross_filter`, `is_active`, `relies_on_referential_integrity` |
+| `role` | `role.name` | `<role_name>` | `name`, `description`, `model_permission`, `table_permissions`, `members` |
+| `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `position`, `size`, `is_hidden`, `field_refs` |
+
+Because measures pair by `measure.name` across tables, moving a measure to a different display table reports one `modified` measure with `changed_properties: ["table"]` rather than a deletion and addition.
+
+### Normalization
+
+To avoid false positives when comparing `.pbix`, `.pbit`, `.pbip`, `model.bim`, `model.json`, and `definition/*.tmdl` exports of the same model, `diff_artifacts` applies six normalization rules:
+
+- **Order independence**: top-level tables, columns, measures, relationships, roles, visuals, and nested table partitions, hierarchies, calculation items, role table permissions, and role members are matched by key rather than declaration order.
+- **`lineage_tag` ignored**: `lineage_tag` fields on tables, columns, measures, and hierarchies are excluded from property comparisons.
+- **Auto-generated relationship names ignored**: relationships pair by their `from` and `to` table/column endpoints, so regenerated GUID names never trigger spurious diffs.
+- **Internal `rowNumber` columns excluded**: columns with `kind == rowNumber` (written only by the VertiPaq engine inside `.pbix` / ABF models) are skipped.
+- **Unknown measure data types ignored**: `Measure.data_type` compares equal when either side is `unknown`, because some formats omit inferred measure types.
+- **Code normalization**: DAX, M, and SQL expressions (on partitions, calculated columns, measures, format string expressions, calculation items, and RLS filters) ignore `\r\n` versus `\n` line endings and leading or trailing whitespace.
+
+### Storage Deltas
+
+The `storage` object compares `StorageSummary` totals and emits `storage.deltas` (represented by `ModelDiff.byte_deltas` in Blood) containing entries with `{ "table", "column", "before_bytes", "after_bytes", "delta_bytes" }`:
+
+- Each table with a changed total emits a table-level entry with `column == ""` followed by one entry per column whose `total_bytes` changed.
+- Tables and columns where `before_bytes == after_bytes` are omitted from `storage.deltas`.
+- `delta_bytes` is the signed difference `after_bytes - before_bytes`, clamped to the signed 64-bit integer range.
+- Comparing an artifact with VertiPaq storage (such as `.pbix`) against a metadata-only format (such as `.pbit` or `definition/*.tmdl`) treats the missing storage side as `0` bytes.

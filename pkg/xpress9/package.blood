@@ -1,0 +1,10 @@
+/// XPress9 block decompressor. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.xpress9"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+    ]
+    test_deps: [Dep { name: "bloodpbi.testfixtures" }]
+}

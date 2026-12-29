@@ -1,0 +1,152 @@
+/// Extracts the M, DAX and native SQL code of an artifact for translation.
+namespace bloodpbi.audit
+
+/// One expression with the object that owns it. The identifier depends only on the kind, table and
+/// name of that object, so it survives edits to the text and to other objects. The mode is stmt for
+/// a whole SQL statement and expr for an M or DAX expression.
+@derive(Eq, Show)
+pub struct ExtractedExpression {
+    pub id: str
+    pub source_lang: str
+    pub mode: str = "expr"
+    pub kind: str
+    pub table: str = ""
+    pub name: str
+    pub path: str
+    pub expression: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExpressionKind {
+    Partition
+    NativeQuery
+    SharedExpression
+    MashupQuery
+    Measure
+    CalculatedColumn
+    CalculatedTable
+    CalculationItem
+    RlsFilter
+}
+
+priv fn expression_kind_name(kind: ExpressionKind) -> str {
+    match kind {
+        .Partition => "partition",
+        .NativeQuery => "nativeQuery",
+        .SharedExpression => "sharedExpression",
+        .MashupQuery => "mashupQuery",
+        .Measure => "measure",
+        .CalculatedColumn => "calculatedColumn",
+        .CalculatedTable => "calculatedTable",
+        .CalculationItem => "calculationItem",
+        .RlsFilter => "rlsFilter",
+    }
+}
+
+priv fn expression_language(kind: ExpressionKind) -> str {
+    match kind {
+        .Partition | .SharedExpression | .MashupQuery => "m_query",
+        .NativeQuery => "tsql",
+        .Measure | .CalculatedColumn | .CalculatedTable | .CalculationItem | .RlsFilter => "dax",
+    }
+}
+
+/// The object an expression belongs to.
+priv struct ExpressionOwner {
+    table: str = ""
+    name: str
+    path: str
+}
+
+/// Lists every non-blank M, DAX and native SQL text, tables first, in model order.
+pub fn extract_expressions(artifact: bloodpbi.model.Artifact) -> Vec<ExtractedExpression> {
+    let extracted: Vec<ExtractedExpression> = []
+    if artifact.semantic_model is .Some(model) {
+        for table in model.tables { extract_table(mut extracted, table) }
+        for shared in model.expressions {
+            let owner = ExpressionOwner { name: shared.name.clone(), path: "expressions/${shared.name}" }
+            push_expression(mut extracted, .SharedExpression, owner, shared.expression)
+        }
+        for role in model.roles {
+            for permission in role.table_permissions {
+                let owner = ExpressionOwner {
+                    table: permission.table.clone()
+                    name: role.name.clone()
+                    path: "roles/${role.name}/tables/${permission.table}"
+                }
+                push_expression(mut extracted, .RlsFilter, owner, permission.filter_expression)
+            }
+        }
+    }
+    if artifact.mashup is .Some(package) {
+        for query in package.queries {
+            let owner = ExpressionOwner { name: query.name.clone(), path: "mashup/queries/${query.name}" }
+            push_expression(mut extracted, .MashupQuery, owner, query.expression)
+        }
+    }
+    number_repeated_ids(mut extracted)
+    extracted
+}
+
+priv fn extract_table(mut extracted: Vec<ExtractedExpression>, table: bloodpbi.model.Table) {
+    for partition in table.partitions {
+        let kind: ExpressionKind = match partition.kind {
+            .M | .PolicyRange => .Partition,
+            .Calculated => .CalculatedTable,
+            .Query => .NativeQuery,
+            .None | .Entity | .CalculationGroup | .Inferred => continue,
+        }
+        push_expression(mut extracted, kind, table_owner(table, "partitions", partition.name), partition.expression)
+    }
+    for column in table.columns {
+        push_expression(mut extracted, .CalculatedColumn, table_owner(table, "columns", column.name), column.expression)
+    }
+    for measure in table.measures {
+        push_expression(mut extracted, .Measure, table_owner(table, "measures", measure.name), measure.expression)
+    }
+    for item in table.calculation_items {
+        push_expression(mut extracted, .CalculationItem, table_owner(table, "calculationItems", item.name), item.expression)
+    }
+}
+
+priv fn table_owner(table: bloodpbi.model.Table, folder: str, name: str) -> ExpressionOwner {
+    ExpressionOwner { table: table.name.clone(), name: name.clone(), path: "tables/${table.name}/$folder/$name" }
+}
+
+priv fn push_expression(
+    mut extracted: Vec<ExtractedExpression>,
+    kind: ExpressionKind,
+    owner: ExpressionOwner,
+    expression: str,
+) {
+    if expression.trim_view().is_empty() { return }
+    extracted.push(ExtractedExpression {
+        id: expression_id(kind, owner.table, owner.name)
+        source_lang: expression_language(kind)
+        mode: if kind is .NativeQuery { "stmt" } else { "expr" }
+        kind: expression_kind_name(kind)
+        table: owner.table.clone()
+        name: owner.name.clone()
+        path: owner.path.clone()
+        expression: expression.clone()
+    })
+}
+
+/// A kind and 128 hash bits over the length-prefixed kind, table and name, without ASCII case.
+priv fn expression_id(kind: ExpressionKind, table: str, name: str) -> str {
+    let kind_name = expression_kind_name(kind)
+    let identity = std.bytes.Bytes.new()
+    for part in [kind_name.clone(), bloodpbi.model.to_ascii_lower(table), bloodpbi.model.to_ascii_lower(name)] {
+        identity.push_u64_le(part.len())
+        identity.push_str(part)
+    }
+    let digest = std.hash.blake3(identity)
+    let digest_bytes = std.slice.to_vec(digest[0..16])
+    "$kind_name-${std.text.to_hex(digest_bytes)}"
+}
+
+/// Adds a counter to the second and later expressions that share an identifier.
+priv fn number_repeated_ids(mut extracted: Vec<ExtractedExpression>) {
+    let ids = number_repeats([expression.id.clone() for expression in extracted], "-")
+    for position in 0..extracted.len() { extracted[position].id = ids[position].clone() }
+}

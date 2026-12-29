@@ -1,0 +1,311 @@
+/// Reads report definition folders.
+namespace bloodpbi.pbir
+
+/// The place a page takes when the page order does not list it.
+priv const UNLISTED_RANK: u64 = std.u64.MAX
+
+/// One input file by its normalized path.
+priv struct PartEntry {
+    path: str
+    index: u64
+}
+
+/// A page with its folder name.
+priv struct FolderPage {
+    folder: str
+    page: bloodpbi.model.ReportPage
+}
+
+/// Parses the files of a report: a PBIR definition folder, a legacy report.json project or an
+/// extracted Report/Layout part.
+pub fn parse(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.Report fails { Error } {
+    let parts = list_parts(files)
+    if find_part(parts, "definition/report.json") is .Some(_) { return parse_pbir(files)? }
+
+    let layout = find_part(parts, "report/layout") ?? find_part(parts, "report.json") ?? parts.len()
+    if layout == parts.len() { fail Error { kind: .MissingPart, path: "definition/report.json" } }
+    let path = parts[layout].path.clone()
+    let report = parse_layout_bytes(files[parts[layout].index].bytes) catch {
+        Error { kind, path: property_path, at } => fail Error { kind, path: "$path#$property_path", at }
+    }
+    let root = path[..path.len() - bloodpbi.model.path_basename(path).len()].clone()
+    read_identity(files, parts, root, mut report)?
+    report
+}
+
+/// Parses the files of a PBIR definition folder. Paths may share any leading folders.
+pub fn parse_pbir(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.Report fails { Error } {
+    let parts = list_parts(files)
+    let .Some(report_part) = find_part(parts, "definition/report.json") else {
+        fail Error { kind: .MissingPart, path: "definition/report.json" }
+    }
+    let path = parts[report_part].path.clone()
+    let root = path[..path.len() - "definition/report.json".len()].clone()
+
+    let report = bloodpbi.model.Report {}
+    read_identity(files, parts, root, mut report)?
+    let list = new_ref_list()
+    read_report_part(files[parts[report_part].index].bytes, path, mut report, mut list)?
+    report.pages = read_pages(files, parts, root)?
+    let bookmarks_root = bloodpbi.model.to_ascii_lower("${root}definition/bookmarks/")
+    for part in parts {
+        let key = bloodpbi.model.to_ascii_lower(part.path)
+        if key.starts_with(bookmarks_root) && key.ends_with(".bookmark.json") {
+            read_bookmark(files[part.index].bytes, part.path, mut list)?
+        }
+    }
+    report.field_refs = finish_refs(list, "$path#")?
+    report
+}
+
+/// The files in path order.
+priv fn list_parts(files: [bloodpbi.model.VirtualFile]) -> Vec<PartEntry> {
+    let parts: Vec<PartEntry> = [
+        PartEntry { path: bloodpbi.model.normalize_slash_path(files[index].path), index }
+        for index in 0..files.len()
+    ]
+    parts.sort_by { left, right => left.path.cmp(right.path) }
+    parts
+}
+
+/// The first part whose path is this lowercase path, or ends with it below other folders.
+priv fn find_part(parts: [PartEntry], suffix: str) -> Option<u64> {
+    parts.find_index { part =>
+        let key = bloodpbi.model.to_ascii_lower(part.path)
+        key == suffix || key.ends_with("/$suffix")
+    }
+}
+
+/// Reads the report name and the model path that sit beside the definition.
+priv fn read_identity(
+    files: [bloodpbi.model.VirtualFile],
+    parts: [PartEntry],
+    root: str,
+    mut report: bloodpbi.model.Report,
+) fails { Error } {
+    let folder = bloodpbi.model.path_basename(bloodpbi.model.normalize_slash_path(root))
+    if bloodpbi.model.to_ascii_lower(folder).ends_with(".report") {
+        report.name = folder[..folder.len() - ".report".len()].clone()
+    }
+
+    let document = std.json.Doc.new()
+    if find_exact(parts, "${root}.platform") is .Some(index) {
+        load_encoded_document(files[parts[index].index].bytes, "${parts[index].path}#", mut document)?
+        if property(document.root(), "metadata") is .Some(metadata) {
+            let name = loose_text(metadata, "displayName")
+            if !name.is_empty() { report.name = name }
+        }
+    }
+    if find_exact(parts, "${root}definition.pbir") is .Some(index) {
+        load_encoded_document(files[parts[index].index].bytes, "${parts[index].path}#", mut document)?
+        if property(document.root(), "datasetReference") is .Some(reference)
+            && property(reference, "byPath") is .Some(by_path) {
+            report.dataset_path = loose_text(by_path, "path")
+        }
+    }
+}
+
+priv fn find_exact(parts: [PartEntry], path: str) -> Option<u64> {
+    parts.find_index { part => bloodpbi.model.eq_ignore_ascii_case(part.path, path) }
+}
+
+priv fn read_report_part(
+    bytes: [u8],
+    file_path: str,
+    mut report: bloodpbi.model.Report,
+    mut list: RefList,
+) fails { Error } {
+    let path = "$file_path#"
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, path, mut document)?
+    let root = document.root()
+    require_object(root, path)?
+    report.custom_visuals = read_custom_visuals(root, path)?
+    add_filter_config(mut list, root, path, .ReportFilter)?
+    let names = new_query_names()
+    add_node(mut list, property(root, "objects"), mut names, .Formatting, "")
+}
+
+/// Adds the fields of the filterConfig property of a report, page or visual.
+priv fn add_filter_config(
+    mut list: RefList,
+    root: std.json.DocNode,
+    path: str,
+    origin: bloodpbi.model.RefOrigin,
+) fails { Error } {
+    let .Some(config) = property(root, "filterConfig") else { return }
+    add_filters(mut list, property(config, "filters"), join_path(path, "filterConfig.filters"), origin)?
+}
+
+priv fn read_bookmark(bytes: [u8], file_path: str, mut list: RefList) fails { Error } {
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, "$file_path#", mut document)?
+    let names = new_query_names()
+    add_node(mut list, .Some(document.root()), mut names, .Bookmark, "")
+}
+
+/// Reads every page with its visuals, in the order pages.json lists them. Pages it does not list
+/// follow in path order.
+priv fn read_pages(
+    files: [bloodpbi.model.VirtualFile],
+    parts: [PartEntry],
+    root: str,
+) -> Vec<bloodpbi.model.ReportPage> fails { Error } {
+    let pages_root = "${root}definition/pages/"
+    let ranks = std.BTreeMap.new<str, u64>()
+    if find_exact(parts, "${pages_root}pages.json") is .Some(index) {
+        read_page_order(files[parts[index].index].bytes, parts[index].path, mut ranks)?
+    }
+
+    let pages: Vec<FolderPage> = []
+    let folders = std.BTreeMap.new<str, u64>()
+    for part in parts {
+        let segments = page_segments(part.path, pages_root)
+        if segments.len() == 2 && is_file_named(segments[1], "page.json") {
+            folders.insert(segments[0].clone(), pages.len())
+            let page = read_page(files[part.index].bytes, part.path, segments[0])?
+            page.ordinal = ranks.get_cloned(page.id) ?? ranks.get_cloned(segments[0]) ?? UNLISTED_RANK
+            pages.push(FolderPage { folder: segments[0].clone(), page })
+        }
+    }
+    for part in parts {
+        let segments = page_segments(part.path, pages_root)
+        if segments.len() == 4 && is_file_named(segments[1], "visuals") && is_file_named(segments[3], "visual.json") {
+            let .Some(index) = folders.get_cloned(segments[0]) else {
+                fail Error { kind: .MissingPart, path: "$pages_root${segments[0]}/page.json" }
+            }
+            let visual = read_visual(files[part.index].bytes, part.path, segments[2])?
+            pages[index].page.visuals.push(visual)
+        }
+    }
+
+    pages.sort_by { left, right => left.page.ordinal.cmp(right.page.ordinal) }
+    let ordered: Vec<bloodpbi.model.ReportPage> = []
+    for folder_page in move pages {
+        let page = folder_page.page
+        page.ordinal = ordered.len()
+        ordered.push(page)
+    }
+    ordered
+}
+
+/// The path segments below the pages folder, or an empty list for a file elsewhere.
+priv fn page_segments(path: str, pages_root: str) -> Vec<str> {
+    let lower_path = bloodpbi.model.to_ascii_lower(path)
+    if !lower_path.starts_with(bloodpbi.model.to_ascii_lower(pages_root)) { return [] }
+    let relative = path[pages_root.len()..].clone()
+    relative.split("/")
+}
+
+priv fn is_file_named(segment: str, name: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(segment, name)
+}
+
+priv fn read_page_order(bytes: [u8], file_path: str, mut ranks: std.BTreeMap<str, u64>) fails { Error } {
+    let path = "$file_path#"
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, path, mut document)?
+    let .Some(order) = array_of(document.root(), "pageOrder", path)? else { return }
+    let rank: u64 = 0
+    let entries = order.elems()
+    while entries.next(order) is .Some(entry) {
+        let .Some(name) = entry.as_str() else { fail property_error(.WrongType, "pageOrder", path) }
+        if !ranks.contains(name) { ranks.insert(name, rank) }
+        rank += 1
+    }
+}
+
+priv fn read_page(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.ReportPage fails { Error } {
+    let path = "$file_path#"
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, path, mut document)?
+    let root = document.root()
+    require_object(root, path)?
+
+    let list = new_ref_list()
+    add_filter_config(mut list, root, path, .PageFilter)?
+    let names = new_query_names()
+    add_node(mut list, property(root, "pageBinding"), mut names, .PageFilter, "")
+    add_node(mut list, property(root, "objects"), mut names, .Formatting, "")
+    bloodpbi.model.ReportPage {
+        id: text_or(root, "name", folder, path)?
+        display_name: text_or(root, "displayName", "", path)?
+        width: f64_or(root, "width", 0.0, path)?
+        height: f64_or(root, "height", 0.0, path)?
+        is_hidden: is_hidden_page(root)
+        field_refs: finish_refs(list, path)?
+    }
+}
+
+priv fn read_visual(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.Visual fails { Error } {
+    let path = "$file_path#"
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, path, mut document)?
+    let root = document.root()
+    require_object(root, path)?
+
+    let visual = bloodpbi.model.Visual {
+        id: text_or(root, "name", folder, path)?
+        parent_group: text_or(root, "parentGroupName", "", path)?
+        is_hidden: bool_or(root, "isHidden", false, path)?
+    }
+    if property(root, "position") is .Some(position) {
+        place_visual(position, join_path(path, "position"), mut visual)?
+    }
+    if property(root, "visualGroup") is .Some(group) {
+        visual.visual_type = GROUP_TYPE
+        visual.title = loose_text(group, "displayName")
+    }
+
+    let list = new_ref_list()
+    if property(root, "visual") is .Some(node) {
+        visual.visual_type = text_or(node, "visualType", "", join_path(path, "visual"))?
+        visual.title = read_title(property(node, "visualContainerObjects"))
+        add_visual_fields(node, mut list)
+    }
+    add_filter_config(mut list, root, path, .VisualFilter)?
+    visual.field_refs = finish_refs(list, path)?
+    visual
+}
+
+/// Adds the projections, sorts and formatting fields of one visual.
+priv fn add_visual_fields(node: std.json.DocNode, mut list: RefList) {
+    let names = new_query_names()
+    if property(node, "query") is .Some(query) {
+        if property(query, "queryState") is .Some(state) { add_query_state(state, mut names, mut list) }
+        if property(query, "sortDefinition") is .Some(definition) {
+            add_node(mut list, property(definition, "sort"), mut names, .Sort, "")
+        }
+    }
+    add_node(mut list, property(node, "objects"), mut names, .Formatting, "")
+    add_node(mut list, property(node, "visualContainerObjects"), mut names, .Formatting, "")
+}
+
+/// Adds the projections and field parameters of every visual role.
+priv fn add_query_state(state: std.json.DocNode, mut names: QueryNames, mut list: RefList) {
+    let roles = state.fields()
+    while roles.next(state) is .Some(role) {
+        let role_name = role.key_str()
+        if property(role.value, "projections") is .Some(projections) {
+            let entries = projections.elems()
+            while entries.next(projections) is .Some(entry) {
+                add_state_projection(entry, role_name, mut names, mut list)
+            }
+        }
+        add_node(mut list, property(role.value, "fieldParameters"), mut names, .Projection, role_name)
+    }
+}
+
+priv fn add_state_projection(
+    entry: std.json.DocNode,
+    role: str,
+    mut names: QueryNames,
+    mut list: RefList,
+) {
+    let query_ref = loose_text(entry, "queryRef")
+    let fields: Vec<Field> = []
+    if property(entry, "field") is .Some(field) { collect_fields(field, mut names, mut fields) }
+    if fields.is_empty() && !query_ref.is_empty() { fields.push(field_of_query_ref(query_ref)) }
+    add_fields(mut list, fields, .Projection, role)
+    if !query_ref.is_empty() && !names.selects.contains(query_ref) { names.selects.insert(query_ref, fields) }
+}

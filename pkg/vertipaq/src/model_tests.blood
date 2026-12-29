@@ -1,0 +1,185 @@
+/// Tests for the semantic model that the metadata tables describe.
+namespace bloodpbi.vertipaq
+
+priv fn sample_model() -> bloodpbi.model.SemanticModel fails { Error, std.Malformed, std.compress.deflate.Error } {
+    read_semantic_model(unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)?)?
+}
+
+test "model properties and visible tables are read" {
+    let model = sample_model()?
+    assert model.name == "Model"
+    assert model.description == "Retail sales"
+    assert model.culture == "en-US"
+    assert model.default_mode is .Dual
+    assert [table.name.clone() for table in model.tables] == ["Sales", "Date", "Time Calc"]
+    assert model.tables[0].description == "One row per order line"
+    assert model.tables[0].lineage_tag == "tag-sales"
+    assert !model.tables[0].is_hidden && !model.tables[0].is_private
+    assert model.tables[1].data_category == "Time"
+    assert model.tables[1].is_hidden && model.tables[1].is_private
+}
+
+test "columns keep every property" {
+    let model = sample_model()?
+    assert model.tables[0].columns == [
+        bloodpbi.model.Column {
+            name: "Order Key"
+            data_type: .Int64
+            source_column: "OrderKey"
+            summarize_by: "none"
+            is_key: true
+            is_nullable: false
+        },
+        bloodpbi.model.Column {
+            name: "Date Key"
+            data_type: .DateTime
+            source_column: "DateKey"
+            format_string: "Short Date"
+            summarize_by: "default"
+            lineage_tag: "tag-date"
+        },
+        bloodpbi.model.Column {
+            name: "Net Amount"
+            kind: .Calculated
+            data_type: .Decimal
+            expression: "[Price] * [Quantity]"
+            description: "After discount"
+            display_folder: "Money"
+            summarize_by: "sum"
+        },
+        bloodpbi.model.Column { name: "RowNumber-1", kind: .RowNumber, data_type: .Int64, is_hidden: true, is_nullable: false },
+    ]
+}
+
+test "sort columns and inferred names resolve" {
+    let model = sample_model()?
+    let columns = model.tables[1].columns
+    assert columns[1].name == "Month"
+    assert columns[1].sort_by_column == "Month Number"
+    assert columns[1].data_category == "Months"
+    assert columns[2].name == "Month Number"
+    assert columns[2].kind is .CalculatedTableColumn
+    assert columns[2].data_type is .Int64
+    assert columns[2].summarize_by == "min"
+    assert columns[0].sort_by_column == ""
+}
+
+test "measures resolve their format string expressions" {
+    let model = sample_model()?
+    assert model.tables[0].measures == [
+        bloodpbi.model.Measure {
+            name: "Total Sales"
+            expression: "SUM(Sales[Net Amount])"
+            description: "Sum of net amount"
+            format_string_expression: "\"$$#,0.00\""
+            display_folder: "Money"
+            data_type: .Decimal
+            lineage_tag: "tag-total"
+        },
+        bloodpbi.model.Measure { name: "Orders", expression: "COUNTROWS(Sales)", format_string: "#,0", data_type: .Int64, is_hidden: true },
+    ]
+}
+
+test "partitions keep their kind, mode and source" {
+    let model = sample_model()?
+    assert model.tables[0].partitions == [
+        bloodpbi.model.Partition { name: "Sales-2024", kind: .M, mode: .Import, expression: "let Source = 1 in Source" },
+        bloodpbi.model.Partition { name: "Sales-2025", kind: .Query, mode: .DirectQuery, expression: "SELECT * FROM sales", data_source: "Warehouse" },
+    ]
+    assert model.tables[1].partitions == [
+        bloodpbi.model.Partition { name: "Date", kind: .Calculated, mode: .Default, expression: "CALENDARAUTO()" },
+        bloodpbi.model.Partition { name: "Lake", kind: .Entity, mode: .DirectLake, entity_name: "dim_date", schema_name: "gold", expression_source: "Server" },
+    ]
+    assert model.tables[2].partitions[0].kind is .CalculationGroup
+}
+
+test "hierarchy levels follow their ordinals" {
+    let model = sample_model()?
+    assert model.tables[1].hierarchies == [bloodpbi.model.Hierarchy {
+        name: "Calendar"
+        levels: [
+            bloodpbi.model.HierarchyLevel { name: "Month", column: "Month", ordinal: 0 },
+            bloodpbi.model.HierarchyLevel { name: "Day", column: "Date", ordinal: 1 },
+        ]
+        description: "By month"
+        display_folder: "Dates"
+        lineage_tag: "tag-calendar"
+    }]
+}
+
+test "calculation items follow their ordinals" {
+    let model = sample_model()?
+    assert model.tables[2].calculation_items == [
+        bloodpbi.model.CalculationItem { name: "Growth", expression: "1", format_string_expression: "\"0.0%\"", description: "Year over year", ordinal: 0 },
+        bloodpbi.model.CalculationItem { name: "Current", expression: "SELECTEDMEASURE()", ordinal: 1 },
+    ]
+}
+
+test "relationships name both ends and skip internal tables" {
+    let model = sample_model()?
+    assert model.relationships == [
+        bloodpbi.model.Relationship {
+            name: "rel"
+            from_table: "Sales"
+            from_column: "Date Key"
+            to_table: "Date"
+            to_column: "Date"
+            cross_filter: .BothDirections
+            relies_on_referential_integrity: true
+        },
+        bloodpbi.model.Relationship {
+            name: "spare"
+            from_table: "Sales"
+            from_column: "Order Key"
+            to_table: "Date"
+            to_column: "Month Number"
+            from_cardinality: .One
+            to_cardinality: .Many
+            is_active: false
+        },
+    ]
+}
+
+test "roles hold their members and row filters" {
+    let model = sample_model()?
+    assert model.roles == [
+        bloodpbi.model.Role {
+            name: "Readers"
+            description: "Regional readers"
+            model_permission: "read"
+            table_permissions: [bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region] = \"West\"" }]
+            members: ["ana@example.com", "bo@example.com"]
+        },
+        bloodpbi.model.Role { name: "Admins", model_permission: "administrator" },
+    ]
+}
+
+test "shared expressions name their query group" {
+    let model = sample_model()?
+    assert model.expressions == [
+        bloodpbi.model.SharedExpression {
+            name: "Server"
+            expression: "\"sql01\""
+            description: "Server name"
+            query_group: "Parameters"
+            lineage_tag: "tag-server"
+        },
+        bloodpbi.model.SharedExpression { name: "Helper", expression: "() => 1" },
+    ]
+}
+
+test "an older schema gives the same tables and relationships" {
+    let older = read_semantic_model(unpack(OLDER_DATABASE, OLDER_DATABASE_BYTES)?)?
+    let model = sample_model()?
+    assert older.relationships == model.relationships
+    assert older.tables[0].columns == model.tables[0].columns
+    assert older.tables[1].hierarchies == model.tables[1].hierarchies
+    assert older.tables[1].partitions[0] == model.tables[1].partitions[0]
+    assert older.tables[0].measures.is_empty()
+    assert older.roles.is_empty()
+}
+
+test "a database without the model tables is refused" {
+    let failure = (try read_semantic_model(unpack(BASIC_DATABASE, BASIC_DATABASE_BYTES)?)).err()
+    assert failure == .Some(Error { kind: .MissingTable, at: 0 })
+}

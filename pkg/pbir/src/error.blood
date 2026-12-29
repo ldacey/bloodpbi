@@ -1,0 +1,23 @@
+/// Typed failures of the report readers.
+namespace bloodpbi.pbir
+
+/// Input the reader refused. The path names the JSON property, after the file name and a # when the
+/// input is a set of files. The offset at counts bytes from the start of the JSON text that holds
+/// the fault, which may be a string inside another document.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub path: str = ""
+    pub at: u64 = 0
+}
+
+/// Why the reader refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidText
+    InvalidJson
+    WrongType
+    MissingValue
+    MissingPart
+    TooManyFields
+}

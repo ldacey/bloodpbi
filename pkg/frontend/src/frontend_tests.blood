@@ -1,0 +1,364 @@
+/// Tests for format detection and for artifacts decoded from single files, archives and folders.
+namespace bloodpbi.frontend
+
+priv fn table_names(artifact: bloodpbi.model.Artifact) -> Vec<str> {
+    let .Some(model) = artifact.semantic_model else { return [] }
+    [table.name.clone() for table in model.tables]
+}
+
+priv fn page_names(artifact: bloodpbi.model.Artifact) -> Vec<str> {
+    let .Some(report) = artifact.report else { return [] }
+    [page.display_name.clone() for page in report.pages]
+}
+
+priv fn query_names(artifact: bloodpbi.model.Artifact) -> Vec<str> {
+    let .Some(package) = artifact.mashup else { return [] }
+    [query.name.clone() for query in package.queries]
+}
+
+priv fn file_paths(artifact: bloodpbi.model.Artifact) -> Vec<str> {
+    [file.path.clone() for file in artifact.files]
+}
+
+priv fn stored_bytes(artifact: bloodpbi.model.Artifact) -> u64 {
+    let .Some(storage) = artifact.storage else { return 0 }
+    storage.total_bytes()
+}
+
+priv fn list_failure(text: str) -> Option<Error> {
+    (try decode_virtual_files_json(text)).err()
+}
+
+test "a .pbix archive gives its model, storage, report and queries" {
+    let bytes = archive_of([
+        text_file("Version", "1.28"),
+        bloodpbi.model.VirtualFile { path: "DataModel", bytes: data_model()? },
+        bloodpbi.model.VirtualFile { path: "DataMashup", bytes: mashup_stream()? },
+        bloodpbi.model.VirtualFile { path: "Report/Layout", bytes: bloodpbi.model.encode_utf16le(LAYOUT) },
+    ])?
+    let artifact = decode("reports/Retail.pbix", bytes)?
+    assert artifact.kind is .Pbix
+    assert artifact.name == "Retail.pbix"
+    assert table_names(artifact) == ["Sales"]
+    assert stored_bytes(artifact) == 110
+    assert query_names(artifact) == ["Region"]
+    assert page_names(artifact) == ["Overview"]
+    assert file_paths(artifact) == ["Version", "DataMashup", "Report/Layout"]
+}
+
+test "a .pbit archive gives the model of its schema" {
+    let bytes = archive_of([
+        bloodpbi.model.VirtualFile { path: "DataModelSchema", bytes: bloodpbi.model.encode_utf16le(MODEL_TMSL) },
+        text_file("Report/Layout", LAYOUT),
+    ])?
+    for name in ["Retail.pbit", "Retail.zip", ""] {
+        let artifact = decode(name, bytes)?
+        assert artifact.kind is .Pbit
+        assert table_names(artifact) == ["Sales"]
+        assert page_names(artifact) == ["Overview"]
+        assert artifact.storage.is_none() && artifact.mashup.is_none()
+    }
+}
+
+test "an archive can hold a PBIR report and no model" {
+    let bytes = archive_of(pbir_files("Report/"))?
+    let artifact = decode("Thin.pbix", bytes)?
+    assert artifact.kind is .Pbix
+    assert artifact.semantic_model.is_none()
+    assert page_names(artifact) == ["Overview"]
+    assert decode("Thin.pbit", bytes)?.kind is .Pbit
+}
+
+test "archive entries match without case" {
+    let artifact = decode("a.pbix", archive_of([text_file("report/LAYOUT", LAYOUT), text_file("datamodelschema", MODEL_TMSL)])?)?
+    assert page_names(artifact) == ["Overview"]
+    assert table_names(artifact) == ["Sales"]
+}
+
+test "archives without parts or with damaged ones are refused" {
+    let unrelated = archive_of([text_file("word/document.xml", "<a/>")])?
+    assert (try decode("a.zip", unrelated)).err() == .Some(.UnknownFormat { path: "a.zip" })
+    assert (try decode("a.pbix", b"not an archive")).err() is .Some(.Archive { .. })
+
+    let bad_layout = archive_of([text_file("Report/Layout", "{")])?
+    assert (try decode("a.pbix", bad_layout)).err() is .Some(.Report { .. })
+    let bad_schema = archive_of([text_file("DataModelSchema", "{}")])?
+    assert (try decode("a.pbit", bad_schema)).err() is .Some(.Tmsl { .. })
+    let bad_model = archive_of([text_file("DataModel", "zzz")])?
+    assert (try decode("a.pbix", bad_model)).err() is .Some(.Backup { .. })
+    let bad_mashup = archive_of([text_file("DataMashup", "zzz")])?
+    assert (try decode("a.pbix", bad_mashup)).err() is .Some(.Mashup { .. })
+
+    let two_models = archive_of([text_file("DataModel", "a"), text_file("DataModelSchema", MODEL_TMSL)])?
+    assert (try decode("a.pbix", two_models)).err() == .Some(.Ambiguous { first: "DataModel", second: "DataModelSchema" })
+    let repeated = archive_of([text_file("DataModel", "a"), text_file("datamodel", "b")])?
+    assert (try decode("a.pbix", repeated)).err() == .Some(.DuplicatePath { path: "datamodel" })
+}
+
+test "a cut or altered archive fails or decodes without a trap" {
+    let bytes = archive_of([
+        bloodpbi.model.VirtualFile { path: "DataModel", bytes: data_model()? },
+        text_file("Report/Layout", LAYOUT),
+    ])?
+    for length in 0..bytes.len() {
+        assert (try decode("a.pbix", bytes[..length])).is_err()
+    }
+    let refused: u64 = 0
+    for at in 0..bytes.len() {
+        let altered = bytes.clone()
+        altered[at] ^= 0x41
+        if (try decode("a.pbix", altered)).is_err() { refused += 1 }
+    }
+    assert refused > 0
+}
+
+test "a stored DataModel decodes like a compressed one and keeps its checksum" {
+    let files = [bloodpbi.model.VirtualFile { path: "DataModel", bytes: data_model()? }, text_file("Report/Layout", LAYOUT)]
+    let stored = archive_with(files, .Stored)?
+    assert decode("a.pbix", stored)?.semantic_model == decode("a.pbix", archive_of(files)?)?.semantic_model
+    assert decode("a.pbix", stored)?.storage == decode("a.pbix", archive_of(files)?)?.storage
+
+    let at = std.bytes.find(stored, 0, stored.len(), b"SQLite format 3")
+    assert at < stored.len()
+    stored[at] ^= 1
+    assert (try decode("a.pbix", stored)).err() == .Some(.Archive { path: "DataModel", cause: .CrcMismatch })
+}
+
+test "a compressed DataModel gives the same artifact as a plain one" {
+    let image = data_model()?
+    let plain = decode("DataModel", image)?
+    for kind in [bloodpbi.testfixtures.StreamKind.SingleThreaded, bloodpbi.testfixtures.StreamKind.MultiThreaded] {
+        let stream = bloodpbi.testfixtures.build_literal_stream(image, 3000, kind)
+        for artifact in [decode("DataModel", stream)?, decode("a.pbix", archive_of([bloodpbi.model.VirtualFile { path: "DataModel", bytes: stream.clone() }])?)?] {
+            assert artifact.semantic_model == plain.semantic_model
+            assert stored_bytes(artifact) == 110
+        }
+        assert (try decode("DataModel", stream[..stream.len() - 1])).err() is .Some(.Compression { .. })
+        stream[std.bytes.find(stream, 0, stream.len(), b"\x2A\xD7\x86\x4E")] ^= 1
+        assert (try decode("DataModel", stream)).err() is .Some(.Compression { .. })
+    }
+}
+
+test "the content decides the format of a single file" {
+    assert decode("a", bloodpbi.model.encode_utf16le(LAYOUT))?.kind is .ReportLayout
+    assert decode("a", MODEL_TMSL)?.kind is .Bim
+    assert decode("a", "\u{FEFF} $MODEL_TMSL")?.kind is .Bim
+    assert decode("a", MODEL_DATAFLOW)?.kind is .Dataflow
+    assert decode("a", SECTION)?.kind is .Dataflow
+    assert decode("a", mashup_stream()?)?.kind is .DataMashup
+    assert decode("a", mashup_xml()?)?.kind is .DataMashup
+    assert decode("a", data_model()?)?.kind is .Abf
+    assert decode("a", metadata_database()?)?.kind is .MetadataSqlite
+}
+
+test "the name decides the format of an unclear file" {
+    assert decode("Sales.TMDL", MODEL_TMDL)?.kind is .Tmdl
+    assert detect_kind("model.bim", "{}") is .Some(.Bim)
+    assert detect_kind("x/DataModelSchema", "{}") is .Some(.Bim)
+    assert detect_kind("a.mashup", "") is .Some(.DataMashup)
+    assert detect_kind("x/DataMashup", "") is .Some(.DataMashup)
+    assert detect_kind("x/model.json", "{}") is .Some(.Dataflow)
+    assert detect_kind("x/mashup.pq", "") is .Some(.Dataflow)
+    assert detect_kind("a.pbit", "") is .Some(.Pbit)
+}
+
+test "a layout with a model property is a model" {
+    assert detect_kind("a.json", r#"{"sections":[],"model":{}}"#) is .Some(.Bim)
+    assert detect_kind("a.json", r#"{"sections":[],"tables":[]}"#) is .Some(.Bim)
+    assert detect_kind("a.json", r#"{"sections":{}}"#) is .None
+}
+
+test "unknown content is refused" {
+    for text in ["", " ", "hello", "{", "[]", "{}", "<a/>", "\0\0\0"] {
+        assert (try decode("notes.txt", text)).err() == .Some(.UnknownFormat { path: "notes.txt" })
+    }
+}
+
+test "single files give the parts they hold" {
+    let backup = decode("DataModel", data_model()?)?
+    assert table_names(backup) == ["Sales"]
+    assert stored_bytes(backup) == 110
+
+    let metadata = decode("metadata.sqlitedb", metadata_database()?)?
+    assert table_names(metadata) == ["Sales"]
+    let .Some(storage) = metadata.storage else { return assert false }
+    assert storage.metadata_sqlite_bytes == METADATA_DATABASE_BYTES
+    assert storage.total_bytes() == 0
+
+    assert query_names(decode("item1.xml", mashup_xml()?)?) == ["Region"]
+    let dataflow = decode("model.json", MODEL_DATAFLOW)?
+    assert table_names(dataflow) == ["Sales"]
+    assert query_names(dataflow) == ["Sales"]
+    assert query_names(decode("mashup.pq", SECTION)?) == ["Region"]
+    assert page_names(decode("Layout", LAYOUT)?) == ["Overview"]
+    assert table_names(decode("tables/Sales.tmdl", MODEL_TMDL)?) == ["Sales"]
+    assert table_names(decode("model.bim", MODEL_TMSL)?) == ["Sales"]
+}
+
+test "a hint sets the format" {
+    assert table_names(decode_with_hint("", "tmdl", MODEL_TMDL)?) == ["Sales"]
+    assert table_names(decode_with_hint("Sales", "TMDL", MODEL_TMDL)?) == ["Sales"]
+    assert table_names(decode_with_hint("", "bim", MODEL_TMSL)?) == ["Sales"]
+    assert page_names(decode_with_hint("", "ReportLayout", LAYOUT)?) == ["Overview"]
+    assert query_names(decode_with_hint("", "DataMashup", mashup_stream()?)?) == ["Region"]
+    assert table_names(decode_with_hint("", "dataflow", MODEL_DATAFLOW)?) == ["Sales"]
+    assert table_names(decode_with_hint("", "PBI_DATAFLOW", MODEL_DATAFLOW)?) == ["Sales"]
+    assert table_names(decode_with_hint("", "abf", data_model()?)?) == ["Sales"]
+    assert table_names(decode_with_hint("", "metadataSqlite", metadata_database()?)?) == ["Sales"]
+    assert decode_with_hint("", "pbit", archive_of(pbir_files("Report/"))?)?.kind is .Pbit
+    assert page_names(decode_with_hint("a.json", "", LAYOUT)?) == ["Overview"]
+}
+
+test "a wrong hint is refused" {
+    assert (try decode_with_hint("a", "xlsx", LAYOUT)).err() == .Some(.UnknownHint { hint: "xlsx" })
+    assert (try decode_with_hint("a", "bim", LAYOUT)).err() is .Some(.Tmsl { .. })
+    assert (try decode_with_hint("a", "pbix", LAYOUT)).err() is .Some(.Archive { .. })
+    assert (try decode_with_hint("a", "tmdl", "???")).err() is .Some(.Tmdl { .. })
+    assert (try decode_with_hint("a", "reportLayout", MODEL_TMSL)).err() is .Some(.Report { .. })
+    assert (try decode_with_hint("a", "dataMashup", LAYOUT)).err() is .Some(.Mashup { .. })
+    assert (try decode_with_hint("a", "dataflow", LAYOUT)).err() is .Some(.Dataflow { .. })
+    assert (try decode_with_hint("a", "abf", LAYOUT)).err() is .Some(.Backup { .. })
+    assert (try decode_with_hint("a", "metadataSqlite", LAYOUT)).err() is .Some(.Metadata { .. })
+    assert (try decode_with_hint("a.pbip", "pbip", "{}")).err() == .Some(.UnknownFormat { path: "a.pbip" })
+}
+
+test "a PBIP folder joins its model and report" {
+    let files = pbir_files("Retail.Report/")
+    files.push(text_file("Retail.pbip", "{}"))
+    files.push(text_file("Retail.SemanticModel\\definition\\tables\\Sales.tmdl", MODEL_TMDL))
+    files.push(text_file("Retail.SemanticModel/definition/model.tmdl", "model Model\n\tculture: en-US\n"))
+    files.push(text_file("Retail.SemanticModel/TMDLScripts/Draft.tmdl", "createOrReplace\n\n\ttable Draft\n"))
+    let artifact = decode_files("projects/Retail", files)?
+    assert artifact.kind is .Pbip
+    assert artifact.name == "Retail"
+    assert table_names(artifact) == ["Sales"]
+    let .Some(model) = artifact.semantic_model else { return assert false }
+    assert model.culture == "en-US"
+    let .Some(report) = artifact.report else { return assert false }
+    assert report.name == "Retail"
+    assert report.pages[0].visuals[0].visual_type == "card"
+    assert artifact.files.len() == 8
+    assert file_paths(artifact).contains("Retail.SemanticModel/definition/tables/Sales.tmdl")
+}
+
+test "older projects hold a model.bim and a report.json" {
+    let artifact = decode_files("Retail", [
+        text_file("Retail.Dataset/model.bim", MODEL_TMSL),
+        text_file("Retail.Report/report.json", LAYOUT),
+    ])?
+    assert artifact.kind is .Pbip
+    assert table_names(artifact) == ["Sales"]
+    assert page_names(artifact) == ["Overview"]
+}
+
+test "a folder with one part takes the kind of that part" {
+    assert decode_files("a", [text_file("tables/Sales.tmdl", MODEL_TMDL), text_file("model.tmdl", "model Model\n")])?.kind is .Tmdl
+    assert decode_files("a", [text_file("x/model.bim", MODEL_TMSL)])?.kind is .Bim
+    assert decode_files("a", [text_file("x/DataModelSchema", MODEL_TMSL)])?.kind is .Bim
+    assert decode_files("a", pbir_files(""))?.kind is .Pbir
+    assert decode_files("a", [text_file("x/Report/Layout", LAYOUT)])?.kind is .ReportLayout
+    assert decode_files("a", [bloodpbi.model.VirtualFile { path: "DataMashup", bytes: mashup_stream()? }])?.kind is .DataMashup
+    assert decode_files("a", [text_file("Retail/model.json", MODEL_DATAFLOW)])?.kind is .Dataflow
+    let gen2_flow = decode_files("Sales.Dataflow", [
+        text_file("Sales.Dataflow/mashup.pq", SECTION),
+        text_file("Sales.Dataflow/queryMetadata.json", r#"{"queriesMetadata":{"Region":{"loadEnabled":false}}}"#),
+    ])?
+    assert gen2_flow.kind is .Dataflow
+    assert query_names(gen2_flow) == ["Region"]
+    assert !(gen2_flow.mashup ?? bloodpbi.model.MashupPackage {}).queries[0].is_load_enabled
+    assert decode_files("a", [bloodpbi.model.VirtualFile { path: "DataModel", bytes: data_model()? }])?.kind is .Abf
+}
+
+test "an unpacked archive takes the kind of the archive" {
+    let layout = text_file("a/Report/Layout", LAYOUT)
+    let packed = bloodpbi.model.VirtualFile { path: "a/DataModel", bytes: data_model()? }
+    let artifact = decode_files("a", [layout.clone(), packed])?
+    assert artifact.kind is .Pbix
+    assert stored_bytes(artifact) == 110
+    assert decode_files("a", [layout, text_file("a/DataModelSchema", MODEL_TMSL)])?.kind is .Pbit
+}
+
+test "an unpacked DataModel gives its model and storage" {
+    let artifact = decode_files("model.0.db", data_model_files()?)?
+    assert artifact.kind is .Abf
+    assert table_names(artifact) == ["Sales"]
+    let .Some(storage) = artifact.storage else { return assert false }
+    assert storage.tables[0].columns[0].data_bytes == 40
+    assert storage.tables[0].columns[0].dictionary_bytes == 70
+}
+
+test "a PBIR definition beats a report.json in the same folder" {
+    let files = pbir_files("A.Report/")
+    files.push(text_file("A.Report/report.json", "damaged"))
+    assert decode_files("a", files)?.kind is .Pbir
+}
+
+test "the root of a definition does not depend on its object folders" {
+    assert tmdl_root("A/definition/model.tmdl") == "A/definition"
+    assert tmdl_root("A/Definition/tables/T.tmdl") == "A/Definition"
+    assert tmdl_root("A/definition/calendars/deep/T.tmdl") == "A/definition"
+    assert tmdl_root("definition/T.tmdl") == "definition"
+    assert tmdl_root("A/Tables/T.tmdl") == "A"
+    assert tmdl_root("A/T.tmdl") == "A"
+    assert tmdl_root("tables/T.tmdl") == ""
+    assert tmdl_root("T.tmdl") == ""
+}
+
+test "two projects in one folder are refused" {
+    let models = [text_file("A/definition/tables/T.tmdl", MODEL_TMDL), text_file("B/definition/tables/T.tmdl", MODEL_TMDL)].to_vec()
+    assert (try decode_files("a", models)).err()
+        == .Some(.Ambiguous { first: "A/definition/tables/T.tmdl", second: "B/definition/tables/T.tmdl" })
+
+    let formats = [text_file("A/model.bim", MODEL_TMSL), text_file("A/definition/model.tmdl", MODEL_TMDL)].to_vec()
+    assert (try decode_files("a", formats)).err() is .Some(.Ambiguous { .. })
+
+    let reports = pbir_files("A.Report/")
+    reports.push(text_file("B.Report/report.json", LAYOUT))
+    assert (try decode_files("a", reports)).err() is .Some(.Ambiguous { .. })
+
+    let mashups = [text_file("a.mashup", ""), text_file("b.mashup", "")].to_vec()
+    assert (try decode_files("a", mashups)).err() == .Some(.Ambiguous { first: "a.mashup", second: "b.mashup" })
+
+    let dataflows = [text_file("A.Dataflow/mashup.pq", SECTION), text_file("B.Dataflow/mashup.pq", SECTION)].to_vec()
+    assert (try decode_files("a", dataflows)).err()
+        == .Some(.Ambiguous { first: "A.Dataflow/mashup.pq", second: "B.Dataflow/mashup.pq" })
+
+    let duplicate_scripts = [text_file("A.Dataflow/a.pq", SECTION), text_file("A.Dataflow/b.pq", SECTION)].to_vec()
+    assert (try decode_files("a", duplicate_scripts)).err()
+        == .Some(.Ambiguous { first: "A.Dataflow/a.pq", second: "A.Dataflow/b.pq" })
+
+    let mixed_model_and_flow = [text_file("A.Dataflow/mashup.pq", SECTION), text_file("B.Dataset/model.bim", MODEL_TMSL)].to_vec()
+    assert (try decode_files("a", mixed_model_and_flow)).err()
+        == .Some(.Ambiguous { first: "A.Dataflow/mashup.pq", second: "B.Dataset/model.bim" })
+}
+
+test "folders without parts or with repeated paths are refused" {
+    assert (try decode_files("a", [])).err() == .Some(.UnknownFormat { path: "a" })
+    assert (try decode_files("a", [text_file("Readme.md", "")])).err() == .Some(.UnknownFormat { path: "a" })
+    assert (try decode_files("a", [text_file("x/model.bim", ""), text_file("/x//model.bim", "")])).err()
+        == .Some(.DuplicatePath { path: "x/model.bim" })
+}
+
+test "a file list holds text and base64 content" {
+    let files = decode_virtual_files_json(r#"[{"path":"a.txt","text":"Größe\t1"},{"path":"b","base64":"AP8="}]"#)?
+    assert files == [
+        text_file("a.txt", "Größe\t1"),
+        bloodpbi.model.VirtualFile { path: "b", bytes: b"\x00\xFF" },
+    ]
+    assert decode_virtual_files_json("[]")?.is_empty()
+}
+
+test "a malformed file list is refused at its item" {
+    assert list_failure("") is .Some(.FileList { fault: .InvalidJson, .. })
+    assert list_failure("[") is .Some(.FileList { fault: .InvalidJson, .. })
+    assert list_failure("{}") == .Some(.FileList { fault: .WrongType, path: "", at: 0 })
+    assert list_failure("[1]") == .Some(.FileList { fault: .WrongType, path: "[0]", at: 0 })
+    assert list_failure(r#"[{"text":""}]"#) == .Some(.FileList { fault: .MissingPath, path: "[0]", at: 0 })
+    assert list_failure(r#"[{"path":"","text":""}]"#) == .Some(.FileList { fault: .MissingPath, path: "[0]", at: 0 })
+    assert list_failure(r#"[{"path":1,"text":""}]"#) == .Some(.FileList { fault: .WrongType, path: "[0].path", at: 0 })
+    assert list_failure(r#"[{"path":"a","text":null}]"#) == .Some(.FileList { fault: .WrongType, path: "[0].text", at: 0 })
+    assert list_failure(r#"[{"path":"a","text":""},{"path":"b"}]"#) == .Some(.FileList { fault: .MissingContent, path: "[1]", at: 0 })
+    assert list_failure(r#"[{"path":"a","text":"","base64":""}]"#) == .Some(.FileList { fault: .MissingContent, path: "[0]", at: 0 })
+    let bad_content = list_failure(r#"[{"path":"a","base64":"?"}]"#)
+    assert bad_content is .Some(.FileList { fault: .InvalidBase64, .. })
+}

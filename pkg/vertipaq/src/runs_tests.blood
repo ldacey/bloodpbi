@@ -1,0 +1,156 @@
+/// Tests for segment descriptions and for decoding data IDs run by run.
+namespace bloodpbi.vertipaq
+
+/// Decodes a whole segment in chunks of one size.
+priv fn read_in_chunks(built: BuiltSegment, chunk: u64) -> Vec<u32> fails { Error } {
+    let ids: Vec<u32> = []
+    let cursor = RunCursor {}
+    while cursor.row < built.segment.row_count {
+        let count = std.num.min(chunk, built.segment.row_count - cursor.row)
+        append_data_ids(built.bytes, built.segment, mut cursor, count, mut ids)?
+    }
+    ids
+}
+
+priv fn read_failure(built: BuiltSegment) -> Option<Error.Kind> {
+    let .Some(error) = (try read_in_chunks(built, 3)).err() else { return .None }
+    .Some(error.kind)
+}
+
+/// Data IDs that mix packed rows with runs and stay within a bit width.
+priv fn mixed_ids(width: u64, base: u64) -> Vec<u64> {
+    let mask: u64 = (1 << width) - 1
+    let ids: Vec<u64> = []
+    for index in 0..40 {
+        ids.push(base + (index * 0x9E37_79B1 & mask))
+        if index % 9 == 4 {
+            for _ in 0..index + 3 {
+                ids.push(base + (index & mask))
+            }
+        }
+    }
+    ids
+}
+
+test "every bit width decodes the same in chunks of any size" {
+    for width in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21] {
+        let ids = mixed_ids(width, 3)
+        let built = build_segment(ids, width)
+        assert built.segment.packed_row_count > 0 && built.segment.packed_row_count < built.segment.row_count
+        for chunk in [1u64, 2, 7, 64, 1000] {
+            assert [id.to_u64() for id in read_in_chunks(built, chunk)?] == ids
+        }
+    }
+}
+
+test "32-bit data IDs reach the largest one" {
+    let ids: Vec<u64> = [3, 0xFFFF_FFFF, 3, 70_000]
+    assert [id.to_u64() for id in read_in_chunks(build_segment(ids, 32), 3)?] == ids
+}
+
+test "a segment with NULLs counts packed rows from the NULL ID" {
+    let ids: Vec<u64> = [9, 2, 8, 2, 2, 2, 2, 9, 9, 2]
+    let built = build_segment(ids, 3)
+    assert built.segment.has_nulls && built.segment.min_data_id == 8
+    assert [id.to_u64() for id in read_in_chunks(built, 4)?] == ids
+}
+
+test "a lone zero word stands for any number of rows" {
+    let built = build_segment([5, 5], 1)
+    built.segment.row_count = 200
+    built.segment.packed_row_count = 200
+    built.bytes.put_u32_le(12, 200)
+    assert read_in_chunks(built, 77)? == Vec.filled(200, 5)
+}
+
+test "a sequence counts up without stored words" {
+    let built = build_sequence(3, 150)
+    assert read_in_chunks(built, 64)? == [(row + 3).to_u32() for row in 0..150]
+
+    let past_end = build_sequence(3, 150)
+    past_end.segment.min_data_id = MAX_DATA_ID - 10
+    assert read_failure(past_end) is .Some(.BadSegments)
+}
+
+test "skipped rows leave the cursor where reading them would" {
+    let built = build_segment(mixed_ids(5, 3), 5)
+    for count in 0..built.segment.row_count {
+        let read = RunCursor {}
+        let skipped = RunCursor {}
+        let ids: Vec<u32> = []
+        append_data_ids(built.bytes, built.segment, mut read, count, mut ids)?
+        skip_rows(built.bytes, built.segment, mut skipped, count)?
+        assert ids.len() == count
+        assert skipped == read
+    }
+}
+
+test "a later chunk never reads an earlier run again" {
+    let built = build_segment(mixed_ids(4, 3), 4)
+    let whole = read_in_chunks(built, 1000)?
+    let cursor = RunCursor {}
+    let ids: Vec<u32> = []
+    append_data_ids(built.bytes, built.segment, mut cursor, 60, mut ids)?
+    assert cursor.next_run > 3
+    for index in 8..cursor.next_run * 8 + 8 {
+        built.bytes[index] = 0xEE
+    }
+    append_data_ids(built.bytes, built.segment, mut cursor, whole.len() - 60, mut ids)?
+    assert ids == whole
+}
+
+test "descriptions keep every field of every segment" {
+    let segments = [build_segment(mixed_ids(12, 3), 12), build_segment([2, 9, 2], 3), build_sequence(3, 9)]
+    let listed = list_segments(describe_segments(segments))?
+    assert listed == [built.segment.clone() for built in segments]
+
+    let plain = build_segment([3, 4], 32)
+    plain.segment.compression_class = PACKED_CLASS_BASE + 32
+    plain.segment.packed_class = 1
+    assert list_segments(describe_segments([move plain]))?[0].bit_width == 32
+}
+
+test "a file splits into the segments its description counts" {
+    let segments = [build_segment(mixed_ids(9, 3), 9), build_segment([3, 3, 3], 1), build_segment([4, 5], 2)]
+    let bytes = join_segments(segments)
+    assert split_segments(bytes.clone(), 3)? == [built.bytes.clone() for built in segments]
+    assert (try split_segments(bytes.clone(), 2)).is_err()
+    assert (try split_segments(bytes.clone(), 4)).is_err()
+    for length in 0..bytes.len() {
+        assert (try split_segments(bytes[..length].to_vec(), 3)).is_err()
+    }
+}
+
+test "damaged segments are refused" {
+    let short = build_segment([3, 4, 5], 2)
+    short.segment.row_count = 500
+    assert read_failure(short) is .Some(.BadSegments)
+
+    let unpacked = build_segment([3, 4, 5], 2)
+    unpacked.segment.packed_row_count = 2
+    assert read_failure(unpacked) is .Some(.BadSegments)
+
+    let unknown = build_segment([3, 4, 5], 2)
+    unknown.segment.bit_width = 0
+    assert read_failure(unknown) is .Some(.UnsupportedSegment)
+
+    let too_wide = build_segment([3, 4, 5], 2)
+    too_wide.segment.min_data_id = MAX_DATA_ID
+    assert read_failure(too_wide) is .Some(.BadSegments)
+
+    let few_words = build_segment([id % 7 + 3 for id in 0..200], 3)
+    few_words.segment.bit_width = 32
+    assert read_failure(few_words) is .Some(.Truncated)
+
+    let lone_word = build_segment([3, 4, 5], 2)
+    lone_word.segment.bit_width = 32
+    assert read_failure(lone_word) is .Some(.Truncated)
+
+    let huge = build_segment([3, 4, 5], 2)
+    huge.bytes.put_u64_le(0, std.u64.MAX)
+    assert read_failure(huge) is .Some(.Truncated)
+
+    let inverted = build_segment([3, 4, 5], 2)
+    inverted.segment.packed_row_count = 4
+    assert (try list_segments(describe_segments([move inverted]))).is_err()
+}

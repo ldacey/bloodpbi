@@ -1,0 +1,265 @@
+/// Finds the storage files that hold the rows of one table.
+namespace bloodpbi.vertipaq
+
+/// One table and the columns to read from it, in the order of the result.
+@derive(Show)
+pub struct TablePlan {
+    pub table: str
+    pub columns: Vec<ColumnPlan>
+}
+
+/// One column and the files that store it. A column that stores no rows has no data files.
+@derive(Show)
+pub struct ColumnPlan {
+    pub name: str
+    pub data_type: bloodpbi.model.DataType
+    /// The path of the .dictionary file, or None for a column that needs none.
+    pub dictionary_path: Option<str> = .None
+    /// The .idf files in row order, one for each partition.
+    pub data_files: Vec<DataFile> = []
+    /// For a value-encoded column, a value is its data ID plus base_id, divided by magnitude. The
+    /// magnitude of any other column is 0.
+    pub base_id: i64 = 0
+    pub magnitude: f64 = 0.0
+}
+
+/// The segments of one column partition.
+@derive(Eq, Show)
+pub struct DataFile {
+    pub path: str
+    pub metadata_path: str
+}
+
+/// One visible table with its columns and storage IDs.
+priv struct PlannedTableMeta {
+    name: str
+    columns: Vec<bloodpbi.model.Column>
+    storage_ids: Vec<i64>
+}
+
+/// Plans tables from a parsed metadata.sqlitedb and backup file list.
+pub struct TablePlanner {
+    priv tables: Vec<PlannedTableMeta>
+    priv storage: StorageIndex
+}
+
+/// Parses metadata.sqlitedb once so multiple tables can be planned without re-reading SQLite.
+pub fn TablePlanner.open(metadata: [u8], files: [StoredFile]) -> TablePlanner fails { Error } {
+    let database = open_database(metadata)?
+    let table_rows = database.read_table(metadata, "Table")?
+    let column_rows = database.read_table(metadata, "Column")?
+    let storage = read_storage_index(metadata, database, files)?
+
+    let tables: Vec<PlannedTableMeta> = []
+    let slots: Vec<IdItem<u64>> = []
+    let id_col = table_rows.find_column("ID")
+    let name_col = table_rows.find_column("Name")
+    let flags_col = table_rows.find_column("SystemFlags")
+    for row in table_rows.rows {
+        if id_at(row, flags_col) & SYSTEM_TABLE_FLAG != 0 { continue }
+        slots.push(IdItem { id: id_at(row, id_col), value: tables.len() })
+        tables.push(PlannedTableMeta { name: text_at(row, name_col), columns: [], storage_ids: [] })
+    }
+
+    let table_index = index_ids(move slots)
+    let owner_col = column_rows.find_column("TableID")
+    let storage_col = column_rows.find_column("ColumnStorageID")
+    for row in column_rows.rows {
+        let .Some(slot) = find_id(table_index, id_at(row, owner_col)) else { continue }
+        tables[slot].columns.push(read_column(column_rows, row))
+        tables[slot].storage_ids.push(id_at(row, storage_col))
+    }
+    TablePlanner { tables, storage }
+}
+
+/// Visible table names that contain at least one non-RowNumber column.
+pub fn TablePlanner.table_names(planner: TablePlanner) -> Vec<str> {
+    let names: Vec<str> = []
+    for table in planner.tables {
+        if table.columns.any({ column => !(column.kind is .RowNumber) }) {
+            names.push(table.name.clone())
+        }
+    }
+    names
+}
+
+/// Plans how to read one table from an opened planner. Names match without ASCII case.
+pub fn TablePlanner.plan(
+    planner: TablePlanner,
+    table_name: str,
+    columns: Option<[str]>,
+) -> TablePlan fails { Error } {
+    let found = planner.tables.find_index { table => bloodpbi.model.eq_ignore_ascii_case(table.name, table_name) }
+    let .Some(table_index) = found else { fail Error { kind: .MissingTable, at: 0 } }
+
+    let table = planner.tables[table_index]
+    let plan = TablePlan { table: table.name.clone(), columns: [] }
+    for position in select_columns(table.columns, columns)? {
+        plan.columns.push(plan_column(table.columns[position], table.storage_ids[position], planner.storage)?)
+    }
+    plan
+}
+
+/// Plans how to read a table from the bytes of metadata.sqlitedb and the files of the backup. Names
+/// match without ASCII case, and engine-internal tables are never found. The columns keep the order
+/// of the request. Without one, the plan has every column except the row number.
+pub fn plan_table(
+    metadata: [u8],
+    files: [StoredFile],
+    table_name: str,
+    columns: Option<[str]>,
+) -> TablePlan fails { Error } {
+    TablePlanner.open(metadata, files)?.plan(table_name, columns)?
+}
+
+/// The positions of the requested columns, or of every column that is not a row number.
+priv fn select_columns(columns: Vec<bloodpbi.model.Column>, names: Option<[str]>) -> Vec<u64> fails { Error } {
+    let selected: Vec<u64> = []
+    let .Some(requested) = names else {
+        for index in 0..columns.len() {
+            if !(columns[index].kind is .RowNumber) { selected.push(index) }
+        }
+        return selected
+    }
+    for index in 0..requested.len() {
+        let found = columns.find_index { column => bloodpbi.model.eq_ignore_ascii_case(column.name, requested[index]) }
+        let .Some(position) = found else { fail Error { kind: .MissingColumn, at: index } }
+        selected.push(position)
+    }
+    selected
+}
+
+/// The storage tables of the metadata and the paths of the files they name.
+priv struct StorageIndex {
+    columns: TableRows
+    column_index: IdIndex<u64>
+    dictionaries: TableRows
+    dictionary_index: IdIndex<u64>
+    partitions: Vec<PartitionFile>
+    /// The position in the backup of each storage file, by its ID.
+    paths: IdIndex<u64>
+    files: Vec<ListedFile>
+}
+
+/// The .idf file of a column in one partition, with the position of that partition in the table.
+@derive(Copy)
+priv struct PartitionFile {
+    column_storage_id: i64
+    position: i64
+    file_id: i64
+}
+
+priv fn read_storage_index(bytes: [u8], database: Database, files: [StoredFile]) -> StorageIndex fails { Error } {
+    let listed = [ListedFile { key: file_key(file.path), path: file.path.clone() } for file in files]
+    listed.sort_by { left, right => left.key.cmp(right.key) }
+    let columns = read_optional(bytes, database, "ColumnStorage")?
+    let dictionaries = read_optional(bytes, database, "DictionaryStorage")?
+    StorageIndex {
+        column_index: index_rows(columns)
+        columns
+        dictionary_index: index_rows(dictionaries)
+        dictionaries
+        partitions: read_partition_files(bytes, database)?
+        paths: index_paths(bytes, database, listed)?
+        files: listed
+    }
+}
+
+/// The .idf files of every column, sorted by column and then in the row order of the table.
+priv fn read_partition_files(bytes: [u8], database: Database) -> Vec<PartitionFile> fails { Error } {
+    let partitions = read_optional(bytes, database, "PartitionStorage")?
+    let partition_index = index_rows(partitions)
+    let positions = partitions.find_column("StoragePosition")
+    let table = read_optional(bytes, database, "ColumnPartitionStorage")?
+    let column_storage_id = table.find_column("ColumnStorageID")
+    let partition_id = table.find_column("PartitionStorageID")
+    let file_id = table.find_column("StorageFileID")
+    let files: Vec<PartitionFile> = []
+    for row in table.rows {
+        let .Some(partition) = find_id(partition_index, id_at(row, partition_id)) else { continue }
+        files.push(PartitionFile {
+            column_storage_id: id_at(row, column_storage_id)
+            position: id_at(partitions.rows[partition], positions)
+            file_id: id_at(row, file_id)
+        })
+    }
+    files.sort_by { left, right =>
+        left.column_storage_id.cmp(right.column_storage_id).then(left.position.cmp(right.position))
+    }
+    files
+}
+
+/// Maps the ID of every storage file that the backup lists to its position in the sorted list.
+priv fn index_paths(bytes: [u8], database: Database, listed: Vec<ListedFile>) -> IdIndex<u64> fails { Error } {
+    let folders = read_optional(bytes, database, "StorageFolder")?
+    let folder_index = index_rows(folders)
+    let folder_path = folders.find_column("Path")
+    let table = read_optional(bytes, database, "StorageFile")?
+    let id = table.find_column("ID")
+    let name = table.find_column("FileName")
+    let folder_id = table.find_column("StorageFolderID")
+    let items: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        let path = text_at(row, name)
+        if find_id(folder_index, id_at(row, folder_id)) is .Some(folder) {
+            path = "${text_at(folders.rows[folder], folder_path)}/$path"
+        }
+        if find_listed(listed, file_key(path)) is .Some(position) { items.push(IdItem { id: id_at(row, id), value: position }) }
+    }
+    index_ids(move items)
+}
+
+/// A file of the backup and the key that files are sorted and found by.
+priv struct ListedFile {
+    key: str
+    path: str
+}
+
+priv fn find_listed(files: Vec<ListedFile>, key: str) -> Option<u64> {
+    let low: u64 = 0
+    let high = files.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if files[middle].key.cmp(key) is .Less { low = middle + 1 } else { high = middle }
+    }
+    if low < files.len() && files[low].key == key { .Some(low) } else { .None }
+}
+
+priv fn plan_column(
+    column: bloodpbi.model.Column,
+    storage_id: i64,
+    storage: StorageIndex,
+) -> ColumnPlan fails { Error } {
+    let plan = ColumnPlan { name: column.name.clone(), data_type: column.data_type }
+    let .Some(position) = find_id(storage.column_index, storage_id) else { return plan }
+
+    let dictionary_id = id_of(storage.columns, storage.columns.rows[position], "DictionaryStorageID")
+    if find_id(storage.dictionary_index, dictionary_id) is .Some(dictionary) {
+        let row = storage.dictionaries.rows[dictionary]
+        let file_id = id_of(storage.dictionaries, row, "StorageFileID")
+        if file_id != 0 {
+            plan.dictionary_path = .Some(path_of(storage, file_id)?)
+        } else {
+            plan.base_id = id_of(storage.dictionaries, row, "BaseId")
+            plan.magnitude = real_at(row, storage.dictionaries.find_column("Magnitude"))
+        }
+    }
+    for partition in storage.partitions {
+        if partition.column_storage_id != storage_id { continue }
+        let path = path_of(storage, partition.file_id)?
+        let metadata_path = metadata_path_of(storage, path)?
+        plan.data_files.push(DataFile { path, metadata_path })
+    }
+    plan
+}
+
+priv fn path_of(storage: StorageIndex, file_id: i64) -> str fails { Error } {
+    let .Some(position) = find_id(storage.paths, file_id) else { fail Error { kind: .MissingFile, at: 0 } }
+    storage.files[position].path.clone()
+}
+
+/// The path of the .idfmeta file next to an .idf file.
+priv fn metadata_path_of(storage: StorageIndex, path: str) -> str fails { Error } {
+    let .Some(position) = find_listed(storage.files, file_key("${path}meta")) else { fail Error { kind: .MissingFile, at: 0 } }
+    storage.files[position].path.clone()
+}

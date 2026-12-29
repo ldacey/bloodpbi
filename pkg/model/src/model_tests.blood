@@ -1,0 +1,435 @@
+/// Tests for the shared model types, text decoders, path helpers and binary readers.
+namespace bloodpbi.model
+
+priv fn failure_of_utf16le(bytes: [u8]) -> Option<DecodeError> {
+    (try decode_utf16le(bytes)).err()
+}
+
+priv fn failure_of_auto(bytes: [u8]) -> Option<DecodeError> {
+    (try decode_text_auto(bytes)).err()
+}
+
+priv fn sales_table() -> Table {
+    Table {
+        name: "Sales"
+        columns: [
+            Column { name: "OrderKey", data_type: .Int64, is_key: true },
+            Column { name: "Net Amount", data_type: .Decimal },
+        ]
+        measures: [
+            Measure { name: "Total Sales", expression: "SUM(Sales[Net Amount])" },
+            Measure { name: "Order Count", expression: "COUNTROWS(Sales)" },
+        ]
+        hierarchies: [Hierarchy {
+            name: "Calendar"
+            levels: [HierarchyLevel { name: "Year", column: "Year" }]
+        }]
+    }
+}
+
+priv fn sales_model() -> SemanticModel {
+    SemanticModel {
+        name: "Retail"
+        tables: [Table { name: "Date", columns: [Column { name: "Year" }] }, sales_table()]
+    }
+}
+
+test "artifact kind names round trip" {
+    for kind in ArtifactKind.ALL {
+        assert ArtifactKind.from_name(kind.as_str()) == .Some(kind)
+    }
+    assert ArtifactKind.from_name("PBIX") == .Some(.Pbix)
+    assert ArtifactKind.from_name("datamashup") == .Some(.DataMashup)
+    assert ArtifactKind.from_name("dataflow") == .Some(.Dataflow)
+    assert ArtifactKind.from_name("PBI_DATAFLOW") == .Some(.Dataflow)
+    assert ArtifactKind.from_name("pbiDataflow") == .Some(.Dataflow)
+    assert ArtifactKind.from_name("abf") == .Some(.Abf)
+    assert ArtifactKind.from_name("metadataSqlite") == .Some(.MetadataSqlite)
+    assert ArtifactKind.from_name("xlsx") is .None
+}
+
+test "severity names round trip and order from info to error" {
+    for severity in Severity.ALL {
+        assert Severity.from_name(severity.as_str()) == .Some(severity)
+    }
+    assert Severity.Info < Severity.Warning
+    assert Severity.Warning < Severity.Error
+    assert Severity.from_name("fatal") is .None
+}
+
+test "data type names and codes round trip" {
+    for kind in DataType.ALL {
+        assert DataType.from_name(kind.as_str()) == .Some(kind)
+        assert DataType.from_tmschema_code(kind.tmschema_code()) == .Some(kind)
+    }
+    assert DataType.from_name("DATETIME") == .Some(.DateTime)
+    assert DataType.from_name("") is .None
+}
+
+test "data type codes follow the tabular object model" {
+    assert DataType.from_tmschema_code(2) == .Some(.String)
+    assert DataType.from_tmschema_code(6) == .Some(.Int64)
+    assert DataType.from_tmschema_code(8) == .Some(.Double)
+    assert DataType.from_tmschema_code(9) == .Some(.DateTime)
+    assert DataType.from_tmschema_code(10) == .Some(.Decimal)
+    assert DataType.from_tmschema_code(11) == .Some(.Boolean)
+    assert DataType.from_tmschema_code(17) == .Some(.Binary)
+    assert DataType.from_tmschema_code(20) == .Some(.Variant)
+    assert DataType.from_tmschema_code(3) is .None
+    assert DataType.from_tmschema_code(-1) is .None
+}
+
+test "column kind names and codes round trip" {
+    for kind in ColumnKind.ALL {
+        assert ColumnKind.from_name(kind.as_str()) == .Some(kind)
+        assert ColumnKind.from_tmschema_code(kind.tmschema_code()) == .Some(kind)
+    }
+    assert ColumnKind.from_tmschema_code(3) == .Some(.RowNumber)
+    assert ColumnKind.from_tmschema_code(0) is .None
+}
+
+test "partition kind names and codes round trip" {
+    for kind in PartitionKind.ALL {
+        assert PartitionKind.from_name(kind.as_str()) == .Some(kind)
+        assert PartitionKind.from_tmschema_code(kind.tmschema_code()) == .Some(kind)
+    }
+    assert PartitionKind.from_tmschema_code(4) == .Some(.M)
+    assert PartitionKind.from_tmschema_code(7) == .Some(.CalculationGroup)
+    assert PartitionKind.from_tmschema_code(99) is .None
+}
+
+test "storage mode names and codes round trip" {
+    for kind in StorageMode.ALL {
+        assert StorageMode.from_name(kind.as_str()) == .Some(kind)
+        assert StorageMode.from_tmschema_code(kind.tmschema_code()) == .Some(kind)
+    }
+    assert StorageMode.from_tmschema_code(0) == .Some(.Import)
+    assert StorageMode.from_tmschema_code(5) == .Some(.DirectLake)
+    assert StorageMode.from_tmschema_code(6) is .None
+}
+
+test "cardinality names and codes round trip" {
+    for kind in Cardinality.ALL {
+        assert Cardinality.from_name(kind.as_str()) == .Some(kind)
+        assert Cardinality.from_tmschema_code(kind.tmschema_code()) == .Some(kind)
+    }
+    assert Cardinality.from_tmschema_code(2) == .Some(.Many)
+    assert Cardinality.from_tmschema_code(3) is .None
+}
+
+test "cross filter names and codes round trip" {
+    for kind in CrossFilter.ALL {
+        assert CrossFilter.from_name(kind.as_str()) == .Some(kind)
+        assert CrossFilter.from_tmschema_code(kind.tmschema_code()) == .Some(kind)
+    }
+    assert CrossFilter.from_name("bothdirections") == .Some(.BothDirections)
+    assert CrossFilter.from_tmschema_code(0) is .None
+}
+
+test "field reference names round trip" {
+    for kind in FieldRefKind.ALL {
+        assert FieldRefKind.from_name(kind.as_str()) == .Some(kind)
+    }
+    for origin in RefOrigin.ALL {
+        assert RefOrigin.from_name(origin.as_str()) == .Some(origin)
+    }
+    assert FieldRefKind.from_name("unknown") == .Some(.Unknown)
+    assert FieldRefKind.from_name("table") is .None
+    assert RefOrigin.from_name("tooltip") is .None
+}
+
+test "table lookups ignore ASCII case" {
+    let table = sales_table()
+    assert table.find_column_index("net amount") == .Some(1)
+    assert table.find_column_index("ORDERKEY") == .Some(0)
+    assert table.find_measure_index("order COUNT") == .Some(1)
+    assert table.find_hierarchy_index("CALENDAR") == .Some(0)
+}
+
+test "table lookups miss absent and partial names" {
+    let table = sales_table()
+    assert table.find_column_index("Net") is .None
+    assert table.find_column_index("") is .None
+    assert table.find_measure_index("Net Amount") is .None
+    assert table.find_hierarchy_index("Year") is .None
+    assert Table { name: "Empty" }.find_column_index("Year") is .None
+}
+
+test "model lookups ignore ASCII case" {
+    let model = sales_model()
+    assert model.find_table_index("SALES") == .Some(1)
+    assert model.find_table_index("Sale") is .None
+    assert model.find_any_measure("total sales") == .Some(MeasureLocation { table_index: 1, measure_index: 0 })
+    assert model.find_any_measure("Year") is .None
+    assert SemanticModel {}.find_any_measure("Total Sales") is .None
+}
+
+test "a duplicate name resolves to its first match" {
+    let model = SemanticModel { tables: [
+        Table { name: "First", measures: [Measure { name: "Margin" }] },
+        Table { name: "Second", measures: [Measure { name: "margin" }] },
+    ] }
+    assert model.find_any_measure("MARGIN") == .Some(MeasureLocation { table_index: 0, measure_index: 0 })
+}
+
+test "relationship defaults describe an active many to one join" {
+    let relationship = Relationship {
+        name: "r1"
+        from_table: "Sales"
+        from_column: "DateKey"
+        to_table: "Date"
+        to_column: "DateKey"
+    }
+    assert relationship.from_cardinality is .Many
+    assert relationship.to_cardinality is .One
+    assert relationship.cross_filter is .OneDirection
+    assert relationship.is_active
+}
+
+test "an artifact starts without optional parts" {
+    let artifact = Artifact { kind: .Pbix }
+    assert artifact.semantic_model is .None
+    assert artifact.report is .None
+    assert artifact.mashup is .None
+    assert artifact.storage is .None
+    assert artifact.files.is_empty()
+    assert artifact.diagnostics.is_empty()
+}
+
+test "an artifact holds every part" {
+    let reference = FieldRef { kind: .Column, origin: .Projection, table: "Sales", name: "Net Amount", role: "Values" }
+    let page = ReportPage { id: "p1", visuals: [Visual { id: "v1", visual_type: "card", field_refs: [reference] }] }
+    let artifact = Artifact {
+        kind: .Pbit
+        semantic_model: .Some(sales_model())
+        report: .Some(Report { pages: [page] })
+        mashup: .Some(MashupPackage { queries: [MashupQuery { name: "Sales" }] })
+        storage: .Some(StorageSummary {})
+        files: [VirtualFile { path: "Version", bytes: b"1.28" }]
+        diagnostics: [Diagnostic { severity: .Warning, code: "unused-column", message: "OrderKey is unused" }]
+    }
+    let .Some(model) = artifact.semantic_model else { fail std.NotFound {} }
+    let .Some(report) = artifact.report else { fail std.NotFound {} }
+    assert model.tables.len() == 2
+    assert report.pages[0].visuals[0].field_refs[0].name == "Net Amount"
+    assert artifact.files[0].bytes.len() == 4
+    assert artifact.diagnostics[0].severity is .Warning
+}
+
+test "storage totals add every component" {
+    let summary = StorageSummary { tables: [
+        TableFootprint {
+            table: "Sales"
+            relationship_bytes: 1
+            columns: [
+                ColumnFootprint { column: "OrderKey", data_bytes: 10, dictionary_bytes: 20, hierarchy_bytes: 30 },
+                ColumnFootprint { column: "Net Amount", data_bytes: 100 },
+            ]
+        },
+        TableFootprint { table: "Date", relationship_bytes: 5 },
+    ] }
+    assert summary.tables[0].columns[0].total_bytes() == 60
+    assert summary.tables[0].total_bytes() == 161
+    assert summary.total_bytes() == 166
+    assert StorageSummary {}.total_bytes() == 0
+}
+
+test "table totals include user hierarchies" {
+    let table = TableFootprint {
+        table: "Date"
+        relationship_bytes: 2
+        user_hierarchy_bytes: 40
+        columns: [ColumnFootprint { column: "Year", encoding_hint: "Value", data_bytes: 100 }]
+    }
+    assert table.columns[0].encoding_hint == "Value"
+    assert table.total_bytes() == 142
+}
+
+test "container sizes stay out of the storage total" {
+    let summary = StorageSummary {
+        compression: "xpress9"
+        compressed_bytes: 1_000
+        decompressed_abf_bytes: 9_000
+        metadata_sqlite_bytes: 500
+        tables: [TableFootprint { table: "Date", relationship_bytes: 5 }]
+    }
+    assert summary.total_bytes() == 5
+    assert summary.compression == "xpress9"
+    assert summary.compressed_bytes < summary.decompressed_abf_bytes
+    assert summary.metadata_sqlite_bytes == 500
+    assert StorageSummary {}.compression == ""
+}
+
+test "a mashup package keeps its metadata and permissions xml" {
+    let package = MashupPackage { metadata_xml: "<LocalPackageMetadataFile/>", permissions_xml: "<PermissionList/>" }
+    assert package.metadata_xml == "<LocalPackageMetadataFile/>"
+    assert package.permissions_xml == "<PermissionList/>"
+    assert MashupPackage {}.metadata_xml == ""
+    assert MashupPackage {}.permissions_xml == ""
+}
+
+test "storage totals saturate instead of overflowing" {
+    let column = ColumnFootprint { column: "Huge", data_bytes: std.u64.MAX, dictionary_bytes: 1 }
+    let table = TableFootprint { table: "Huge", relationship_bytes: 7, user_hierarchy_bytes: 9, columns: [column] }
+    assert table.total_bytes() == std.u64.MAX
+    assert StorageSummary { tables: [table.clone(), table] }.total_bytes() == std.u64.MAX
+}
+
+test "utf16le decodes ascii, two byte and astral text" {
+    assert decode_utf16le(b"")? == ""
+    assert decode_utf16le(b"A\x00b\x00")? == "Ab"
+    assert decode_utf16le(b"\xE9\x00\x2D\x4E")? == "é中"
+    assert decode_utf16le(b"\x3D\xD8\x00\xDE")? == "😀"
+}
+
+test "utf16le keeps a byte order mark" {
+    assert decode_utf16le(b"\xFF\xFEA\x00")? == "\u{FEFF}A"
+}
+
+test "utf16le refuses an odd length" {
+    assert failure_of_utf16le(b"A") == .Some(DecodeError { kind: .OddLength, at: 1 })
+    assert failure_of_utf16le(b"A\x00B") == .Some(DecodeError { kind: .OddLength, at: 3 })
+}
+
+test "utf16le refuses unpaired surrogates at their byte offset" {
+    assert failure_of_utf16le(b"A\x00\x3D\xD8") == .Some(DecodeError { kind: .UnpairedSurrogate, at: 2 })
+    assert failure_of_utf16le(b"\x3D\xD8A\x00") == .Some(DecodeError { kind: .UnpairedSurrogate, at: 0 })
+    assert failure_of_utf16le(b"A\x00B\x00\x00\xDE") == .Some(DecodeError { kind: .UnpairedSurrogate, at: 4 })
+    assert failure_of_utf16le(b"\x3D\xD8\x3D\xD8\x00\xDE") == .Some(DecodeError { kind: .UnpairedSurrogate, at: 0 })
+}
+
+test "utf16le trimmed drops the mark and trailing nuls only" {
+    assert decode_utf16le_trimmed(b"\xFF\xFEA\x00B\x00\x00\x00\x00\x00")? == "AB"
+    assert decode_utf16le_trimmed(b"A\x00\x00\x00B\x00\x00\x00")? == "A\u{0}B"
+    assert decode_utf16le_trimmed(b" \x00A\x00 \x00")? == " A "
+    assert decode_utf16le_trimmed(b"\x00\x00\x00\x00")? == ""
+    assert decode_utf16le_trimmed(b"\xFF\xFE")? == ""
+    assert decode_utf16le_trimmed(b"")? == ""
+}
+
+test "utf16le trimmed reads a padded page" {
+    let page = encode_utf16le("<BackupLog/>")
+    page.resize_u8(4096, 0)
+    assert decode_utf16le_trimmed(page)? == "<BackupLog/>"
+}
+
+test "utf16le trimmed keeps a last character with a zero low byte" {
+    assert decode_utf16le_trimmed(b"A\x00\x00\x01\x00\x00")? == "AĀ"
+}
+
+test "utf16le trimmed refuses malformed input" {
+    assert (try decode_utf16le_trimmed(b"\xFF\xFEA\x00\x00\x00\x00")).err() == .Some(DecodeError { kind: .OddLength, at: 7 })
+    assert (try decode_utf16le_trimmed(b"A\x00\x00")).err() == .Some(DecodeError { kind: .OddLength, at: 3 })
+    assert (try decode_utf16le_trimmed(b"\xFF\xFE\x3D\xD8")).err() == .Some(DecodeError { kind: .UnpairedSurrogate, at: 2 })
+}
+
+test "utf16le encoding round trips" {
+    assert encode_utf16le("") == []
+    assert encode_utf16le("A😀") == b"A\x00\x3D\xD8\x00\xDE"
+    for text in ["{\"version\":\"1.0\"}", "Größe", "日本語 レポート", "a😀b", "A\u{0}B"] {
+        assert decode_utf16le(encode_utf16le(text))? == text
+    }
+}
+
+test "auto decoding reads utf16le with and without a mark" {
+    assert decode_text_auto(b"\xFF\xFE{\x00}\x00")? == "{}"
+    assert decode_text_auto(b"{\x00}\x00")? == "{}"
+    assert decode_text_auto(b"\xFF\xFE\x2D\x4E")? == "中"
+    assert decode_text_auto(encode_utf16le("{\"name\":\"売上\"}"))? == "{\"name\":\"売上\"}"
+}
+
+test "auto decoding reads utf8 with and without a mark" {
+    assert decode_text_auto(b"")? == ""
+    assert decode_text_auto(b"{")? == "{"
+    assert decode_text_auto(b"\xEF\xBB\xBF{}")? == "{}"
+    assert decode_text_auto(b"\xEF\xBB\xBF")? == ""
+    assert decode_text_auto("section Section1; // Größe 売上")? == "section Section1; // Größe 売上"
+}
+
+test "auto decoding refuses damaged utf16le" {
+    assert failure_of_auto(b"\xFF\xFE{") == .Some(DecodeError { kind: .OddLength, at: 3 })
+    assert failure_of_auto(b"{\x00}") == .Some(DecodeError { kind: .OddLength, at: 3 })
+    assert failure_of_auto(b"\xFF\xFE\x00\xDE") == .Some(DecodeError { kind: .UnpairedSurrogate, at: 2 })
+    assert failure_of_auto(b"{\x00\x3D\xD8") == .Some(DecodeError { kind: .UnpairedSurrogate, at: 2 })
+}
+
+test "auto decoding refuses damaged utf8 and other encodings" {
+    assert failure_of_auto(b"ab\xFF") == .Some(DecodeError { kind: .InvalidUtf8, at: 2 })
+    assert failure_of_auto(b"\xEF\xBB\xBFa\xC3") == .Some(DecodeError { kind: .InvalidUtf8, at: 5 })
+    assert failure_of_auto(b"\xFE\xFF\x00{") == .Some(DecodeError { kind: .EmbeddedNul, at: 2 })
+    assert failure_of_auto(b"\x00{\x00}") == .Some(DecodeError { kind: .EmbeddedNul, at: 0 })
+    assert failure_of_auto(b"abc\x00") == .Some(DecodeError { kind: .EmbeddedNul, at: 3 })
+}
+
+test "ascii comparison ignores case for ascii letters only" {
+    assert eq_ignore_ascii_case("DateTime", "datetime")
+    assert eq_ignore_ascii_case("", "")
+    assert !eq_ignore_ascii_case("Date", "Dates")
+    assert !eq_ignore_ascii_case("É", "é")
+    assert !eq_ignore_ascii_case("[", "{")
+}
+
+test "ascii search ignores case at every position" {
+    assert contains_ignore_ascii_case("CALCULATE(SUM(x))", "calculate")
+    assert contains_ignore_ascii_case("x = Sum(y)", "SUM(")
+    assert contains_ignore_ascii_case("filter ALL", "all")
+    assert contains_ignore_ascii_case("anything", "")
+    assert contains_ignore_ascii_case("", "")
+    assert contains_ignore_ascii_case("Größe SALES", "sales")
+    assert !contains_ignore_ascii_case("SUM", "SUMX")
+    assert !contains_ignore_ascii_case("SUMMARIZE", "sumx")
+}
+
+test "ascii lower case leaves other characters alone" {
+    assert to_ascii_lower("Report/LAYOUT É") == "report/layout É"
+    assert to_ascii_lower("") == ""
+}
+
+test "slash paths normalize" {
+    assert normalize_slash_path("Report\\Layout") == "Report/Layout"
+    assert normalize_slash_path("definition//tables\\./Sales.tmdl/") == "definition/tables/Sales.tmdl"
+    assert normalize_slash_path("Sales.Report\\..\\Sales.SemanticModel") == "Sales.SemanticModel"
+    assert normalize_slash_path("../Sales.SemanticModel") == "../Sales.SemanticModel"
+    assert normalize_slash_path("/Report/Layout") == "/Report/Layout"
+    assert normalize_slash_path("") == ""
+}
+
+test "path basename accepts either slash" {
+    assert path_basename("definition/tables/Sales.tmdl") == "Sales.tmdl"
+    assert path_basename("C:\\models\\Retail.pbix") == "Retail.pbix"
+    assert path_basename("Version") == "Version"
+    assert path_basename("Report/") == "Report"
+    assert path_basename("/") == ""
+    assert path_basename("") == ""
+}
+
+test "integer readers use little-endian order" {
+    let bytes: Vec<u8> = b"\x01\x02\x03\x04\x05\x06\x07\x08\xFF"
+    assert read_u16_le(bytes, 0)? == 0x0201
+    assert read_u16_le(bytes, 7)? == 0xFF08
+    assert read_u32_le(bytes, 1)? == 0x05040302
+    assert read_u64_le(bytes, 0)? == 0x0807060504030201
+    assert read_u64_le(bytes, 1)? == 0xFF08070605040302
+}
+
+test "signed and float readers keep their bit patterns" {
+    assert read_i64_le(b"\xFE\xFF\xFF\xFF\xFF\xFF\xFF\xFF", 0)? == -2
+    assert read_i64_le(b"\x00\x00\x00\x00\x00\x00\x00\x80", 0)? == std.i64.MIN
+    assert read_f64_le(b"\x00\x00\x00\x00\x00\x00\xF8\x3F", 0)? == 1.5
+    assert read_f64_le(b"\x00\x00\x00\x00\x00\x00\xF8\x7F", 0)?.is_nan()
+}
+
+test "readers refuse to read past the end" {
+    let bytes: Vec<u8> = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+    assert (try read_u16_le(bytes, 7)).err() == .Some(DecodeError { kind: .Truncated, at: 7 })
+    assert (try read_u32_le(bytes, 5)).err() == .Some(DecodeError { kind: .Truncated, at: 5 })
+    assert (try read_u64_le(bytes, 1)).err() == .Some(DecodeError { kind: .Truncated, at: 1 })
+    assert (try read_i64_le(bytes, 8)).err() == .Some(DecodeError { kind: .Truncated, at: 8 })
+    assert (try read_f64_le(b"", 0)).err() == .Some(DecodeError { kind: .Truncated, at: 0 })
+}
+
+test "readers refuse an offset that would overflow" {
+    let bytes: Vec<u8> = b"\x01\x02\x03\x04"
+    assert (try read_u16_le(bytes, std.u64.MAX)).err() == .Some(DecodeError { kind: .Truncated, at: std.u64.MAX })
+    assert (try read_u64_le(bytes, std.u64.MAX - 7)).err() == .Some(DecodeError { kind: .Truncated, at: std.u64.MAX - 7 })
+}

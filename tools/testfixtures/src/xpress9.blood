@@ -1,0 +1,147 @@
+/// Writes small XPress9 streams for tests.
+namespace bloodpbi.testfixtures
+
+const SINGLE_THREADED_BANNER: str = "This backup was created using XPress9 compression."
+const MULTI_THREADED_BANNER: str = "This backup was created using multithreaded XPrs9."
+const BLOCK_MAGIC: u32 = 0x4E86_D72A
+const BLOCK_HEADER_BYTES: u64 = 32
+const LITERALS: u64 = 256
+const SHORT_LENGTH_LIMIT: u64 = 15
+const PLAIN_LONG_LENGTHS: u64 = 232
+
+const BUILD_SESSION: u32 = 0x1122_3344
+const BUILD_WINDOW_BITS: u64 = 16
+const BUILD_MIN_MATCH: u64 = 3
+
+/// How a generated XPress9 stream is framed.
+@derive(Copy, Eq, Show)
+pub enum StreamKind {
+    SingleThreaded
+    MultiThreaded
+}
+
+/// The tokens of one block, coded with tables that give every symbol a code of nearly the same length.
+pub struct BlockBuilder {
+    bits: Vec<u8>
+    bit_count: u64
+    pub original_bytes: u64
+}
+
+/// Builds a DataModel stream that stores every byte as a literal. A multithreaded stream gives each
+/// chunk its own thread, and the first chunk is the prefix. Equal input gives equal bytes.
+pub fn build_literal_stream(output: [u8], chunk_bytes: u64, kind: StreamKind) -> Vec<u8> {
+    let blocks: Vec<BlockBuilder> = []
+    let start: u64 = 0
+    while start < output.len() {
+        let end = std.num.min(start + chunk_bytes, output.len())
+        let block = new_block()
+        for byte in output[start..end] {
+            push_literal(mut block, byte)
+        }
+        blocks.push(block)
+        start = end
+    }
+
+    if kind is .SingleThreaded { return build_stream([blocks], kind) }
+    build_stream([[block.clone()].to_vec() for block in blocks], kind)
+}
+
+/// Builds a stream from the blocks of its sessions, with one block in each chunk. The sessions of a
+/// multithreaded stream have to hold the same number of blocks, and the first one is the prefix.
+pub fn build_stream(sessions: [Vec<BlockBuilder>], kind: StreamKind) -> Vec<u8> {
+    let banner = if kind is .SingleThreaded { SINGLE_THREADED_BANNER } else { MULTI_THREADED_BANNER }
+    let stream = bloodpbi.model.encode_utf16le("$banner\u{0}")
+    if kind is .MultiThreaded {
+        let chunks_per_thread = if sessions.is_empty() { 0 } else { sessions[0].len() }
+        for field in [chunks_per_thread, chunks_per_thread, std.num.min(sessions.len(), 1), sessions.len().saturating_sub(1), 2_097_152] {
+            stream.push_u64_le(field)
+        }
+    }
+
+    for session in sessions {
+        for index in 0..session.len() {
+            let block = session[index].to_bytes(index.to_u32())
+            stream.push_u32_le(session[index].original_bytes.to_u32())
+            stream.push_u32_le(block.len().to_u32())
+            stream.push_bytes(block)
+        }
+    }
+    stream
+}
+
+/// Starts a fresh block builder with uniform Huffman code lengths.
+pub fn new_block() -> BlockBuilder {
+    let block = BlockBuilder { bits: [], bit_count: 0, original_bytes: 0 }
+    block.push_bits(0, 6)
+    block
+}
+
+/// The block with its header, as the block at this index of the session.
+priv fn BlockBuilder.to_bytes(block: BlockBuilder, index: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(BLOCK_MAGIC)
+    bytes.push_u32_le(block.original_bytes.to_u32())
+    bytes.push_u32_le((BLOCK_HEADER_BYTES * 8 + block.bit_count).to_u32())
+    bytes.push_u32_le((((BUILD_WINDOW_BITS - 16) << 13) | 6).to_u32())
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(BUILD_SESSION)
+    bytes.push_u32_le(index)
+    bytes.push_u32_le(std.hash.crc32c(bytes))
+    bytes.push_bytes(block.bits)
+    bytes
+}
+
+/// Appends one literal byte to the block.
+pub fn push_literal(mut block: BlockBuilder, byte: u8) {
+    block.push_symbol(byte.to_u64())
+    block.original_bytes += 1
+}
+
+/// Adds a match of three to 8,388,608 bytes.
+pub fn push_match(mut block: BlockBuilder, distance: u64, length: u64) {
+    let slot = highest_bit(distance)
+    let extra_length = length - BUILD_MIN_MATCH
+    let one: u64 = 1
+    block.push_symbol(LITERALS + slot * 16 + std.num.min(extra_length, SHORT_LENGTH_LIMIT))
+    if extra_length >= SHORT_LENGTH_LIMIT {
+        let long_length = extra_length - SHORT_LENGTH_LIMIT
+        if long_length < PLAIN_LONG_LENGTHS {
+            block.push_code(long_length, 8)
+        } else {
+            let rest = long_length - PLAIN_LONG_LENGTHS + 1
+            let power = highest_bit(rest)
+            block.push_code(PLAIN_LONG_LENGTHS + power, 8)
+            block.push_bits(rest - (one << power), power)
+        }
+    }
+    block.push_bits(distance - (one << slot), slot)
+    block.original_bytes += length
+}
+
+/// Adds a literal or match symbol. The first 320 of the 704 symbols have 9 bits and the rest 10.
+priv fn BlockBuilder.push_symbol(mut block: BlockBuilder, symbol: u64) {
+    if symbol < 320 { block.push_code(symbol, 9) } else { block.push_code(symbol + 320, 10) }
+}
+
+/// Adds a code, whose highest bit comes first.
+priv fn BlockBuilder.push_code(mut block: BlockBuilder, code: u64, count: u64) {
+    block.push_bits((code.to_u32().reverse_bits() >> (32 - count).to_u32()).to_u64(), count)
+}
+
+priv fn BlockBuilder.push_bits(mut block: BlockBuilder, value: u64, count: u64) {
+    for index in 0..count {
+        if block.bit_count & 7 == 0 { block.bits.push(0) }
+        let last = block.bits.len() - 1
+        block.bits[last] |= (((value >> index) & 1) << (block.bit_count & 7)).to_u8()
+        block.bit_count += 1
+    }
+}
+
+/// The position of the highest set bit of a number above zero.
+priv fn highest_bit(value: u64) -> u64 {
+    let position: u64 = 0
+    while value >> (position + 1) != 0 {
+        position += 1
+    }
+    position
+}

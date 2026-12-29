@@ -1,0 +1,75 @@
+/// Encodes artifacts, audits and expressions as JSON, Arrow IPC and Parquet for any consumer.
+namespace bloodpbi.export
+
+/// Why a catalog table could not be exported.
+@derive(Eq, Show)
+pub enum Error {
+    /// The name is not in CATALOG_TABLE_NAMES.
+    UnknownTable { name: str }
+    /// Arrow refused the columns.
+    Arrow { cause: arrow.Error }
+    /// A value or page is too large for the file format.
+    SizeLimit
+    /// The Parquet table writer has no encoding for the type of this column.
+    UnsupportedColumn { name: str }
+    /// A record batch does not have the columns that the file started with.
+    SchemaMismatch
+    /// The table has no columns, which a Parquet file cannot hold.
+    EmptySchema
+}
+
+/// Builds one catalog table as an Arrow record batch with non-nullable fields.
+pub fn export_catalog_batch(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    table_name: str,
+) -> arrow.RecordBatch fails { Error } {
+    let table = build_catalog_table(artifact, report, table_name)?
+    build_arrow_batch(table) catch { cause => fail .Arrow { cause } }
+}
+
+/// Encodes one catalog table as an Arrow IPC stream with one record batch.
+pub fn export_table_ipc(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    table_name: str,
+) -> Vec<u8> fails { Error } {
+    let batch = export_catalog_batch(artifact, report, table_name)?
+    encode_batch_stream(move batch) catch { cause => fail .Arrow { cause } }
+}
+
+/// Encodes one catalog table as an uncompressed Parquet file.
+pub fn export_table_parquet(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    table_name: str,
+) -> Vec<u8> fails { Error } {
+    encode_parquet(build_catalog_table(artifact, report, table_name)?)?
+}
+
+priv fn encode_arrow_stream(table: CatalogTable) -> Vec<u8> fails { arrow.Error } {
+    encode_batch_stream(build_arrow_batch(table)?)?
+}
+
+priv fn encode_batch_stream(move batch: arrow.RecordBatch) -> Vec<u8> fails { arrow.Error } {
+    let schema = batch.schema().to_owned()
+    arrow.write_stream(schema, [move batch])?.into_vec()
+}
+
+priv fn build_arrow_batch(table: CatalogTable) -> arrow.RecordBatch fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = []
+    let arrays: Vec<arrow.Array> = []
+    for column in table.columns {
+        let array = match column.values {
+            .Text(values) => arrow.Array.from_strs(values)?,
+            .Integer(values) => arrow.Array.from_i64s(values),
+            .Real(values) => arrow.Array.from_f64s(values),
+            .Flag(values) => arrow.Array.from_bools(values),
+        }
+        fields.push(arrow.Field.new(column.name, array.data_type(), false))
+        arrays.push(array)
+    }
+
+    let schema = arrow.Schema.new(fields)
+    arrow.RecordBatch.with_row_count(move schema, move arrays, table.row_count)?
+}

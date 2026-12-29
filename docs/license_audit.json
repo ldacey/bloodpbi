@@ -1,0 +1,97 @@
+{
+  "policy": "MIT-only clean-room implementation. GPL, LGPL, AGPL, MPL, SSPL, and NOASSERTION code must never be opened, copied, vendored, or linked.",
+  "approved_references": [
+    {
+      "name": "Microsoft Open Specification [MS-QDEFF] (Query Definition File Format)",
+      "url": "https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-qdeff/",
+      "spdx": "MS-OPEN-SPEC",
+      "scope": "DataMashup binary framing, inner OPC ZIP Formulas/Section1.m, Permissions XML, Metadata XML"
+    },
+    {
+      "name": "Microsoft Open Specification [MS-XCA] (Xpress Compression Algorithm)",
+      "url": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-xca/",
+      "spdx": "MS-OPEN-SPEC",
+      "scope": "LZ77 + canonical Huffman compression background"
+    },
+    {
+      "name": "Microsoft Learn TMDL & PBIR Specifications",
+      "url": "https://learn.microsoft.com/en-us/analysis-services/tmdl/tmdl-overview",
+      "spdx": "CC-BY-4.0 / MS-DOCS",
+      "scope": "Tabular Model Definition Language (definition/*.tmdl) and Power BI Enhanced Report (PBIR visual.json, page.json, report.json)"
+    },
+    {
+      "name": "Microsoft Common Data Model (microsoft/CDM model.json Specification)",
+      "url": "https://learn.microsoft.com/en-us/common-data-model/model-json",
+      "spdx": "MIT / CC-BY-4.0",
+      "scope": "Power BI Dataflow Gen1 model.json LocalEntity, ReferenceEntity, SingleKeyRelationship, attribute dataType mappings, and pbi:mashup metadata"
+    },
+    {
+      "name": "Microsoft Learn Fabric Dataflow Gen2 Git Integration Specification",
+      "url": "https://learn.microsoft.com/en-us/fabric/data-factory/dataflow-gen2-git-integration",
+      "spdx": "CC-BY-4.0 / MS-DOCS",
+      "scope": "Fabric Dataflow Gen2 *.Dataflow folder layout (mashup.pq, queryMetadata.json, .platform)"
+    },
+    {
+      "name": "microsoft/Extensible-Storage-Engine (dev/ese/src/_xpress9)",
+      "url": "https://github.com/microsoft/Extensible-Storage-Engine",
+      "spdx": "MIT",
+      "scope": "Official Microsoft MIT XPress9 0x4E86D72A block header, two-pass Huffman bitstream, and LZ77 window specification"
+    },
+    {
+      "name": "Hugoberry/pbixray",
+      "url": "https://github.com/Hugoberry/pbixray",
+      "spdx": "MIT",
+      "scope": "Verified MIT license; used only for black-box differential tests and format layout cross-checks"
+    },
+    {
+      "name": "Hugoberry/xpress9-python",
+      "url": "https://github.com/Hugoberry/xpress9-python",
+      "spdx": "MIT",
+      "scope": "MIT wrapper around Microsoft ESE XPress9 used solely as an optional external pytest reference"
+    },
+    {
+      "name": "Hugoberry/xpress8-python",
+      "url": "https://github.com/Hugoberry/xpress8-python",
+      "spdx": "MIT",
+      "scope": "MIT [MS-XCA] LZ77 decompression reference used only for black-box differential verification"
+    },
+    {
+      "name": "Hugoberry/xmhuffman-cython",
+      "url": "https://github.com/Hugoberry/xmhuffman-cython",
+      "spdx": "MIT",
+      "scope": "MIT VertiPaq XM Huffman paged string dictionary layout cross-check and differential test reference via pbixray"
+    },
+    {
+      "name": "sql-bi/VertiPaq-Analyzer",
+      "url": "https://github.com/sql-bi/VertiPaq-Analyzer",
+      "spdx": "MIT",
+      "scope": "Tabular storage footprint accounting model (data, dictionary, hierarchy, relationship bytes)"
+    },
+    {
+      "name": "microsoft/powerbi-desktop-samples",
+      "url": "https://github.com/microsoft/powerbi-desktop-samples",
+      "spdx": "MIT",
+      "scope": "Official Microsoft Power BI Desktop .pbix sample corpus (2018 through 2026 Revamp) used for black-box end-to-end verification"
+    },
+    {
+      "name": "Apache Parquet Format Specification (parquet.thrift and PageIndex)",
+      "url": "https://github.com/apache/parquet-format",
+      "spdx": "Apache-2.0",
+      "scope": "Parquet V2 FileMetaData, DATA_PAGE_V2, DICTIONARY_PAGE, RLE_DICTIONARY, Statistics, ColumnIndex, and OffsetIndex wire specification"
+    },
+    {
+      "name": "Apache Arrow C Data Interface and C Stream Interface Specification",
+      "url": "https://arrow.apache.org/docs/format/CDataInterface.html",
+      "spdx": "Apache-2.0",
+      "scope": "Standard ABI struct layouts and release-callback contracts for ArrowSchema, ArrowArray, and ArrowArrayStream"
+    }
+  ],
+  "rejected_sources": [
+    {
+      "name": "coderforlife/ms-compress",
+      "url": "https://github.com/coderforlife/ms-compress",
+      "spdx": "GPL-3.0-or-later",
+      "reason": "Copyleft GPLv3 license; strictly forbidden from opening, reading, copying, or linking."
+    }
+  ]
+}

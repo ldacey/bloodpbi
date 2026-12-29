@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (for example v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            dylib_ext: so
+            blood_cpu: ""
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            dylib_ext: so
+            blood_cpu: generic
+          - target: macos-arm64
+            os: macos-15
+            dylib_ext: dylib
+            blood_cpu: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Install native and WebAssembly linker toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld binutils
+
+      - name: Install LLVM and lld for native and WebAssembly linking (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm lld
+          llvm_prefix="$(brew --prefix llvm)"
+          lld_prefix="$(brew --prefix lld)"
+          echo "${llvm_prefix}/bin" >> "$GITHUB_PATH"
+          echo "${lld_prefix}/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=${llvm_prefix}/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          grep "  ${archive}$" "${tmp}/SHA256SUMS.txt" > "${tmp}/archive.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${tmp}" && sha256sum -c archive.sha256)
+          else
+            (cd "${tmp}" && shasum -a 256 -c archive.sha256)
+          fi
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          rm -rf "${tmp}"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Build, strip, sign, smoke-test, and package release archive
+        env:
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
+          LC_ALL: C
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          if [ -z "${BLOOD_CPU}" ]; then
+            unset BLOOD_CPU
+          fi
+          blood check
+          blood test
+          stage="dist/bloodpbi-${{ matrix.target }}"
+          mkdir -p build "$stage"
+          blood build --release --opt 3 --lto thin bloodpbi.cli.main -o build/bloodpbi
+          blood build --release --opt 3 --lto thin bloodpbi.cabi --emit cdylib --emit-header build/bloodpbi.h -o "build/libbloodpbi.${{ matrix.dylib_ext }}"
+          blood build --release --opt 3 --lto thin bloodpbi.cabi --target wasm32-unknown-unknown --emit cdylib -o build/bloodpbi.wasm
+          install -m 755 build/bloodpbi "$stage/bloodpbi"
+          cp "build/libbloodpbi.${{ matrix.dylib_ext }}" build/bloodpbi.h build/bloodpbi.wasm LICENSE README.md "$stage/"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            strip -x "$stage/bloodpbi" "$stage/libbloodpbi.${{ matrix.dylib_ext }}"
+            codesign --force --sign - --timestamp=none "$stage/bloodpbi" "$stage/libbloodpbi.${{ matrix.dylib_ext }}"
+            codesign --verify --verbose=2 "$stage/bloodpbi" "$stage/libbloodpbi.${{ matrix.dylib_ext }}"
+            "$stage/bloodpbi" --help >/dev/null
+            tar --uid 0 --gid 0 --no-xattrs -C "$stage" -czf "dist/bloodpbi-${{ matrix.target }}.tar.gz" \
+              bloodpbi "libbloodpbi.${{ matrix.dylib_ext }}" bloodpbi.h bloodpbi.wasm LICENSE README.md
+          else
+            strip "$stage/bloodpbi" "$stage/libbloodpbi.${{ matrix.dylib_ext }}"
+            "$stage/bloodpbi" --help >/dev/null
+            tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "dist/bloodpbi-${{ matrix.target }}.tar.gz" \
+              bloodpbi "libbloodpbi.${{ matrix.dylib_ext }}" bloodpbi.h bloodpbi.wasm LICENSE README.md
+          fi
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodpbi-${{ matrix.target }}
+          path: dist/bloodpbi-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum bloodpbi-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber bloodpbi-*.tar.gz SHA256SUMS.txt
+          else
+            gh release create "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --title "bloodpbi ${RELEASE_TAG}" --generate-notes bloodpbi-*.tar.gz SHA256SUMS.txt
+          fi

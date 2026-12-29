@@ -1,0 +1,409 @@
+/// Builds the semantic model from the TMSCHEMA tables in metadata.sqlitedb.
+namespace bloodpbi.vertipaq
+
+const SYSTEM_TABLE_FLAG: i64 = 1
+
+/// The position of a column in the semantic model.
+@derive(Copy, Eq, Show)
+priv struct ColumnSlot {
+    table: u64
+    column: u64
+}
+
+/// Where the visible tables and columns sit in the semantic model, by object ID.
+priv struct ModelIndex {
+    tables: IdIndex<u64>
+    columns: IdIndex<ColumnSlot>
+}
+
+/// The model with the index that the storage reader needs.
+priv struct IndexedModel {
+    model: bloodpbi.model.SemanticModel
+    index: ModelIndex
+}
+
+/// Reads the semantic model from the bytes of metadata.sqlitedb. Engine-internal tables are left out.
+pub fn read_semantic_model(metadata: [u8]) -> bloodpbi.model.SemanticModel fails { Error } {
+    let database = open_database(metadata)?
+    read_indexed_model(metadata, database)?.model
+}
+
+priv fn read_indexed_model(bytes: [u8], database: Database) -> IndexedModel fails { Error } {
+    let model = read_model_properties(database.read_table(bytes, "Model")?)
+    let table_ids = add_tables(mut model, database.read_table(bytes, "Table")?)
+    let column_ids = add_columns(mut model, table_ids, database.read_table(bytes, "Column")?)
+    let index = ModelIndex { tables: move table_ids, columns: move column_ids }
+
+    let formats = read_format_strings(bytes, database)?
+    add_measures(mut model, index, read_optional(bytes, database, "Measure")?, formats)
+    add_partitions(mut model, index, bytes, database)?
+    add_hierarchies(mut model, index, bytes, database)?
+    add_calculation_items(mut model, index, bytes, database, formats)?
+    add_relationships(mut model, index, read_optional(bytes, database, "Relationship")?)
+    add_roles(mut model, index, bytes, database)?
+    add_expressions(mut model, bytes, database)?
+    IndexedModel { model, index }
+}
+
+priv fn read_model_properties(table: TableRows) -> bloodpbi.model.SemanticModel {
+    let model = bloodpbi.model.SemanticModel {}
+    if table.rows.is_empty() { return model }
+
+    let row = table.rows[0]
+    model.name = text_of(table, row, "Name")
+    model.description = text_of(table, row, "Description")
+    model.culture = text_of(table, row, "Culture")
+    let mode = integer_at(row, table.find_column("DefaultMode")) ?? 0
+    model.default_mode = bloodpbi.model.StorageMode.from_tmschema_code(mode) ?? .Import
+    model
+}
+
+priv fn add_tables(mut model: bloodpbi.model.SemanticModel, table: TableRows) -> IdIndex<u64> {
+    let id = table.find_column("ID")
+    let flags = table.find_column("SystemFlags")
+    let name = table.find_column("Name")
+    let description = table.find_column("Description")
+    let data_category = table.find_column("DataCategory")
+    let lineage_tag = table.find_column("LineageTag")
+    let is_hidden = table.find_column("IsHidden")
+    let is_private = table.find_column("IsPrivate")
+
+    let slots: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        if id_at(row, flags) & SYSTEM_TABLE_FLAG != 0 { continue }
+
+        slots.push(IdItem { id: id_at(row, id), value: model.tables.len() })
+        model.tables.push(bloodpbi.model.Table {
+            name: text_at(row, name)
+            description: text_at(row, description)
+            data_category: text_at(row, data_category)
+            lineage_tag: text_at(row, lineage_tag)
+            is_hidden: flag_at(row, is_hidden)
+            is_private: flag_at(row, is_private)
+        })
+    }
+    index_ids(move slots)
+}
+
+priv fn add_columns(
+    mut model: bloodpbi.model.SemanticModel,
+    tables: IdIndex<u64>,
+    table: TableRows,
+) -> IdIndex<ColumnSlot> {
+    let id = table.find_column("ID")
+    let table_id = table.find_column("TableID")
+    let sort_by = table.find_column("SortByColumnID")
+    let slots: Vec<IdItem<ColumnSlot>> = []
+    let sorted: Vec<(ColumnSlot, i64)> = []
+    for row in table.rows {
+        let .Some(owner) = find_id(tables, id_at(row, table_id)) else { continue }
+
+        let slot = ColumnSlot { table: owner, column: model.tables[owner].columns.len() }
+        slots.push(IdItem { id: id_at(row, id), value: slot })
+        if id_at(row, sort_by) != 0 { sorted.push((slot, id_at(row, sort_by))) }
+        model.tables[owner].columns.push(read_column(table, row))
+    }
+
+    let index = index_ids(move slots)
+    for pair in sorted {
+        let name = column_name(model, find_id(index, pair.1))
+        model.tables[pair.0.table].columns[pair.0.column].sort_by_column = name
+    }
+    index
+}
+
+priv fn read_column(table: TableRows, row: Row) -> bloodpbi.model.Column {
+    let explicit_name = text_of(table, row, "ExplicitName")
+    let explicit_type = integer_at(row, table.find_column("ExplicitDataType")) ?? 1
+    let inferred_type = integer_at(row, table.find_column("InferredDataType")) ?? explicit_type
+    let kind = integer_at(row, find_renamed_column(table, "Type", "BindingType")) ?? 1
+    bloodpbi.model.Column {
+        name: if explicit_name.is_empty() { text_of(table, row, "InferredName") } else { explicit_name }
+        kind: bloodpbi.model.ColumnKind.from_tmschema_code(kind) ?? .Data
+        data_type: data_type_of(if explicit_type == 1 { inferred_type } else { explicit_type })
+        source_column: text_of(table, row, "SourceColumn")
+        expression: text_of(table, row, "Expression")
+        description: text_of(table, row, "Description")
+        format_string: text_of(table, row, "FormatString")
+        display_folder: text_of(table, row, "DisplayFolder")
+        data_category: text_of(table, row, "DataCategory")
+        summarize_by: summarize_by_name(id_of(table, row, "SummarizeBy"))
+        lineage_tag: text_of(table, row, "LineageTag")
+        is_hidden: flag_of(table, row, "IsHidden")
+        is_key: flag_of(table, row, "IsKey")
+        is_nullable: (integer_at(row, table.find_column("IsNullable")) ?? 1) != 0
+    }
+}
+
+priv fn data_type_of(code: i64) -> bloodpbi.model.DataType {
+    bloodpbi.model.DataType.from_tmschema_code(code) ?? .Unknown
+}
+
+/// The TMSL spelling of an aggregate function code, or an empty string for an unknown code.
+priv fn summarize_by_name(code: i64) -> str {
+    match code {
+        1 => "default",
+        2 => "none",
+        3 => "sum",
+        4 => "min",
+        5 => "max",
+        6 => "count",
+        7 => "average",
+        8 => "distinctCount",
+        _ => "",
+    }
+}
+
+priv fn column_name(model: bloodpbi.model.SemanticModel, slot: Option<ColumnSlot>) -> str {
+    if slot is .Some(found) { model.tables[found.table].columns[found.column].name.clone() } else { "" }
+}
+
+/// Format string expressions with an index by definition ID.
+priv struct FormatStrings {
+    expressions: Vec<str>
+    index: IdIndex<u64>
+}
+
+priv fn read_format_strings(bytes: [u8], database: Database) -> FormatStrings fails { Error } {
+    let table = read_optional(bytes, database, "FormatStringDefinition")?
+    let expression = table.find_column("Expression")
+    FormatStrings { expressions: [text_at(row, expression) for row in table.rows], index: index_rows(table) }
+}
+
+priv fn format_string_of(formats: FormatStrings, id: i64) -> str {
+    if find_id(formats.index, id) is .Some(position) { formats.expressions[position].clone() } else { "" }
+}
+
+priv fn add_measures(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    table: TableRows,
+    formats: FormatStrings,
+) {
+    let table_id = table.find_column("TableID")
+    let name = table.find_column("Name")
+    let expression = table.find_column("Expression")
+    let description = table.find_column("Description")
+    let format_string = table.find_column("FormatString")
+    let format_definition = table.find_column("FormatStringDefinitionID")
+    let display_folder = table.find_column("DisplayFolder")
+    let data_type = table.find_column("DataType")
+    let lineage_tag = table.find_column("LineageTag")
+    let is_hidden = table.find_column("IsHidden")
+    for row in table.rows {
+        let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
+        model.tables[owner].measures.push(bloodpbi.model.Measure {
+            name: text_at(row, name)
+            expression: text_at(row, expression)
+            description: text_at(row, description)
+            format_string: text_at(row, format_string)
+            format_string_expression: format_string_of(formats, id_at(row, format_definition))
+            display_folder: text_at(row, display_folder)
+            data_type: data_type_of(id_at(row, data_type))
+            lineage_tag: text_at(row, lineage_tag)
+            is_hidden: flag_at(row, is_hidden)
+        })
+    }
+}
+
+/// Adds the partitions. An entity partition stores the name of its entity as its query.
+priv fn add_partitions(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let sources = read_optional(bytes, database, "DataSource")?
+    let source_index = index_rows(sources)
+    let expressions = read_optional(bytes, database, "Expression")?
+    let expression_index = index_rows(expressions)
+    let table = read_optional(bytes, database, "Partition")?
+    let table_id = table.find_column("TableID")
+    let name = table.find_column("Name")
+    let kind = find_renamed_column(table, "Type", "BindingType")
+    let mode = table.find_column("Mode")
+    let query = table.find_column("QueryDefinition")
+    let source_id = table.find_column("DataSourceID")
+    let schema_name = table.find_column("SchemaName")
+    let expression_id = table.find_column("ExpressionSourceID")
+    for row in table.rows {
+        let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
+
+        let partition_kind = bloodpbi.model.PartitionKind.from_tmschema_code(id_at(row, kind)) ?? .None
+        let is_entity = partition_kind is .Entity
+        let mode_code = integer_at(row, mode) ?? 2
+        model.tables[owner].partitions.push(bloodpbi.model.Partition {
+            name: text_at(row, name)
+            kind: partition_kind
+            mode: bloodpbi.model.StorageMode.from_tmschema_code(mode_code) ?? .Default
+            expression: if is_entity { "" } else { text_at(row, query) }
+            data_source: name_of(sources, source_index, id_at(row, source_id))
+            entity_name: if is_entity { text_at(row, query) } else { "" }
+            schema_name: text_at(row, schema_name)
+            expression_source: name_of(expressions, expression_index, id_at(row, expression_id))
+        })
+    }
+}
+
+/// The Name of the row with this ID, or an empty string.
+priv fn name_of(table: TableRows, index: IdIndex<u64>, id: i64) -> str {
+    if find_id(index, id) is .Some(position) { text_of(table, table.rows[position], "Name") } else { "" }
+}
+
+priv fn add_hierarchies(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let table = read_optional(bytes, database, "Hierarchy")?
+    let id = table.find_column("ID")
+    let table_id = table.find_column("TableID")
+    let slots: Vec<IdItem<ColumnSlot>> = []
+    for row in table.rows {
+        let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
+        slots.push(IdItem { id: id_at(row, id), value: ColumnSlot { table: owner, column: model.tables[owner].hierarchies.len() } })
+        model.tables[owner].hierarchies.push(bloodpbi.model.Hierarchy {
+            name: text_of(table, row, "Name")
+            description: text_of(table, row, "Description")
+            display_folder: text_of(table, row, "DisplayFolder")
+            lineage_tag: text_of(table, row, "LineageTag")
+            is_hidden: flag_of(table, row, "IsHidden")
+        })
+    }
+
+    let hierarchies = index_ids(move slots)
+    let levels = read_optional(bytes, database, "Level")?
+    let hierarchy_id = levels.find_column("HierarchyID")
+    let column_id = levels.find_column("ColumnID")
+    for row in levels.rows {
+        let .Some(slot) = find_id(hierarchies, id_at(row, hierarchy_id)) else { continue }
+        let column = column_name(model, find_id(index.columns, id_at(row, column_id)))
+        model.tables[slot.table].hierarchies[slot.column].levels.push(bloodpbi.model.HierarchyLevel {
+            name: text_of(levels, row, "Name")
+            column
+            ordinal: count_at(row, find_renamed_column(levels, "Ordinal", "Index"))
+        })
+    }
+    for owner in mut model.tables {
+        for hierarchy in mut owner.hierarchies {
+            hierarchy.levels.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
+        }
+    }
+}
+
+priv fn add_calculation_items(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    bytes: [u8],
+    database: Database,
+    formats: FormatStrings,
+) fails { Error } {
+    let groups = read_optional(bytes, database, "CalculationGroup")?
+    let group_index = index_rows(groups)
+    let group_table_id = groups.find_column("TableID")
+    let table = read_optional(bytes, database, "CalculationItem")?
+    let group_id = table.find_column("CalculationGroupID")
+    for row in table.rows {
+        let .Some(position) = find_id(group_index, id_at(row, group_id)) else { continue }
+        let .Some(owner) = find_id(index.tables, id_at(groups.rows[position], group_table_id)) else { continue }
+        model.tables[owner].calculation_items.push(bloodpbi.model.CalculationItem {
+            name: text_of(table, row, "Name")
+            expression: text_of(table, row, "Expression")
+            format_string_expression: format_string_of(formats, id_of(table, row, "FormatStringDefinitionID"))
+            description: text_of(table, row, "Description")
+            ordinal: id_of(table, row, "Ordinal")
+        })
+    }
+    for owner in mut model.tables {
+        owner.calculation_items.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
+    }
+}
+
+/// Adds the relationships whose two columns belong to visible tables.
+priv fn add_relationships(mut model: bloodpbi.model.SemanticModel, index: ModelIndex, table: TableRows) {
+    let from_id = find_renamed_column(table, "FromColumnID", "FromEndColumnID")
+    let to_id = find_renamed_column(table, "ToColumnID", "ToEndColumnID")
+    let from_cardinality = find_renamed_column(table, "FromCardinality", "FromEndCardinality")
+    let to_cardinality = find_renamed_column(table, "ToCardinality", "ToEndCardinality")
+    let cross_filter = table.find_column("CrossFilteringBehavior")
+    for row in table.rows {
+        let .Some(from) = find_id(index.columns, id_at(row, from_id)) else { continue }
+        let .Some(to) = find_id(index.columns, id_at(row, to_id)) else { continue }
+        model.relationships.push(bloodpbi.model.Relationship {
+            name: text_of(table, row, "Name")
+            from_table: model.tables[from.table].name.clone()
+            from_column: model.tables[from.table].columns[from.column].name.clone()
+            to_table: model.tables[to.table].name.clone()
+            to_column: model.tables[to.table].columns[to.column].name.clone()
+            from_cardinality: bloodpbi.model.Cardinality.from_tmschema_code(id_at(row, from_cardinality)) ?? .Many
+            to_cardinality: bloodpbi.model.Cardinality.from_tmschema_code(id_at(row, to_cardinality)) ?? .One
+            cross_filter: bloodpbi.model.CrossFilter.from_tmschema_code(id_at(row, cross_filter)) ?? .OneDirection
+            is_active: (integer_at(row, table.find_column("IsActive")) ?? 1) != 0
+            relies_on_referential_integrity: flag_of(table, row, "RelyOnReferentialIntegrity")
+        })
+    }
+}
+
+priv fn add_roles(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let table = read_optional(bytes, database, "Role")?
+    for row in table.rows {
+        model.roles.push(bloodpbi.model.Role {
+            name: text_of(table, row, "Name")
+            description: text_of(table, row, "Description")
+            model_permission: model_permission_name(id_of(table, row, "ModelPermission"))
+        })
+    }
+
+    let roles = index_rows(table)
+    let members = read_optional(bytes, database, "RoleMembership")?
+    for row in members.rows {
+        let .Some(role) = find_id(roles, id_of(members, row, "RoleID")) else { continue }
+        model.roles[role].members.push(text_of(members, row, "MemberName"))
+    }
+
+    let permissions = read_optional(bytes, database, "TablePermission")?
+    for row in permissions.rows {
+        let .Some(role) = find_id(roles, id_of(permissions, row, "RoleID")) else { continue }
+        let .Some(owner) = find_id(index.tables, id_of(permissions, row, "TableID")) else { continue }
+        let name = model.tables[owner].name.clone()
+        model.roles[role].table_permissions.push(bloodpbi.model.TablePermission {
+            table: name
+            filter_expression: text_of(permissions, row, "FilterExpression")
+        })
+    }
+}
+
+/// The TMSL spelling of a model permission code, or an empty string for an unknown code.
+priv fn model_permission_name(code: i64) -> str {
+    match code {
+        1 => "none",
+        2 => "read",
+        3 => "readRefresh",
+        4 => "refresh",
+        5 => "administrator",
+        _ => "",
+    }
+}
+
+priv fn add_expressions(mut model: bloodpbi.model.SemanticModel, bytes: [u8], database: Database) fails { Error } {
+    let groups = read_optional(bytes, database, "QueryGroup")?
+    let group_index = index_rows(groups)
+    let folder = groups.find_column("Folder")
+    let table = read_optional(bytes, database, "Expression")?
+    for row in table.rows {
+        let group = find_id(group_index, id_of(table, row, "QueryGroupID"))
+        model.expressions.push(bloodpbi.model.SharedExpression {
+            name: text_of(table, row, "Name")
+            expression: text_of(table, row, "Expression")
+            description: text_of(table, row, "Description")
+            query_group: if group is .Some(position) { text_at(groups.rows[position], folder) } else { "" }
+            lineage_tag: text_of(table, row, "LineageTag")
+        })
+    }
+}

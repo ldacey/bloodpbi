@@ -1,0 +1,282 @@
+/// Tests for the table stream entry points.
+namespace bloodpbi.cabi
+
+priv const LARGE_BUFFER_BYTES: u64 = 65_536
+
+priv fn load_model() -> Vec<u8> fails { std.Malformed, std.compress.deflate.Error } {
+    bloodpbi.testfixtures.build_rows_model()?
+}
+
+/// Opens a stream over the table Readings, or gives the failure code.
+priv fn open_result(kind_hint: str, input: [u8], table: str, columns: str, format: str, batch_rows: u64) -> Result<u64, i64> {
+    let handle: Vec<u8> = Vec.filled(HANDLE_BYTES, 0)
+    let result = open_stream("a", kind_hint, input, table, columns, format, batch_rows, mut handle)
+    if result == 8 { .Ok(std.bytes.load_u64_le(handle, 0)) } else { .Err(result) }
+}
+
+priv fn open_readings(input: [u8], format: str, batch_rows: u64) -> u64 {
+    open_result("", input, "Readings", "", format, batch_rows).unwrap_or(0)
+}
+
+/// Every chunk of a stream, which is closed afterwards.
+priv fn read_all(handle: u64, input: [u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    while true {
+        let out: Vec<u8> = Vec.filled(LARGE_BUFFER_BYTES, 0)
+        let written = write_next(handle, input, mut out)
+        assert written >= 0
+        if written == 0 { break }
+        chunks.push(out[..written.to_u64()].to_vec())
+    }
+    assert std.hot.try_box_drop<TableSession>(handle)
+    chunks
+}
+
+/// Whether bytes start and end like a Parquet file.
+priv fn is_parquet(file: [u8]) -> bool {
+    file.starts_with(b"PAR1") && file.ends_with(b"PAR1")
+}
+
+priv fn join_chunks(chunks: Vec<Vec<u8>>) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for chunk in chunks {
+        bytes.push_bytes(chunk)
+    }
+    bytes
+}
+
+priv fn row_counts(stream: [u8]) -> Vec<u64> fails { arrow.Error } {
+    let (_, batches) = arrow.read_stream(stream)?
+    [batch.num_rows() for batch in batches]
+}
+
+priv fn archive_with(model: [u8], method: zip.Method) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("Version", "1.28", .Stored)?
+    archive.put("DataModel", model, method)?
+    archive.to_bytes()
+}
+
+test "a stream gives its size, its columns and its rows" {
+    let model = load_model()?
+    let handle = open_readings(model, "ipc", 5)
+    assert table_stream_row_count(handle) == 12
+
+    let nothing: Vec<u8> = []
+    let schema = buffer_for(table_stream_schema_ipc_into(handle, mut nothing))
+    assert table_stream_schema_ipc_into(handle, mut schema) == schema.len().to_i64()
+    let (columns, batches) = arrow.read_stream(schema)?
+    assert batches.is_empty() && columns.num_fields() == 9
+
+    let stream = join_chunks(read_all(handle, model))
+    assert row_counts(stream)? == [5, 5, 2]
+    assert arrow.read_stream(stream)?.0 == columns
+}
+
+test "batch formats give whole files" {
+    let model = load_model()?
+    let streams = read_all(open_readings(model, "ipc_batches", 7), model)
+    assert [row_counts(stream)? for stream in streams] == [[7], [5]]
+    let files = read_all(open_readings(model, "parquet_batches", 7), model)
+    assert files.len() == 2
+    assert files.all({ file => is_parquet(file) })
+    assert read_all(open_readings(model, "ipc_batches", 0), model).len() == 1
+}
+
+test "a chunk that does not fit is kept for the next call" {
+    let model = load_model()?
+    for format in ["ipc", "parquet", "ipc_batches", "parquet_batches"] {
+        let expected = read_all(open_readings(model, format, 5), model)
+        let handle = open_readings(model, format, 5)
+        for chunk in expected {
+            let small: Vec<u8> = Vec.filled(chunk.len() - 1, 0)
+            assert table_stream_next_into(handle, model, mut small) == -(chunk.len().to_i64() + RESIZE_BASE)
+            assert table_stream_next_into(handle, model, mut small) == -(chunk.len().to_i64() + RESIZE_BASE)
+            assert small.all({ byte => byte == 0 })
+            let exact: Vec<u8> = Vec.filled(chunk.len(), 0)
+            assert table_stream_next_into(handle, model, mut exact) == chunk.len().to_i64()
+            assert exact == chunk
+        }
+        let nothing: Vec<u8> = []
+        assert table_stream_next_into(handle, model, mut nothing) == 0
+        assert table_stream_next_into(handle, model, mut nothing) == 0
+        assert table_stream_close(handle) == 0
+    }
+}
+
+test "handles that name no stream are refused" {
+    let model = load_model()?
+    let closed = open_readings(model, "ipc", 0)
+    assert table_stream_close(closed) == 0
+    for handle in [0u64, 1, 0xDEAD_BEEF, std.u64.MAX, closed] {
+        let out: Vec<u8> = Vec.filled(16, 0)
+        assert table_stream_close(handle) == -1
+        assert table_stream_row_count(handle) == -1
+        assert table_stream_schema_ipc_into(handle, mut out) == -1
+        assert table_stream_next_into(handle, model, mut out) == -1
+    }
+}
+
+test "the input has to keep its size" {
+    let model = load_model()?
+    let handle = open_readings(model, "ipc_batches", 0)
+    let out: Vec<u8> = Vec.filled(LARGE_BUFFER_BYTES, 0)
+    assert table_stream_next_into(handle, model[1..], mut out) == -1
+    assert table_stream_next_into(handle, "", mut out) == -1
+    assert table_stream_next_into(handle, model, mut out) > 0
+    assert table_stream_close(handle) == 0
+}
+
+test "columns are chosen by a JSON list" {
+    let model = load_model()?
+    let handle = open_result("abf", model, "Readings", r#"["Label","key"]"#, "ipc", 0).unwrap_or(0)
+    let (schema, _) = arrow.read_stream(join_chunks(read_all(handle, model)))?
+    assert [field.name.clone() for field in schema.fields] == ["Label", "Key"]
+
+    for columns in ["[]", "{}", "[1]", "\"Key\"", "[\"Key\"", "null"] {
+        assert open_result("", model, "Readings", columns, "ipc", 0) == .Err(-1)
+    }
+    assert open_result("", model, "Readings", r#"["Key","Gone"]"#, "ipc", 0) == .Err(-6)
+}
+
+test "each reason to refuse a table has its own code" {
+    let model = load_model()?
+    assert open_result("", model, "Nowhere", "", "ipc", 0) == .Err(-3)
+    for format in ["", "IPC", "csv"] {
+        assert open_result("", model, "Readings", "", format, 0) == .Err(-1)
+    }
+    assert open_result("xlsx", model, "Readings", "", "ipc", 0) == .Err(-1)
+    assert open_result("", "?", "Readings", "", "ipc", 0) == .Err(-2)
+    assert open_result("abf", "?", "Readings", "", "ipc", 0) == .Err(-2)
+    assert open_result("pbix", "?", "Readings", "", "ipc", 0) == .Err(-2)
+    assert open_result("", model[..5_000], "Readings", "", "ipc", 0) == .Err(-2)
+    assert open_result("files_json", PROJECT, "Readings", "", "ipc", 0) == .Err(-5)
+    assert open_result("", MODEL, "Sales", "", "ipc", 0) == .Err(-5)
+    assert open_result("", LAYOUT, "Sales", "", "ipc", 0) == .Err(-5)
+
+    let small: Vec<u8> = Vec.filled(7, 0)
+    assert table_stream_open("a", "", model, "Readings", "", "ipc", 0, mut small) == -1
+    let handle: Vec<u8> = Vec.filled(8, 0)
+    assert table_stream_open(b"\xFF", "", model, "Readings", "", "ipc", 0, mut handle) == -1
+    assert table_stream_open("a", "", model, b"\xFF", "", "ipc", 0, mut handle) == -1
+    assert table_stream_open("a", "", model, "Readings", b"\xFF", "ipc", 0, mut handle) == -1
+    assert handle.all({ byte => byte == 0 })
+}
+
+test "a DataModel is found in an archive" {
+    let model = load_model()?
+    let expected = read_all(open_readings(model, "ipc", 5), model)
+    for method in [zip.Method.Stored, .Deflated] {
+        let archive = archive_with(model, method)?
+        for hint in ["", "pbix"] {
+            let handle = open_result(hint, archive, "Readings", "", "ipc", 5).unwrap_or(0)
+            assert read_all(handle, archive) == expected
+        }
+    }
+
+    let report = zip.Archive.new()
+    report.put("Report/Layout", LAYOUT, .Deflated)?
+    assert open_result("", report.to_bytes(), "Readings", "", "ipc", 0) == .Err(-5)
+}
+
+test "a table without rows gives its columns only" {
+    let model = load_model()?
+    let stream = open_result("", model, "Pending", "", "ipc", 0).unwrap_or(0)
+    assert table_stream_row_count(stream) == 0
+    let (schema, batches) = arrow.read_stream(join_chunks(read_all(stream, model)))?
+    assert schema.num_fields() == 9 && batches.is_empty()
+
+    let file = join_chunks(read_all(open_result("", model, "Pending", "", "parquet", 0).unwrap_or(0), model))
+    assert is_parquet(file)
+    assert read_all(open_result("", model, "Pending", "", "ipc_batches", 0).unwrap_or(0), model).is_empty()
+}
+
+test "a table without columns does not export as Parquet" {
+    let model = load_model()?
+    assert open_result("", model, "Totals", "", "parquet", 0) == .Err(-4)
+    assert open_result("", model, "Totals", "", "parquet_batches", 0) == .Err(-4)
+    let (schema, _) = arrow.read_stream(join_chunks(read_all(open_result("", model, "Totals", "", "ipc", 0).unwrap_or(0), model)))?
+    assert schema.num_fields() == 0
+}
+
+test "streams of one input do not share their place" {
+    let model = load_model()?
+    let first = open_readings(model, "ipc_batches", 5)
+    let second = open_readings(model, "ipc_batches", 5)
+    assert first != second
+    let out: Vec<u8> = Vec.filled(LARGE_BUFFER_BYTES, 0)
+    assert table_stream_next_into(first, model, mut out) > 0
+    assert read_all(first, model).len() == 2
+    assert read_all(second, model).len() == 3
+}
+
+priv fn open_model_handle(kind_hint: str, input: [u8]) -> Result<u64, i64> {
+    let handle: Vec<u8> = Vec.filled(HANDLE_BYTES, 0)
+    let result = open_model_into("a", kind_hint, input, mut handle)
+    if result == 8 { .Ok(std.bytes.load_u64_le(handle, 0)) } else { .Err(result) }
+}
+
+priv fn read_model_chunks(handle: u64, input: [u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    while true {
+        let out: Vec<u8> = Vec.filled(LARGE_BUFFER_BYTES, 0)
+        let written = write_model_next(handle, input, mut out)
+        assert written >= 0
+        if written == 0 { break }
+        chunks.push(out[..written.to_u64()].to_vec())
+    }
+    chunks
+}
+
+test "a model session lists tables and streams multiple tables cleanly" {
+    let model = load_model()?
+    let expected_readings = read_all(open_readings(model, "ipc", 5), model)
+    let expected_pending = read_all(open_result("", model, "Pending", "", "parquet", 5).unwrap_or(0), model)
+
+    let handle = open_model_handle("", model).unwrap_or(0)
+    let nothing: Vec<u8> = []
+    let tables_buf = buffer_for(model_tables_json_into(handle, mut nothing))
+    assert model_tables_json_into(handle, mut tables_buf) == tables_buf.len().to_i64()
+    assert tables_buf.to_str()? == r#"["Readings","Pending"]"#
+
+    let out: Vec<u8> = Vec.filled(64, 0)
+    assert model_schema_ipc_into(handle, mut out) == -1
+    assert model_next_into(handle, model, mut out) == -1
+
+    assert model_open_table(handle, model, "Readings", "", "ipc", 5) == 12
+    let schema_buf = buffer_for(model_schema_ipc_into(handle, mut nothing))
+    assert model_schema_ipc_into(handle, mut schema_buf) == schema_buf.len().to_i64()
+    assert arrow.read_stream(schema_buf)?.0.num_fields() == 9
+
+    let small: Vec<u8> = Vec.filled(expected_readings[0].len() - 1, 0)
+    assert model_next_into(handle, model, mut small) == -(expected_readings[0].len().to_i64() + RESIZE_BASE)
+    assert model_open_table(handle, model, "Pending", "", "parquet", 5) == 0
+    assert read_model_chunks(handle, model) == expected_pending
+
+    assert model_open_table(handle, model, "Readings", "", "ipc", 5) == 12
+    assert read_model_chunks(handle, model) == expected_readings
+    assert model_close(handle) == 0
+    assert model_close(handle) == -1
+}
+
+test "a model session enforces error codes and input sizes" {
+    let model = load_model()?
+    let small: Vec<u8> = Vec.filled(7, 0)
+    assert model_open("a", "", model, mut small) == -1
+    assert open_model_handle("", MODEL) == .Err(-5)
+    assert open_model_handle("", "?") == .Err(-2)
+
+    let handle = open_model_handle("", model).unwrap_or(0)
+    assert model_open_table(handle, model[1..], "Readings", "", "ipc", 0) == -1
+    assert model_open_table(handle, model, "Nowhere", "", "ipc", 0) == -3
+    assert model_open_table(handle, model, "Readings", r#"["Gone"]"#, "ipc", 0) == -6
+    assert model_open_table(handle, model, "Totals", "", "parquet", 0) == -4
+    assert model_open_table(handle, model, "Readings", "", "csv", 0) == -1
+    assert model_close(handle) == 0
+
+    let out: Vec<u8> = Vec.filled(64, 0)
+    assert model_tables_json_into(handle, mut out) == -1
+    assert model_open_table(handle, model, "Readings", "", "ipc", 0) == -1
+    assert model_schema_ipc_into(handle, mut out) == -1
+    assert model_next_into(handle, model, mut out) == -1
+}

@@ -1,0 +1,141 @@
+/// Tests for numeric and string dictionaries.
+namespace bloodpbi.vertipaq
+
+priv fn texts_of(dictionary: Dictionary) -> Vec<str> fails { std.Malformed } {
+    [std.text.from_utf8_slice(text_bytes_at(dictionary, position))? for position in 0..dictionary.count]
+}
+
+priv fn dictionary_failure(move bytes: Vec<u8>) -> Option<Error.Kind> {
+    let .Some(error) = (try read_dictionary(move bytes)).err() else { return .None }
+    .Some(error.kind)
+}
+
+/// The offset of the store of the only page of a plain_dictionary file.
+const PLAIN_STORE_AT: u64 = 83
+/// The offset of the first page of MIXED_DICTIONARY, which holds the compressed store that follows.
+const MIXED_PAGE_AT: u64 = 53
+const MIXED_STORE_AT: u64 = 83
+
+test "integers take 4 or 8 bytes and doubles take 8" {
+    let narrow = read_dictionary(long_dictionary([-7, 0, 2_147_483_647], 4))?
+    assert [long_at(narrow, position) for position in 0..narrow.count] == [-7, 0, 2_147_483_647]
+    assert number_at(narrow, 0) == -7.0
+
+    let wide = read_dictionary(long_dictionary([std.i64.MIN, 5_000_000_000], 8))?
+    assert [long_at(wide, position) for position in 0..wide.count] == [std.i64.MIN, 5_000_000_000]
+
+    let real = read_dictionary(real_dictionary([0.1, -2.5]))?
+    assert [number_at(real, position) for position in 0..real.count] == [0.1, -2.5]
+}
+
+test "data IDs start after the NULL ID" {
+    let dictionary = read_dictionary(long_dictionary([10, 20], 4))?
+    assert find_value(dictionary, 3)? == 0 && find_value(dictionary, 4)? == 1
+    for id in [0u64, 1, 2, 5, MAX_DATA_ID] {
+        let .Some(error) = (try find_value(dictionary, id)).err() else { fail NotFound {} }
+        assert error == Error { kind: .BadDataId, at: id }
+    }
+}
+
+test "plain pages decode every kind of UTF-16 unit" {
+    let dictionary = read_dictionary(plain_dictionary("A\u{0}\u{0}é€\u{0}🚲\u{FFFD}\u{0}", 4))?
+    assert texts_of(dictionary)? == ["A", "", "é€", "🚲\u{FFFD}"]
+    assert read_dictionary(plain_dictionary("", 0))?.count == 0
+}
+
+test "pages with either Huffman charset mix with plain pages" {
+    let dictionary = read_dictionary(unpack(MIXED_DICTIONARY, MIXED_DICTIONARY_BYTES)?)?
+    assert texts_of(dictionary)? == MIXED_TEXTS.to_vec()
+}
+
+test "truncated dictionaries are refused" {
+    for bytes in [unpack(MIXED_DICTIONARY, MIXED_DICTIONARY_BYTES)?, plain_dictionary("ab\u{0}", 1), long_dictionary([1, 2], 4), real_dictionary([1.0])] {
+        for length in 0..bytes.len() {
+            assert (try read_dictionary(bytes[..length].to_vec())).is_err()
+        }
+    }
+}
+
+test "damaged number dictionaries are refused" {
+    let unknown = long_dictionary([1], 4)
+    unknown[0] = 9
+    assert dictionary_failure(move unknown) is .Some(.BadDictionary)
+
+    let odd_size = long_dictionary([1], 4)
+    odd_size[36] = 3
+    assert dictionary_failure(move odd_size) is .Some(.BadDictionary)
+
+    let narrow_real = real_dictionary([1.0])
+    narrow_real[36] = 4
+    assert dictionary_failure(move narrow_real) is .Some(.BadDictionary)
+
+    let huge = long_dictionary([1], 8)
+    huge.put_u64_le(28, std.u64.MAX)
+    assert dictionary_failure(move huge) is .Some(.Truncated)
+}
+
+test "damaged plain pages are refused" {
+    assert dictionary_failure(plain_dictionary("a\u{0}b\u{0}", 3)) is .Some(.BadDictionary)
+    assert dictionary_failure(plain_dictionary("a\u{0}b", 1)) is .Some(.BadDictionary)
+
+    let lone_high = plain_dictionary("ab\u{0}", 1)
+    lone_high.put_u16_le(PLAIN_STORE_AT + 24, 0xD83D)
+    assert dictionary_failure(lone_high.clone()) is .Some(.BadText)
+    lone_high.put_u16_le(PLAIN_STORE_AT + 24, 0xDEB2)
+    assert dictionary_failure(lone_high.clone()) is .Some(.BadText)
+    lone_high.put_u16_le(PLAIN_STORE_AT + 24, 'a')
+    lone_high.put_u16_le(PLAIN_STORE_AT + 26, 0xD83D)
+    assert dictionary_failure(move lone_high) is .Some(.BadText)
+
+    let long_store = plain_dictionary("ab\u{0}", 1)
+    long_store.put_u64_le(PLAIN_STORE_AT + 8, 4)
+    assert dictionary_failure(move long_store) is .Some(.BadDictionary)
+}
+
+test "damaged compressed pages are refused" {
+    let original = unpack(MIXED_DICTIONARY, MIXED_DICTIONARY_BYTES)?
+    let start_mark = original.clone()
+    start_mark[MIXED_STORE_AT - 1] = 0
+    assert dictionary_failure(move start_mark) is .Some(.BadDictionary)
+
+    let first_text = original.clone()
+    first_text[MIXED_PAGE_AT + 9] = 1
+    assert dictionary_failure(move first_text) is .Some(.BadDictionary)
+
+    let charset = original.clone()
+    charset[MIXED_STORE_AT + 4] = 0x93
+    assert dictionary_failure(move charset) is .Some(.UnsupportedEncoding)
+
+    let bit_count = original.clone()
+    bit_count.put_u32_le(MIXED_STORE_AT, std.u32.MAX)
+    assert dictionary_failure(move bit_count) is .Some(.BadDictionary)
+
+    let lengths = original.clone()
+    lengths[MIXED_STORE_AT + 21] = 1
+    assert dictionary_failure(move lengths) is .Some(.BadDictionary)
+
+    let page_index = original.clone()
+    page_index.put_u32_le(page_index.len() - 4, 0)
+    assert dictionary_failure(move page_index) is .Some(.BadDictionary)
+
+    let handle = original.clone()
+    handle.put_u32_le(handle.len() - 16, 1)
+    assert dictionary_failure(move handle) is .Some(.BadDictionary)
+}
+
+test "a Huffman code has to use every bit pattern" {
+    let lengths: Vec<u8> = Vec.zeroed_u8(CODE_LENGTH_BYTES)
+    assert build_huffman_table(lengths, 0)?.code_bits == 0
+
+    lengths[32] = 0x21
+    assert (try build_huffman_table(lengths, 0)).is_err()
+    lengths[33] = 0x02
+    let table = build_huffman_table(lengths, 0)?
+    let bit: u64 = 0
+    let stream = [0x00u8, 0x58]
+    assert [take_symbol(stream, table, mut bit) for _ in 0..3] == [64, 65, 66]
+    assert bit == 5
+
+    lengths[34] = 0x01
+    assert (try build_huffman_table(lengths, 0)).is_err()
+}

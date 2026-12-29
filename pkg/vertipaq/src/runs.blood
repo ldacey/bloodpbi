@@ -1,0 +1,183 @@
+/// Decodes the data IDs of a segment from an .idf file, run by run.
+namespace bloodpbi.vertipaq
+
+/// The data ID that stands for NULL in every column. The first value has the next one.
+const NULL_DATA_ID: u64 = 2
+const MAX_DATA_ID: u64 = 0xFFFF_FFFF
+
+/// Where the runs and the packed words of a segment lie. Each of them takes 8 bytes.
+@derive(Copy, Eq, Show)
+priv struct SegmentLayout {
+    runs_at: u64
+    run_count: u64
+    words_at: u64
+    word_count: u64
+}
+
+/// A place between two rows of a segment. The default is the place before the first row.
+@derive(Copy, Eq, Show)
+priv struct RunCursor {
+    row: u64 = 0
+    packed_row: u64 = 0
+    next_run: u64 = 0
+    /// The rows of the current run that are still ahead.
+    run_left: u64 = 0
+    run_data_id: u64 = 0
+    is_packed: bool = false
+}
+
+/// Cuts an .idf file into the bytes of its segments.
+priv fn split_segments(move bytes: Vec<u8>, segment_count: u64) -> Vec<Vec<u8>> fails { Error } {
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    for _ in 0..segment_count {
+        let layout = read_segment_layout(bytes, at)?
+        at = layout.words_at + layout.word_count * 8
+        ends.push(at)
+    }
+    if at != bytes.len() { fail Error { kind: .BadSegments, at } }
+    if segment_count == 1 { return [move bytes] }
+
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(ends.len())
+    let start: u64 = 0
+    for end in ends {
+        parts.push(bytes[start..end].to_vec())
+        start = end
+    }
+    parts
+}
+
+/// Reads the layout of the segment that starts at an offset and checks that the bytes hold it.
+priv fn read_segment_layout(bytes: [u8], start: u64) -> SegmentLayout fails { Error } {
+    let at = start
+    let run_count = take_field(bytes, mut at, 8)?
+    let runs_at = at
+    skip_items(bytes, mut at, run_count)?
+    let word_count = take_field(bytes, mut at, 8)?
+    let words_at = at
+    skip_items(bytes, mut at, word_count)?
+    SegmentLayout { runs_at, run_count, words_at, word_count }
+}
+
+/// Moves past items of 8 bytes each.
+priv fn skip_items(bytes: [u8], mut at: u64, count: u64) fails { Error } {
+    if count > (bytes.len() - at) / 8 { fail Error { kind: .Truncated, at } }
+    at += count * 8
+}
+
+/// Moves the cursor forward without decoding the rows it passes. They have to be in the segment.
+priv fn skip_rows(bytes: [u8], segment: Segment, mut cursor: RunCursor, count: u64) fails { Error } {
+    let layout = read_segment_layout(bytes, 0)?
+    let left = count
+    while left > 0 {
+        enter_run(bytes, layout, segment, mut cursor)?
+        let taken = std.num.min(left, cursor.run_left)
+        pass_rows(mut cursor, taken)
+        left -= taken
+    }
+}
+
+/// Appends the data IDs of the next rows, which have to be in the segment.
+priv fn append_data_ids(
+    bytes: [u8],
+    segment: Segment,
+    mut cursor: RunCursor,
+    count: u64,
+    mut ids: Vec<u32>,
+) fails { Error } {
+    let layout = read_segment_layout(bytes, 0)?
+    let left = count
+    while left > 0 {
+        enter_run(bytes, layout, segment, mut cursor)?
+        let taken = std.num.min(left, cursor.run_left)
+        if cursor.is_packed {
+            append_packed(bytes, layout, segment, cursor.packed_row, taken, mut ids)?
+        } else {
+            append_repeated(cursor.run_data_id, taken, mut ids)
+        }
+        pass_rows(mut cursor, taken)
+        left -= taken
+    }
+}
+
+priv fn pass_rows(mut cursor: RunCursor, count: u64) {
+    cursor.row += count
+    cursor.run_left -= count
+    if cursor.is_packed { cursor.packed_row += count }
+}
+
+/// Moves to the next run that has rows, unless rows of the current run are still ahead. A run of
+/// packed rows stores 0xFFFFFFFF minus the number of packed rows before it. The last run counts
+/// only up to the end of the segment, because what follows it can be stale memory.
+priv fn enter_run(bytes: [u8], layout: SegmentLayout, segment: Segment, mut cursor: RunCursor) fails { Error } {
+    while cursor.run_left == 0 {
+        let at = layout.runs_at + cursor.next_run * 8
+        if cursor.next_run >= layout.run_count || cursor.row >= segment.row_count { fail Error { kind: .BadSegments, at } }
+
+        cursor.next_run += 1
+        cursor.run_data_id = std.bytes.load_u32_le(bytes, at).to_u64()
+        cursor.run_left = std.num.min(std.bytes.load_u32_le(bytes, at + 4).to_u64(), segment.row_count - cursor.row)
+        cursor.is_packed = cursor.run_data_id + cursor.packed_row == MAX_DATA_ID
+        if cursor.is_packed { check_packed_rows(layout, segment, cursor.packed_row + cursor.run_left)? }
+    }
+}
+
+/// Checks that the segment packs at least this many rows and has the words for them.
+priv fn check_packed_rows(layout: SegmentLayout, segment: Segment, count: u64) fails { Error } {
+    if count > segment.packed_row_count { fail Error { kind: .BadSegments, at: layout.runs_at } }
+    if segment.packed_class == SEQUENCE_CLASS { return }
+    if segment.bit_width == 0 { fail Error { kind: .UnsupportedSegment, at: layout.words_at } }
+
+    let ids_per_word = 64 / segment.bit_width
+    let word_count = (count + ids_per_word - 1) / ids_per_word
+    if layout.word_count != 1 && word_count > layout.word_count { fail Error { kind: .Truncated, at: layout.words_at } }
+}
+
+priv fn append_repeated(data_id: u64, count: u64, mut ids: Vec<u32>) {
+    let id = data_id.to_u32()
+    for _ in 0..count {
+        ids.push(id)
+    }
+}
+
+/// Appends packed rows. A word holds as many whole data IDs as fit, from its lowest bits up, and
+/// each is stored as its distance from the base ID. The base is the NULL ID in a segment with NULLs.
+/// A lone word of 0 stands for any number of rows at the base ID, and a sequence needs no words.
+priv fn append_packed(
+    bytes: [u8],
+    layout: SegmentLayout,
+    segment: Segment,
+    first_row: u64,
+    count: u64,
+    mut ids: Vec<u32>,
+) fails { Error } {
+    let base = if segment.has_nulls { NULL_DATA_ID } else { segment.min_data_id }
+    if segment.packed_class == SEQUENCE_CLASS {
+        if first_row + count > MAX_DATA_ID - base { fail Error { kind: .BadSegments, at: layout.words_at } }
+        for row in first_row..first_row + count {
+            ids.push((base + row).to_u32())
+        }
+        return
+    }
+    if layout.word_count == 1 && std.bytes.load_u64_le(bytes, layout.words_at) == 0 { return append_repeated(base, count, mut ids) }
+
+    let ids_per_word = 64 / segment.bit_width
+    let mask: u64 = (1 << segment.bit_width) - 1
+    let row = first_row
+    let end = first_row + count
+    while row < end {
+        let at = layout.words_at + row / ids_per_word * 8
+        if at - layout.words_at >= layout.word_count * 8 { fail Error { kind: .Truncated, at } }
+
+        let slot = row % ids_per_word
+        let word = std.bytes.load_u64_le(bytes, at) >> (slot * segment.bit_width)
+        let taken = std.num.min(end - row, ids_per_word - slot)
+        for _ in 0..taken {
+            let id = base + (word & mask)
+            if id > MAX_DATA_ID { fail Error { kind: .BadSegments, at } }
+            ids.push(id.to_u32())
+            word >>= segment.bit_width
+        }
+        row += taken
+    }
+}

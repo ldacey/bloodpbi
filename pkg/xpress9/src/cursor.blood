@@ -1,0 +1,253 @@
+/// Reads ranges of the output of a DataModel stream while holding a small part of both.
+namespace bloodpbi.xpress9
+
+/// How much of the stream one read asks for.
+const INPUT_BYTES: u64 = 1_048_576
+
+/// The output decoded in one step.
+const SLICE_BYTES: u64 = 16_384
+
+/// More input than a slice can use. An output byte takes at most one symbol, and a symbol with its
+/// long length and its distance takes at most 13 bytes.
+const SLICE_INPUT_BYTES: u64 = SLICE_BYTES * 13 + 8
+
+/// More input than the header and the tables of a valid block take.
+const BLOCK_HEAD_BYTES: u64 = 8_192
+
+/// A reader that moves forward through the output of one stream. Ranges in ascending order decode
+/// each session once. A range in another session starts there, and a range before the window starts
+/// its own session again. The window holds at most 16 MiB.
+pub struct StreamCursor {
+    pub index: StreamIndex
+    /// The session the window belongs to, or None when the next read has to start one.
+    priv session: Option<u64> = .None
+    priv links: Session = new_session(0)
+    priv chunk: ActiveChunk = ActiveChunk {}
+    priv next_chunk: u64 = 0
+    priv at: u64 = 0
+    priv block: Option<ActiveBlock> = .None
+    priv input: InputWindow = InputWindow {}
+    priv window: Vec<u8> = []
+    priv output_end: u64 = 0
+}
+
+/// The chunk the cursor is in. The bytes left are the output its next blocks still have to give.
+@derive(Copy)
+priv struct ActiveChunk {
+    at: u64 = 0
+    end: u64 = 0
+    bytes_left: u64 = 0
+}
+
+/// The block the cursor is in.
+priv struct ActiveBlock {
+    at: u64
+    header: BlockHeader
+    tables: BlockTables
+    cursor: BlockCursor
+    bytes_left: u64
+}
+
+/// The part of the stream that was read last.
+priv struct InputWindow {
+    offset: u64 = 0
+    bytes: Vec<u8> = []
+}
+
+/// A cursor in front of the first byte.
+pub fn StreamCursor.new(move index: StreamIndex) -> StreamCursor {
+    StreamCursor { index }
+}
+
+/// Reads a range of the output from a stream in memory, the one the index was made from.
+pub fn StreamCursor.read(mut cursor: StreamCursor, bytes: [u8], range: ByteRange) -> Vec<u8> fails { Error } {
+    cursor.read_at(range, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+/// Reads a range of the output through read_at, which returns the count bytes at an offset of the
+/// stream the index was made from. Damage outside the decoded blocks stays unseen.
+pub fn StreamCursor.read_at(
+    mut cursor: StreamCursor,
+    range: ByteRange,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    let end = range_end(cursor.index, range)?
+    let output: Vec<u8> = []
+    let next = range.offset
+    while next < end {
+        cursor.seek(next)?
+        while cursor.output_end <= next {
+            cursor.step(read_at)?
+        }
+        let count = std.num.min(end, cursor.output_end) - next
+        cursor.push_decoded(next, count, mut output)
+        next += count
+    }
+    output
+}
+
+/// Decodes the whole stream once, which finds damage in every block, and returns a range of the
+/// output.
+pub fn StreamCursor.check_at(
+    mut cursor: StreamCursor,
+    range: ByteRange,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    let end = range_end(cursor.index, range)?
+    let output: Vec<u8> = []
+    for session in 0..cursor.index.sessions.len() {
+        cursor.start_session(session)
+        while !cursor.is_session_done(session) {
+            let start = std.num.max(cursor.output_end, range.offset)
+            cursor.step(read_at)?
+            let stop = std.num.min(cursor.output_end, end)
+            if start < stop { cursor.push_decoded(start, stop - start, mut output) }
+        }
+    }
+    output
+}
+
+/// The end of a range that lies inside the output.
+priv fn range_end(index: StreamIndex, range: ByteRange) -> u64 fails { Error } {
+    if range.offset > index.output_bytes || index.output_bytes - range.offset < range.size {
+        fail Error { kind: .BadRange, at: range.offset }
+    }
+    range.offset + range.size
+}
+
+/// Goes to the session of an output offset, unless the window or the output after it holds the offset.
+priv fn StreamCursor.seek(mut cursor: StreamCursor, output_offset: u64) fails { Error } {
+    let .Some(session) = cursor.index.find_session(output_offset) else {
+        fail Error { kind: .BadRange, at: output_offset }
+    }
+    let is_active = cursor.session == .Some(session)
+    if !is_active || output_offset < cursor.output_end - cursor.window.len() { cursor.start_session(session) }
+}
+
+priv fn StreamCursor.start_session(mut cursor: StreamCursor, session: u64) {
+    let span = cursor.index.sessions[session]
+    cursor.session = .Some(session)
+    cursor.links = new_session(0)
+    cursor.chunk = ActiveChunk {}
+    cursor.next_chunk = span.first_chunk
+    cursor.at = 0
+    cursor.block = .None
+    cursor.window.clear()
+    cursor.output_end = span.output.offset
+}
+
+priv fn StreamCursor.is_session_done(cursor: StreamCursor, session: u64) -> bool {
+    let span = cursor.index.sessions[session]
+    cursor.block.is_none() && cursor.at == cursor.chunk.end && cursor.next_chunk == span.first_chunk + span.chunk_count
+}
+
+/// Appends decoded bytes that the window still holds to output.
+priv fn StreamCursor.push_decoded(cursor: StreamCursor, output_offset: u64, count: u64, mut output: Vec<u8>) {
+    let start = output_offset - (cursor.output_end - cursor.window.len())
+    output.push_bytes(cursor.window[start..start + count])
+}
+
+/// Enters the next chunk or block, or decodes the next slice of the active block. A failure leaves
+/// the cursor without a session, so that a later read starts one.
+priv fn StreamCursor.step(mut cursor: StreamCursor, read_at: (u64, u64) -> Vec<u8> fails E) fails { Error, E } {
+    let session = cursor.session.take()
+    if cursor.block.take() is .Some(block) {
+        cursor.decode_slice(move block, read_at)?
+    } else if cursor.at == cursor.chunk.end {
+        let span = cursor.index.chunks[cursor.next_chunk]
+        cursor.at = span.at + CHUNK_HEADER_BYTES
+        cursor.chunk = ActiveChunk { at: span.at, end: cursor.at + span.encoded_bytes.to_u64(), bytes_left: span.original_bytes.to_u64() }
+        cursor.next_chunk += 1
+    } else {
+        cursor.enter_block(read_at)?
+    }
+
+    let is_chunk_done = cursor.block.is_none() && cursor.at == cursor.chunk.end
+    if is_chunk_done && cursor.chunk.bytes_left > 0 { fail Error { kind: .SizeMismatch, at: cursor.chunk.at } }
+    cursor.session = session
+}
+
+/// Reads the header and the tables of the block at the offset of the cursor.
+priv fn StreamCursor.enter_block(mut cursor: StreamCursor, read_at: (u64, u64) -> Vec<u8> fails E) fails { Error, E } {
+    let at = cursor.at
+    let stream_bytes = cursor.index.stream_bytes
+    cursor.input.fill(at, std.num.min(BLOCK_HEAD_BYTES, cursor.chunk.end - at), stream_bytes, read_at)?
+    let header = join_block(cursor.input.view(at, cursor.chunk.end), at, cursor.chunk.end - at, mut cursor.links)?
+    if header.original_bytes > cursor.chunk.bytes_left { fail Error { kind: .SizeMismatch, at: cursor.chunk.at } }
+
+    let block_cursor = new_cursor()
+    let tables = read_tables(cursor.input.view(at, at + header.encoded_bytes()), header, at, mut block_cursor)?
+    cursor.chunk.bytes_left -= header.original_bytes
+    cursor.block = .Some(ActiveBlock { at, header, tables, cursor: block_cursor, bytes_left: header.original_bytes })
+}
+
+/// Decodes the next slice of a block and keeps the block active until its last byte.
+priv fn StreamCursor.decode_slice(
+    mut cursor: StreamCursor,
+    move block: ActiveBlock,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { Error, E } {
+    let end = block.at + block.header.encoded_bytes()
+    let skipped = std.num.min(block.cursor.bit, block.header.encoded_bits) >> 3
+    let from = block.at + skipped
+    let stream_bytes = cursor.index.stream_bytes
+    cursor.input.fill(from, std.num.min(SLICE_INPUT_BYTES, end - from), stream_bytes, read_at)?
+
+    let room = make_room(mut cursor.window, block.header.profile.window_bytes)
+    let count = std.num.min(std.num.min(block.bytes_left, SLICE_BYTES), room)
+    block.bytes_left -= count
+    let header = BlockHeader { encoded_bits: block.header.encoded_bits - skipped * 8, ..block.header }
+    block.cursor.bit -= skipped * 8
+    decode_symbols(
+        cursor.input.view(from, end),
+        header,
+        block.tables,
+        0,
+        block.at,
+        count,
+        block.bytes_left,
+        mut block.cursor,
+        mut cursor.window,
+    )?
+    cursor.output_end += count
+    if block.bytes_left == 0 {
+        require_block_end(header, block.cursor, block.at)?
+        cursor.at = end
+        return
+    }
+    block.cursor.bit += skipped * 8
+    cursor.block = .Some(block)
+}
+
+/// Drops the bytes no match can reach once the window is full, and returns how many bytes fit.
+priv fn make_room(mut window: Vec<u8>, window_bytes: u64) -> u64 {
+    let capacity = window_bytes * 2
+    if window.cap() < capacity { window.reserve_u8(capacity - window.len()) }
+    if window.len() >= capacity { window.consume(window.len() - window_bytes) }
+    capacity - window.len()
+}
+
+/// Makes the window hold at least count bytes from an offset on. A read continues the bytes the
+/// window already holds.
+priv fn InputWindow.fill(
+    mut input: InputWindow,
+    at: u64,
+    count: u64,
+    stream_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { Error, E } {
+    let is_inside = at >= input.offset && at - input.offset <= input.bytes.len()
+    if is_inside && input.bytes.len() - (at - input.offset) >= count { return }
+
+    if is_inside { input.bytes.consume(at - input.offset) } else { input.bytes.clear() }
+    input.offset = at
+    let held = input.bytes.len()
+    let wanted = std.num.min(INPUT_BYTES, stream_bytes - at)
+    input.bytes.push_bytes(read_exactly(at + held, wanted - held, read_at)?)
+}
+
+/// The held bytes from an offset on, up to an end that can lie behind them.
+priv fn InputWindow.view(input: InputWindow, at: u64, end: u64) -> [u8] {
+    let start = at - input.offset
+    input.bytes[start..start + std.num.min(end - at, input.bytes.len() - start)]
+}

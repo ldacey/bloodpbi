@@ -1,0 +1,257 @@
+/// Audits a decoded artifact for broken references, risky relationships, open roles and wasted storage.
+namespace bloodpbi.audit
+
+/// One problem the audit found. The object is what is wrong, and the path is where to look.
+@derive(Eq, Show)
+pub struct Finding {
+    pub rule_id: str
+    pub severity: bloodpbi.model.Severity
+    pub category: str
+    pub object_type: str
+    pub object_name: str
+    pub path: str
+    pub wasted_bytes: u64 = 0
+    pub message: str
+}
+
+/// The findings for one artifact with the size of what was audited. The reclaimable bytes add up
+/// unused columns and auto date tables, which never overlap.
+@derive(Eq, Show)
+pub struct Report {
+    pub artifact_name: str = ""
+    pub table_count: u64 = 0
+    pub column_count: u64 = 0
+    pub measure_count: u64 = 0
+    pub relationship_count: u64 = 0
+    pub role_count: u64 = 0
+    pub page_count: u64 = 0
+    pub visual_count: u64 = 0
+    pub field_ref_count: u64 = 0
+    pub unused_column_count: u64 = 0
+    pub total_bytes: u64 = 0
+    pub reclaimable_bytes: u64 = 0
+    pub error_count: u64 = 0
+    pub warning_count: u64 = 0
+    pub info_count: u64 = 0
+    pub findings: Vec<Finding> = []
+}
+
+/// The thresholds of the high-cardinality rule. A column must reach both.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub min_distinct_count: u64 = 100_000
+    pub min_dictionary_bytes: u64 = 1_048_576
+}
+
+/// Audits an artifact with the default thresholds. Checks that need a part the artifact does not
+/// hold are skipped.
+pub fn run(artifact: bloodpbi.model.Artifact) -> Report {
+    run_with(artifact, Options {})
+}
+
+/// Audits an artifact with the given thresholds.
+pub fn run_with(artifact: bloodpbi.model.Artifact, options: Options) -> Report {
+    if artifact.storage is .Some(storage) { return audit_with_storage(artifact, storage, options) }
+    audit_with_storage(artifact, bloodpbi.model.StorageSummary {}, options)
+}
+
+priv fn audit_with_storage(
+    artifact: bloodpbi.model.Artifact,
+    storage: bloodpbi.model.StorageSummary,
+    options: Options,
+) -> Report {
+    let report = Report { artifact_name: artifact.name.clone() }
+    let located_refs: Vec<LocatedFieldRef> = []
+    if artifact.report is .Some(source) {
+        located_refs = locate_field_refs(source)
+        report.page_count = source.pages.len()
+        for page in source.pages { report.visual_count += page.visuals.len() }
+        report.field_ref_count = located_refs.len()
+    }
+
+    let storage_index = index_storage(storage)
+    report.total_bytes = storage.total_bytes()
+
+    if artifact.semantic_model is .Some(model) {
+        let index = index_model(model)
+        report.table_count = model.tables.len()
+        report.column_count = index.locations.len()
+        for table in model.tables { report.measure_count += table.measures.len() }
+        report.relationship_count = model.relationships.len()
+        report.role_count = model.roles.len()
+
+        report.findings.append_move(audit_field_refs(model, index, located_refs))
+        report.findings.append_move(audit_relationships(model, index))
+        report.findings.append_move(audit_roles(model))
+
+        let unused = audit_unused_columns(model, index, located_refs, artifact.report.is_some(), storage, storage_index)
+        report.unused_column_count = unused.len()
+        report.reclaimable_bytes = total_wasted_bytes(unused)
+        report.findings.append_move(move unused)
+    }
+
+    report.findings.append_move(audit_dictionaries(storage, options))
+    let auto_date_tables = audit_auto_date_tables(artifact.semantic_model, storage, storage_index)
+    report.reclaimable_bytes = report.reclaimable_bytes.saturating_add(total_wasted_bytes(auto_date_tables))
+    report.findings.append_move(move auto_date_tables)
+
+    for finding in report.findings {
+        match finding.severity {
+            .Error => report.error_count += 1,
+            .Warning => report.warning_count += 1,
+            .Info => report.info_count += 1,
+        }
+    }
+    report
+}
+
+/// The findings as diagnostics, in the same order, with the rule as the code.
+pub fn Report.to_diagnostics(report: Report) -> Vec<bloodpbi.model.Diagnostic> {
+    [
+        bloodpbi.model.Diagnostic {
+            severity: finding.severity
+            code: finding.rule_id.clone()
+            message: finding.message.clone()
+            path: finding.path.clone()
+        } for finding in report.findings
+    ]
+}
+
+priv fn new_finding(
+    rule: Rule,
+    object_type: str,
+    object_name: str,
+    path: str,
+    wasted_bytes: u64,
+    message: str,
+) -> Finding {
+    Finding {
+        rule_id: rule.as_str()
+        severity: rule.severity()
+        category: rule.category()
+        object_type: object_type.clone()
+        object_name: object_name.clone()
+        path: path.clone()
+        wasted_bytes
+        message: message.clone()
+    }
+}
+
+priv fn total_wasted_bytes(findings: Vec<Finding>) -> u64 {
+    let total: u64 = 0
+    for finding in findings { total = total.saturating_add(finding.wasted_bytes) }
+    total
+}
+
+/// Orders findings by wasted bytes, largest first, and keeps the model order of equal ones.
+priv fn sort_by_waste(mut findings: Vec<Finding>) {
+    findings.sort_by { left, right => right.wasted_bytes.cmp(left.wasted_bytes) }
+}
+
+/// Reports columns nothing uses. Row numbers, auto date tables and calculation groups are left out,
+/// because their columns cannot be removed one at a time. Without a report the finding is only
+/// informational, since a report elsewhere may use the column.
+priv fn audit_unused_columns(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    located_refs: Vec<LocatedFieldRef>,
+    has_report: bool,
+    storage: bloodpbi.model.StorageSummary,
+    storage_index: StorageIndex,
+) -> Vec<Finding> {
+    let usage = trace_column_usage(model, index, located_refs)
+    let findings: Vec<Finding> = []
+    for column in 0..index.locations.len() {
+        if usage.is_used[column] { continue }
+        let location = index.locations[column]
+        let table = model.tables[location.table_index]
+        let source = table.columns[location.column_index]
+        if source.kind is .RowNumber || is_auto_date_table(table.name) || is_calculation_group(table) { continue }
+
+        let label = field_label(table.name, source.name)
+        let reason = if usage.needed_by[column] is .Some(reader) {
+            let reader_location = index.locations[reader]
+            let reader_table = model.tables[reader_location.table_index]
+            let reader_label = field_label(reader_table.name, reader_table.columns[reader_location.column_index].name)
+            "Only $reader_label reads column $label, and that column is unused too."
+        } else if has_report {
+            "Nothing in the report or the model uses column $label."
+        } else {
+            "Nothing in the model uses column $label. No report was audited with it."
+        }
+
+        let finding = new_finding(
+            .UnusedColumn,
+            "column",
+            label,
+            "tables/${table.name}/columns/${source.name}",
+            stored_column_bytes(storage, storage_index, table.name, source.name),
+            reason,
+        )
+        if !has_report { finding.severity = .Info }
+        findings.push(finding)
+    }
+    sort_by_waste(mut findings)
+    findings
+}
+
+priv fn is_calculation_group(table: bloodpbi.model.Table) -> bool {
+    !table.calculation_items.is_empty() || table.partitions.any({ partition => partition.kind is .CalculationGroup })
+}
+
+/// Reports columns whose dictionary is large because they hold many distinct values.
+priv fn audit_dictionaries(storage: bloodpbi.model.StorageSummary, options: Options) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    for table in storage.tables {
+        if is_auto_date_table(table.table) { continue }
+        for column in table.columns {
+            let is_large = column.dictionary_bytes >= options.min_dictionary_bytes
+            if !is_large || column.distinct_count < options.min_distinct_count { continue }
+            if bloodpbi.model.to_ascii_lower(column.column).starts_with("rownumber-") { continue }
+
+            let label = field_label(table.table, column.column)
+            let values = "${column.distinct_count} distinct values in ${table.row_count} rows"
+            let share = "${column.dictionary_bytes} of ${column.total_bytes()} bytes"
+            findings.push(new_finding(
+                .HighCardinalityColumn,
+                "column",
+                label,
+                "tables/${table.table}/columns/${column.column}",
+                column.dictionary_bytes,
+                "Column $label holds $values, and its dictionary takes $share.",
+            ))
+        }
+    }
+    sort_by_waste(mut findings)
+    findings
+}
+
+/// Reports the hidden date tables that auto date/time adds, from the model and from storage.
+priv fn audit_auto_date_tables(
+    semantic_model: Option<bloodpbi.model.SemanticModel>,
+    storage: bloodpbi.model.StorageSummary,
+    storage_index: StorageIndex,
+) -> Vec<Finding> {
+    let names: Vec<str> = []
+    if semantic_model is .Some(model) {
+        for table in model.tables {
+            if is_auto_date_table(table.name) { names.push(table.name.clone()) }
+        }
+    }
+    let modeled = NameIndex.from_names(names)
+    for footprint in storage.tables {
+        if is_auto_date_table(footprint.table) && !modeled.contains(footprint.table) { names.push(footprint.table.clone()) }
+    }
+
+    let findings: Vec<Finding> = []
+    for name in names {
+        let bytes = match storage_index.tables.find(name) {
+            .Some(position) => storage.tables[position].total_bytes(),
+            .None => 0,
+        }
+        let message = "Auto date/time added hidden table '$name'. Turn the option off and use one shared date table."
+        findings.push(new_finding(.AutoDateTableBloat, "table", name, "tables/$name", bytes, message))
+    }
+    sort_by_waste(mut findings)
+    findings
+}

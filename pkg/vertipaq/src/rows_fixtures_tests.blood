@@ -1,0 +1,278 @@
+/// Encoders and fixtures for the row decoding tests.
+namespace bloodpbi.vertipaq
+
+/// One encoded segment with the description its .idfmeta file gives.
+priv struct BuiltSegment {
+    segment: Segment
+    bytes: Vec<u8>
+}
+
+/// Encodes data IDs the way the engine does: three or more equal ones become a run, and the others
+/// are packed with this bit width. Stale memory follows the last run.
+priv fn build_segment(ids: [u64], width: u64) -> BuiltSegment {
+    let has_nulls = false
+    let min_data_id = std.u64.MAX
+    let max_data_id: u64 = NULL_DATA_ID
+    for id in ids {
+        if id == NULL_DATA_ID { has_nulls = true } else { min_data_id = std.num.min(min_data_id, id) }
+        max_data_id = std.num.max(max_data_id, id)
+    }
+    if min_data_id == std.u64.MAX { min_data_id = NULL_DATA_ID }
+
+    let base = if has_nulls { NULL_DATA_ID } else { min_data_id }
+    let runs: Vec<u8> = []
+    let packed: Vec<u64> = []
+    let open_rows: u64 = 0
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = at
+        while end < ids.len() && ids[end] == ids[at] {
+            end += 1
+        }
+        if end - at >= 3 {
+            push_packed_run(mut runs, packed.len(), mut open_rows)
+            push_run(mut runs, ids[at], end - at)
+        } else {
+            for index in at..end {
+                packed.push(ids[index] - base)
+            }
+            open_rows += end - at
+        }
+        at = end
+    }
+    push_packed_run(mut runs, packed.len(), mut open_rows)
+    push_run(mut runs, 7, 84)
+    push_run(mut runs, 0, 0)
+
+    let words = pack_words(packed, width)
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(runs.len() / 8)
+    bytes.push_bytes(runs)
+    bytes.push_u64_le(words.len())
+    for word in words {
+        bytes.push_u64_le(word)
+    }
+    let segment = Segment {
+        row_count: ids.len()
+        packed_row_count: packed.len()
+        bit_width: width
+        compression_class: HYBRID_RUN_LENGTH_CLASS
+        packed_class: PACKED_CLASS_BASE + width
+        distinct_count: 1
+        min_data_id
+        max_data_id
+        has_nulls
+    }
+    BuiltSegment { segment, bytes }
+}
+
+priv fn push_run(mut runs: Vec<u8>, data_id: u64, count: u64) {
+    runs.push_u32_le(data_id.to_u32())
+    runs.push_u32_le(count.to_u32())
+}
+
+priv fn push_packed_run(mut runs: Vec<u8>, packed_count: u64, mut open_rows: u64) {
+    if open_rows > 0 { push_run(mut runs, MAX_DATA_ID - (packed_count - open_rows), open_rows) }
+    open_rows = 0
+}
+
+priv fn pack_words(values: [u64], width: u64) -> Vec<u64> {
+    let words: Vec<u64> = []
+    let per_word = 64 / width
+    for index in 0..values.len() {
+        if index % per_word == 0 { words.push(0) }
+        words[index / per_word] = words[index / per_word] | values[index] << (index % per_word * width)
+    }
+    if words.is_empty() { words.push(0) }
+    words
+}
+
+/// A segment whose data IDs count up from first_id without any stored word.
+priv fn build_sequence(first_id: u64, count: u64) -> BuiltSegment {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(1)
+    push_run(mut bytes, MAX_DATA_ID, count)
+    bytes.push_u64_le(1)
+    bytes.push_u64_le(0)
+    let segment = Segment {
+        row_count: count
+        packed_row_count: count
+        compression_class: HYBRID_RUN_LENGTH_CLASS
+        packed_class: SEQUENCE_CLASS
+        distinct_count: count
+        min_data_id: first_id
+        max_data_id: first_id + count - 1
+        has_nulls: false
+    }
+    BuiltSegment { segment, bytes }
+}
+
+/// Writes the .idfmeta file of a partition.
+priv fn describe_segments(segments: [BuiltSegment]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str("<1:CP\u{0}")
+    bytes.push_u64_le(segments.len())
+    for built in segments {
+        let segment = built.segment
+        let is_hybrid = segment.compression_class == HYBRID_RUN_LENGTH_CLASS
+        bytes.push_str("<1:CS\u{0}")
+        bytes.push_u64_le(segment.row_count)
+        bytes.push_u64_le(1)
+        bytes.push_u32_le(segment.compression_class.to_u32())
+        bytes.push_u32_le(segment.packed_class.to_u32())
+        bytes.resize_u8(bytes.len() + (if is_hybrid { 29 } else { 4 }), 0)
+        bytes.push_str("<1:SS\u{0}")
+        bytes.push_u64_le(segment.distinct_count)
+        bytes.push_u32_le(segment.min_data_id.to_u32())
+        bytes.push_u32_le(segment.max_data_id.to_u32())
+        bytes.resize_u8(bytes.len() + 20, 0)
+        bytes.push(if segment.has_nulls { 1 } else { 0 })
+        bytes.resize_u8(bytes.len() + 16, 0)
+        bytes.push_str("SS:1>\u{0}\u{1}<1:CS\u{0}")
+        bytes.push_u64_le(segment.packed_row_count)
+        bytes.resize_u8(bytes.len() + 9, 0)
+        bytes.push_str("CS:1>\u{0}CS:1>\u{0}")
+    }
+    bytes.push_str("CP:1>\u{0}")
+    bytes
+}
+
+/// Writes the .idf file of a partition.
+priv fn join_segments(segments: [BuiltSegment]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for built in segments {
+        bytes.push_bytes(built.bytes)
+    }
+    bytes
+}
+
+/// Writes a .dictionary file of integers that take 4 or 8 bytes each.
+priv fn long_dictionary(values: [i64], value_bytes: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.zeroed_u8(DICTIONARY_HEADER_BYTES)
+    bytes.push_u64_le(values.len())
+    bytes.push_u32_le(value_bytes.to_u32())
+    for value in values {
+        if value_bytes == 4 { bytes.push_u32_le(value.to_i32().to_u32()) } else { bytes.push_u64_le(value.to_u64()) }
+    }
+    bytes
+}
+
+/// Writes a .dictionary file of doubles.
+priv fn real_dictionary(values: [f64]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.zeroed_u8(DICTIONARY_HEADER_BYTES)
+    bytes[0] = 1
+    bytes.push_u64_le(values.len())
+    bytes.push_u32_le(8)
+    for value in values {
+        bytes.push_u64_le(value.to_bits())
+    }
+    bytes
+}
+
+/// Writes a .dictionary file with one plain page. The text ends each value with a NUL.
+priv fn plain_dictionary(text: str, count: u64) -> Vec<u8> {
+    let units = bloodpbi.model.encode_utf16le(text)
+    let bytes: Vec<u8> = Vec.zeroed_u8(DICTIONARY_HEADER_BYTES)
+    bytes[0] = 2
+    bytes.push_u64_le(count)
+    bytes.resize_u8(bytes.len() + 9, 0)
+    bytes.push_u64_le(1)
+
+    bytes.resize_u8(bytes.len() + 17, 0)
+    bytes.push_u64_le(count)
+    bytes.push(0)
+    bytes.push_u32_le(PAGE_START_MARK.to_u32())
+    bytes.push_u64_le(0)
+    bytes.push_u64_le(units.len() / 2)
+    bytes.push_u64_le(units.len())
+    bytes.push_bytes(units)
+    bytes.push_u32_le(PAGE_END_MARK.to_u32())
+
+    bytes.push_u64_le(count)
+    bytes.push_u32_le(8)
+    bytes.resize_u8(bytes.len() + count * 8, 0)
+    bytes
+}
+
+/// The values of an array as text, with NULL for a missing one.
+priv fn show_values(array: arrow.Array) -> Vec<str> fails { arrow.Error } {
+    let shown: Vec<str> = []
+    for index in 0..array.len() {
+        if array.is_null(index) {
+            shown.push("NULL")
+            continue
+        }
+        match array {
+            .Binary(texts) => shown.push(texts.get_str(index)? ?? ""),
+            .Boolean(flags) => shown.push(if flags.value(index) { "true" } else { "false" }),
+            .Primitive(numbers) => {
+                if numbers.byte_width() == 16 {
+                    let parts = numbers.decimal128_at(index)
+                    assert parts.1 == (if parts.0.to_i64() < 0 { -1 } else { 0 })
+                    shown.push("${parts.0.to_i64()}")
+                } else if numbers.data_type() == arrow.DataType.Float64 {
+                    shown.push("${numbers.f64_at(index)}")
+                } else {
+                    shown.push("${numbers.i64_at(index)}")
+                }
+            }
+            _ => shown.push("unexpected type"),
+        }
+    }
+    shown
+}
+
+/// The texts of MIXED_DICTIONARY in data ID order.
+const MIXED_TEXTS: [str; 15] = [
+    "Road-150 Red, 62", "", "Café", "naïve ÿ",
+    "Москва", "Казань", "",
+    "plain", "", "Zürich €", "🚲 bike",
+    "東京 Tokyo", "🚲🚲", "", "mixed Ж",
+]
+
+/// A string dictionary with a page for each way to store text. Its texts are MIXED_TEXTS.
+const MIXED_DICTIONARY: str = """
+    6362c00df8a134a30894c1021340570997b87b66f7aa222063e22e2e0601982c2b16b399c1642843286b00443a00d528
+    03061756b002ecda89020e600461c21c23eaff796d4f82d496f3c796c91fb2637038bbfaec6a46746f30237b471dea1d
+    0e9822160cdf234498588056b238301ba098437d0073ccef2d265c0c3f181840de804bb2a3798701e40d1847024a5b40
+    e902861c8644864c863c302f8ae10f43119097cc90c1a0c0b0468181c1f6c6a67b0a0c4940b16c86542417a0041c37b6
+    743009c898040c3809a464c084884d56cca41180240793090d00028700685ac00e5891fc8a92283144616eb17f26ea79
+    5180f3e19e4df137fdd274a6f778207cc58f16c620e08a468721c9814241044aab23e50e2602342875d840e938341a00
+    """
+const MIXED_DICTIONARY_BYTES: u64 = 919
+
+/// The metadata of a table with two partitions, a table with only a row number, an engine-internal
+/// table and a table whose dictionary file is missing.
+const ROWS_DATABASE: str = """
+    ed586f685b5514bfe72579b949dbb12de9d2b4d33ed964cd9aa469b75906eddaf44fb26edd9a3541079b8cb7e6357b6b
+    f25ef6f282ad1324ea43f093887e51fc2a822203bf6c2032f669ca1c82227ef20f4c9982e017873006de7b5fd2bcd7be
+    dae1fcb0690e24e7dcf33bf7bc7bde79e79e775ff6c4acac4bc2a2aa95445dd887380480c6050121e427bf2da8493ef2
+    735bc68036273f8abf16f41081833b74dc06774de1418977f18cd74e72de50380c2fb7e9e2d9a234a916ab25c5fc774d
+    ce4f2773d3422e39313b2d9c3295cff6cd4c09b2a24b054913ca9a5c12b51561495a890a393abf094685e9e572515e90
+    f5e36249127469598f0a33caa2a46952dea26a584d89ba985b294bcdf90de3f5887d642e2cabab9a58b02c20b200de50
+    2804b5275964b9d53fce1e17d36d1c9665a9d9958a2e955245b1406e9c97de3f8fab832615ae21f8037e819b4468d123
+    46fe0e370ae3094d5d929470bb1b0dfb0eefce8a45a922f40d2622bb8f4a2b42dfd060c4df46cd72aa2e162b3ebf1b85
+    3033a2f96f47f710fc045fc155f800de821761099e8124ec81ad04f82fd336c187a093ec783ee898552b3a1f4874f612
+    552f55e1f6cc5cf64c6eeecccc141fe87a9ca8771135e0b679f5b9e3d5d259498b0df101577027417a18e2cf484a5e56
+    0a5c80dbde43b421e6d93f511495252e30b0bd9be97cc4d49f5d50350973f16098e8500fd3cd5484b9b2a4b4b963c1ae
+    ba4f323bab16f3c29ce20b440321a20d9bda6449ad2aba3fd0bf6dc76a087e5aea5c60efd64ea20a982a927d3e100907
+    1bab077f73f58364f57d34ff3eb88ce04ff81d6ec30ff02d7c09d7c99370b955590f33f10937c9a730c50f50de33c9c7
+    29ef9ee0639487937c94f2ae71be9ff2d018bf97f21d87f808e59da37c1fe5c1119a7f173a80e01d7495b0d8df5fd45d
+    6fbad8e50dedd903b5394bd3ad3730dbc06d6b553668c386655a591bf194bca0cbaa422cd637c956ffff27fdbfb27a11
+    b3fedf33ebff67f8066ec035b80c9788aa450f0de1290f7983c6d0cff1931e840173788269d04d0e274de90b0e8f9bd2
+    0d6ecb18b5f2de197be5f91fd31f052fe24326f239c78f52c427f2238cdf33ebff090422ba4558b859ebde7aad8ff3de
+    d0c183f0528fa5c032a2a6cbb4266d45bf56eb73a8feb5369b6c03ebaa222aacf560c5eaaa946cade4c8458f37148b41
+    2dc222583b7fed18db567ddfeb6d78532bccbcb941ed747b430303502bb0abafdbcbd62978dbf5d7c19b2dc01e7b5498
+    102bd24cbe393e26161459afe6254193c422ab7f7a36fbb7ce652d7a14c8957621ec4ab9908fe67f2b64e8f9ef57f81e
+    be86cfe053f818de8777e10d78155e800bb008a788418bee6fa7368e79e88bf640ba8a8d5926c6d33a368e323196ae60
+    e30813a3690d1b334cec4f5fc0c66126ee4d97b191666224ad6223c5c4beb4828d49d36f6a091b13a6dfd4796c244dbf
+    29191be3a6dfd4396c8c997e53056c1c32fda616b1316afa4d49d81831fda6f26cff872b087e23e7bf2badfc3d32d435
+    ef42c3cd737e5c3f5b3c3d3c182f6b7ad709072441916d19178ad81173ff7f0cc1dbe4af4576ba88bda15dbba036ca5a
+    b7a5c15ac4765bbbb6009b366a72b097346baba6b3565fd72379af79c6f2da2ece26d9067ec7053068c3256444fd9c79
+    15fa6d16e02e8d760b7907781d7438092320801bdd4637d025f4265a46a7d1f846b7a8bb4ace91c3f389b8e5b15a188e
+    27e2727eb15b77c09eaa631507ec401dd31cb0fd75ec8203b6af8e951db0a13aa63a6083754c71c012756c8962279ce3
+    3bef8035e2931db0467ce71cb0467c0507ac11dfa203d6884f72c01af1e51db0449c64afa3cafa3f492fdc82ebf0612b
+    ffffa3fc338ce6df034f23f80e3e213d6099882d7a60ea7d897e764b661271f3bb3cb9e7fbc83d8fe7574f73bdb5e375
+    0bfbc363b538e66071c06631eb60b1df6671c4c162c862f117
+    """
+const ROWS_DATABASE_BYTES: u64 = 7_168

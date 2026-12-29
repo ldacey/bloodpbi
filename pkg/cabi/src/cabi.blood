@@ -1,0 +1,236 @@
+/// C ABI and WebAssembly entry points.
+///
+/// Every bloodpbi_*_into function decodes its input, writes a result to out and returns the number
+/// of bytes written. When out is too small it writes nothing and returns -(needed + 1000), where
+/// needed is the size of the result. A result from -1 to -6 is a failure: -1 for a name, hint, format
+/// or handle that is not valid, -2 for input that does not decode, -3 for an unknown table, -4 for a
+/// table that does not export, -5 for input without a semantic model and -6 for an unknown column. A
+/// native call that traps returns 0 and sets blood_last_trap_code, and a WebAssembly call that traps
+/// throws.
+///
+/// The bloodpbi_table_stream_* functions read the rows of one table in chunks. A stream belongs to the
+/// thread that opened it and holds no pointer to its input, so each call gets the input again.
+///
+/// The kind hint is the name of an artifact kind, such as pbix or tmdl. An empty hint detects the
+/// format, and files_json reads the input as a JSON list of files that make up one project.
+namespace bloodpbi.cabi
+
+/// The kind hint for a JSON list of files.
+priv const FILES_JSON_HINT: str = "files_json"
+
+/// Added to the size in a resize result, which keeps it apart from the failure codes.
+priv const RESIZE_BASE: i64 = 1_000
+
+/// Why an entry point wrote no result.
+@derive(Copy, Eq, Show)
+priv enum Failure {
+    /// A name, hint or format is not UTF-8, the hint names no kind, the format is unknown, or the
+    /// handle names no open stream.
+    BadArgument
+    /// The input is damaged or has an unknown format.
+    Decode
+    /// The catalog or the model has no table with this name.
+    UnknownTable
+    /// The table does not fit the file format.
+    Export
+    /// The input holds no semantic model, or no DataModel to read rows from.
+    NoModel
+    /// The table has no column with a requested name.
+    UnknownColumn
+}
+
+priv fn failure_code(failure: Failure) -> i64 {
+    match failure {
+        .BadArgument => -1,
+        .Decode => -2,
+        .UnknownTable => -3,
+        .Export => -4,
+        .NoModel => -5,
+        .UnknownColumn => -6,
+    }
+}
+
+/// The version of the exported C ABI. It changes when an exported signature changes.
+@export("bloodpbi_abi_version")
+pub fn abi_version() -> u32 { 1 }
+
+/// Writes everything the input holds as one JSON object.
+@export("bloodpbi_inspect_bytes_into")
+pub fn inspect_bytes_into(name: [u8], kind_hint: [u8], input: [u8], mut out: [u8]) -> i64 {
+    let artifact = decode_input(name, kind_hint, input) catch { failure => return failure_code(failure) }
+    write_result(bloodpbi.export.to_inspect_json(artifact), mut out)
+}
+
+/// Writes the audit report of the input as one JSON object.
+@export("bloodpbi_audit_bytes_into")
+pub fn audit_bytes_into(name: [u8], kind_hint: [u8], input: [u8], mut out: [u8]) -> i64 {
+    let artifact = decode_input(name, kind_hint, input) catch { failure => return failure_code(failure) }
+    write_result(bloodpbi.export.to_audit_json(bloodpbi.audit.run(artifact)), mut out)
+}
+
+/// Writes the M, DAX and SQL expressions of the input as JSON Lines. The result is empty when the
+/// input holds no expression.
+@export("bloodpbi_expressions_jsonl_into")
+pub fn expressions_jsonl_into(name: [u8], kind_hint: [u8], input: [u8], mut out: [u8]) -> i64 {
+    let artifact = decode_input(name, kind_hint, input) catch { failure => return failure_code(failure) }
+    write_result(bloodpbi.export.to_expressions_jsonl(bloodpbi.audit.extract_expressions(artifact)), mut out)
+}
+
+/// Writes one catalog table as an Arrow IPC stream.
+@export("bloodpbi_export_ipc_into")
+pub fn export_ipc_into(name: [u8], kind_hint: [u8], input: [u8], table_name: [u8], mut out: [u8]) -> i64 {
+    let bytes = export_table(name, kind_hint, input, table_name, .Ipc) catch { failure => return failure_code(failure) }
+    write_result(bytes, mut out)
+}
+
+/// Writes one catalog table as a Parquet file.
+@export("bloodpbi_export_parquet_into")
+pub fn export_parquet_into(name: [u8], kind_hint: [u8], input: [u8], table_name: [u8], mut out: [u8]) -> i64 {
+    let bytes = export_table(name, kind_hint, input, table_name, .Parquet) catch { failure => return failure_code(failure) }
+    write_result(bytes, mut out)
+}
+
+/// Writes every catalog table in one pass over the input. The format is ipc or parquet, and any
+/// other format is a bad argument. The tables follow the order of the catalog, and each one is its
+/// size as a little-endian u64 and then its bytes.
+@export("bloodpbi_export_all_catalog_into")
+pub fn export_all_catalog_into(name: [u8], kind_hint: [u8], input: [u8], format: [u8], mut out: [u8]) -> i64 {
+    let bytes = export_all_tables(name, kind_hint, input, format) catch { failure => return failure_code(failure) }
+    write_result(bytes, mut out)
+}
+
+/// Writes the semantic model of the input as a JSON list of TMDL files with a path and a text.
+@export("bloodpbi_convert_tmdl_json_into")
+pub fn convert_tmdl_json_into(name: [u8], kind_hint: [u8], input: [u8], mut out: [u8]) -> i64 {
+    let artifact = decode_input(name, kind_hint, input) catch { failure => return failure_code(failure) }
+    let .Some(model) = artifact.semantic_model else { return failure_code(.NoModel) }
+    write_result(encode_file_list(bloodpbi.tmdl.emit(model)), mut out)
+}
+
+/// Writes the differences between two inputs as one JSON object.
+@export("bloodpbi_diff_bytes_into")
+pub fn diff_bytes_into(
+    before_name: [u8],
+    before_kind: [u8],
+    before_input: [u8],
+    after_name: [u8],
+    after_kind: [u8],
+    after_input: [u8],
+    mut out: [u8],
+) -> i64 {
+    let before = decode_input(before_name, before_kind, before_input) catch { failure => return failure_code(failure) }
+    let after = decode_input(after_name, after_kind, after_input) catch { failure => return failure_code(failure) }
+    write_result(bloodpbi.export.to_diff_json(bloodpbi.export.diff_artifacts(before, after)), mut out)
+}
+
+priv fn decode_input(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+) -> bloodpbi.model.Artifact fails { Failure } {
+    let name_text = read_argument(name)?
+    let hint = read_argument(kind_hint)?
+    try {
+        if hint == FILES_JSON_HINT {
+            let files = bloodpbi.frontend.decode_virtual_files_json(input)?
+            bloodpbi.frontend.decode_files(name_text, move files)?
+        } else {
+            bloodpbi.frontend.decode_with_hint(name_text, hint, input)?
+        }
+    } catch {
+        bloodpbi.frontend.Error.UnknownHint { .. } => fail .BadArgument,
+        _ => fail .Decode,
+    }
+}
+
+priv fn read_argument(bytes: [u8]) -> str fails { Failure } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .BadArgument }
+}
+
+/// The file formats a catalog table can be written in.
+@derive(Copy, Eq, Show)
+priv enum TableFormat {
+    Ipc
+    Parquet
+}
+
+priv fn export_table(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    format: TableFormat,
+) -> Vec<u8> fails { Failure } {
+    let table = read_argument(table_name)?
+    let artifact = decode_input(name, kind_hint, input)?
+    encode_table(artifact, bloodpbi.audit.run(artifact), table, format)?
+}
+
+/// Encodes every catalog table and puts its size in front of it.
+priv fn export_all_tables(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    format: [u8],
+) -> Vec<u8> fails { Failure } {
+    let table_format: TableFormat = match read_argument(format)? {
+        "ipc" => .Ipc,
+        "parquet" => .Parquet,
+        _ => fail .BadArgument,
+    }
+    let artifact = decode_input(name, kind_hint, input)?
+    let report = bloodpbi.audit.run(artifact)
+
+    let framed: Vec<u8> = []
+    for table in bloodpbi.export.CATALOG_TABLE_NAMES {
+        let bytes = encode_table(artifact, report, table, table_format)?
+        framed.push_u64_le(bytes.len())
+        framed.push_bytes(bytes)
+    }
+    framed
+}
+
+priv fn encode_table(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    table: str,
+    format: TableFormat,
+) -> Vec<u8> fails { Failure } {
+    try {
+        match format {
+            .Ipc => bloodpbi.export.export_table_ipc(artifact, report, table)?,
+            .Parquet => bloodpbi.export.export_table_parquet(artifact, report, table)?,
+        }
+    } catch {
+        bloodpbi.export.Error.UnknownTable { .. } => fail .UnknownTable,
+        _ => fail .Export,
+    }
+}
+
+/// Encodes text files the way decode_virtual_files_json reads them.
+priv fn encode_file_list(files: [bloodpbi.model.VirtualFile]) -> str {
+    let json = std.bytes.Bytes.new()
+    json.push_byte('[')
+    for index in 0..files.len() {
+        if index > 0 { json.push_byte(',') }
+        json.push_str("{\"path\":")
+        std.json.push_str(mut json, files[index].path)
+        json.push_str(",\"text\":")
+        std.json.push_str(mut json, std.text.from_utf8_lossy(files[index].bytes))
+        json.push_byte('}')
+    }
+    json.push_byte(']')
+    std.text.from_utf8_lossy(json)
+}
+
+/// Copies a result to the start of out, or asks for a larger buffer.
+priv fn write_result(result: [u8], mut out: [u8]) -> i64 {
+    if result.len() > out.len() { return resize_result(result.len()) }
+
+    std.slice.copy_bytes(mut out, result).to_i64()
+}
+
+/// The result that asks for a buffer of at least this size.
+priv fn resize_result(needed: u64) -> i64 {
+    -(needed.to_i64() + RESIZE_BASE)
+}

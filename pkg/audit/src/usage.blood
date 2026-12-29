@@ -1,0 +1,184 @@
+/// Traces which columns the report and the model use.
+namespace bloodpbi.audit
+
+/// Functions whose result depends on every column of a table argument.
+priv const WHOLE_ROW_FUNCTIONS: [str; 4] = ["DISTINCT", "EXCEPT", "INTERSECT", "UNION"]
+
+/// Functions that pass the columns of a table argument on to a calculated table.
+priv const ROW_COPY_FUNCTIONS: [str; 18] = [
+    "", "ADDCOLUMNS", "ALL", "ALLNOBLANKROW", "ALLSELECTED", "CALCULATETABLE", "CROSSJOIN", "DISTINCT", "EXCEPT",
+    "FILTER", "GENERATE", "GENERATEALL", "INTERSECT", "NATURALINNERJOIN", "NATURALLEFTOUTERJOIN", "SAMPLE", "TOPN",
+    "VALUES",
+]
+
+/// Which columns are used, by column number. An unused column that another unused column reads
+/// holds that reader in needed_by.
+priv struct ColumnUsage {
+    is_used: Vec<bool>
+    needed_by: Vec<Option<u64>>
+}
+
+/// The columns marked as used, and those whose own needs are still to be followed.
+priv struct ColumnTrace {
+    is_used: Vec<bool>
+    pending: Vec<u64>
+}
+
+priv fn mark_used(mut trace: ColumnTrace, column: u64) {
+    if trace.is_used[column] { return }
+    trace.is_used[column] = true
+    trace.pending.push(column)
+}
+
+priv fn mark_all_used(mut trace: ColumnTrace, columns: Vec<u64>) {
+    for column in columns { mark_used(mut trace, column) }
+}
+
+/// Where a DAX expression is evaluated.
+@derive(Copy, Eq, Show)
+priv enum DaxContext {
+    Table { table_index: u64 }
+    CalculatedTable
+    Model
+}
+
+/// Follows every use of a column from report fields, measures, calculation items, calculated tables,
+/// hierarchies, relationships and row filters through calculated and sort-by columns.
+priv fn trace_column_usage(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    located_refs: Vec<LocatedFieldRef>,
+) -> ColumnUsage {
+    let trace = ColumnTrace { is_used: Vec.filled(index.locations.len(), false), pending: [] }
+    mark_model_uses(mut trace, model, index)
+    for located in located_refs {
+        let reference = located.reference
+        if find_column_number(index, reference.table, reference.name) is .Some(column) { mark_used(mut trace, column) }
+    }
+    while trace.pending.try_pop() is .Some(column) {
+        mark_all_used(mut trace, column_dependencies(model, index, column))
+    }
+
+    let needed_by: Vec<Option<u64>> = Vec.filled(index.locations.len(), .None)
+    for column in 0..index.locations.len() {
+        if trace.is_used[column] { continue }
+        for dependency in column_dependencies(model, index, column) {
+            if dependency != column && needed_by[dependency] is .None { needed_by[dependency] = .Some(column) }
+        }
+    }
+    ColumnUsage { is_used: trace.is_used.clone(), needed_by }
+}
+
+/// Marks the columns that model objects other than columns read.
+priv fn mark_model_uses(mut trace: ColumnTrace, model: bloodpbi.model.SemanticModel, index: ModelIndex) {
+    for table_index in 0..model.tables.len() {
+        let table = model.tables[table_index]
+        let context = DaxContext.Table { table_index }
+        for measure in table.measures {
+            mark_all_used(mut trace, columns_read_by(index, measure.expression, context))
+            mark_all_used(mut trace, columns_read_by(index, measure.format_string_expression, context))
+        }
+        for item in table.calculation_items {
+            mark_all_used(mut trace, columns_read_by(index, item.expression, context))
+            mark_all_used(mut trace, columns_read_by(index, item.format_string_expression, context))
+        }
+        for partition in table.partitions {
+            if partition.kind is .Calculated {
+                mark_all_used(mut trace, columns_read_by(index, partition.expression, .CalculatedTable))
+            }
+        }
+        for hierarchy in table.hierarchies {
+            for level in hierarchy.levels {
+                if find_column_number(index, table.name, level.column) is .Some(column) { mark_used(mut trace, column) }
+            }
+        }
+        let is_date_table = bloodpbi.model.eq_ignore_ascii_case(table.data_category, "Time")
+        for column_index in 0..table.columns.len() {
+            if is_date_table && table.columns[column_index].is_key {
+                mark_used(mut trace, index.first_columns[table_index] + column_index)
+            }
+        }
+    }
+
+    for relationship in model.relationships {
+        let from = find_column_number(index, relationship.from_table, relationship.from_column)
+        if from is .Some(column) { mark_used(mut trace, column) }
+        let to = find_column_number(index, relationship.to_table, relationship.to_column)
+        if to is .Some(column) { mark_used(mut trace, column) }
+    }
+    for role in model.roles {
+        for permission in role.table_permissions {
+            let context: DaxContext = match index.tables.find(permission.table) {
+                .Some(table_index) => .Table { table_index },
+                .None => .Model,
+            }
+            mark_all_used(mut trace, columns_read_by(index, permission.filter_expression, context))
+        }
+    }
+}
+
+/// The columns one column needs: those its expression reads and the one it sorts by.
+priv fn column_dependencies(model: bloodpbi.model.SemanticModel, index: ModelIndex, column: u64) -> Vec<u64> {
+    let location = index.locations[column]
+    let table = model.tables[location.table_index]
+    let source = table.columns[location.column_index]
+    let context = DaxContext.Table { table_index: location.table_index }
+
+    let dependencies = columns_read_by(index, source.expression, context)
+    if source.kind is .CalculatedTableColumn {
+        dependencies.append_move(columns_read_by(index, source.source_column, .Model))
+    }
+    if !source.sort_by_column.is_empty() {
+        if find_column_number(index, table.name, source.sort_by_column) is .Some(sort_column) {
+            dependencies.push(sort_column)
+        }
+    }
+    dependencies
+}
+
+/// The columns a DAX expression reads. An unqualified name that is no measure and fits no table in
+/// the expression counts as every column of that name, so that a used column is never reported.
+priv fn columns_read_by(index: ModelIndex, expression: str, context: DaxContext) -> Vec<u64> {
+    let columns: Vec<u64> = []
+    if expression.is_empty() { return columns }
+
+    let references = scan_dax(expression)
+    let tables_in_scope: std.BTreeSet<u64> = std.BTreeSet.new()
+    let copied_tables: std.BTreeSet<u64> = std.BTreeSet.new()
+    if context is .Table { table_index } { tables_in_scope.insert(table_index) }
+    for reference in references {
+        if reference.kind is .UnqualifiedField { continue }
+        let .Some(table_index) = index.tables.find(reference.table) else { continue }
+        tables_in_scope.insert(table_index)
+
+        let first = index.first_columns[table_index]
+        if reference.kind is .Table {
+            if reads_whole_rows(reference.function, context) && copied_tables.insert(table_index) {
+                for offset in 0..index.table_columns[table_index].entries.len() { columns.push(first + offset) }
+            }
+        } else if index.table_columns[table_index].find(reference.name) is .Some(column_index) {
+            columns.push(first + column_index)
+        }
+    }
+
+    let scope = tables_in_scope.to_vec_cloned()
+    let resolved_names: std.BTreeSet<str> = std.BTreeSet.new()
+    for reference in references {
+        if !(reference.kind is .UnqualifiedField) || !resolved_names.insert(reference.name.clone()) { continue }
+        let found = columns.len()
+        for table_index in scope {
+            if index.table_columns[table_index].find(reference.name) is .Some(column_index) {
+                columns.push(index.first_columns[table_index] + column_index)
+            }
+        }
+        if columns.len() == found && !index.every_measure.contains(reference.name) {
+            columns.append_move(index.every_column.positions(reference.name))
+        }
+    }
+    columns
+}
+
+priv fn reads_whole_rows(function: str, context: DaxContext) -> bool {
+    if context is .CalculatedTable { return ROW_COPY_FUNCTIONS.any({ name => name == function }) }
+    WHOLE_ROW_FUNCTIONS.any({ name => name == function })
+}

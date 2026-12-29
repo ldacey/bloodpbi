@@ -1,0 +1,9 @@
+/// TMDL reader and writer. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.tmdl"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+    ]
+}

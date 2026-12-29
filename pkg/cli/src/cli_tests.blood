@@ -1,0 +1,388 @@
+/// Tests for the command line, for loading from disk and for the written files.
+namespace bloodpbi.cli
+
+/// A model whose relationship names a missing column, which the audit reports as an error.
+priv const BROKEN_MODEL: str = r#"{"name":"Retail","model":{"tables":[{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}],"measures":[{"name":"Total","expression":"SUM(Sales[Amount])"}]},{"name":"Date","columns":[{"name":"Day","dataType":"dateTime"}]}],"relationships":[{"name":"r1","fromTable":"Sales","fromColumn":"Gone","toTable":"Date","toColumn":"Day"}]}}"#
+
+priv const SALES_MODEL: str = r#"{"name":"Retail","model":{"tables":[{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}],"measures":[{"name":"Total","expression":"SUM(Sales[Amount])"}]}]}}"#
+
+priv const SALES_DATAFLOW: str = r#"{"name":"RetailFlow","version":"1.0","culture":"en-US","pbi:mashup":{"fastCombine":false,"queriesMetadata":{"Sales":{"loadEnabled":true},"Staging":{"loadEnabled":false}},"document":"section Section1;\nshared Staging = 1;\nshared Sales = Staging;\n"},"entities":[{"$type":"LocalEntity","name":"Sales","attributes":[{"name":"Amount","dataType":"int64"}]}]}"#
+
+priv const LAYOUT: str = r#"{"sections":[{"name":"p1","displayName":"Overview"}]}"#
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Writes the semantic model folder of a project with one table.
+priv fn put_model(folder: str, table: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$folder/definition/model.tmdl", "model Model\n\tculture: en-US\n")?
+    put("$folder/definition/tables/$table.tmdl", "table $table\n\n\tcolumn Amount\n\t\tdataType: int64\n")?
+}
+
+/// Writes the report folder of a project whose model sits at a path relative to the report.
+priv fn put_report(folder: str, model_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$folder/definition.pbir", "{\"datasetReference\":{\"byPath\":{\"path\":\"$model_path\"}}}")?
+    put("$folder/definition/report.json", "{}")?
+    put("$folder/definition/pages/p1/page.json", r#"{"name":"p1","displayName":"Overview"}"#)?
+}
+
+priv fn put_project(folder: str, stem: str, table: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$folder/$stem.pbip", "{\"version\":\"1.0\",\"artifacts\":[{\"report\":{\"path\":\"$stem.Report\"}}]}")?
+    put_report("$folder/$stem.Report", "../$stem.SemanticModel")?
+    put_model("$folder/$stem.SemanticModel", table)?
+}
+
+priv fn table_names(artifact: bloodpbi.model.Artifact) -> Vec<str> {
+    let .Some(model) = artifact.semantic_model else { return [] }
+    [table.name.clone() for table in model.tables]
+}
+
+priv fn page_count(artifact: bloodpbi.model.Artifact) -> u64 {
+    let .Some(report) = artifact.report else { return 0 }
+    report.pages.len()
+}
+
+priv fn load_failure(path: str) -> Option<Error> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = load_artifact(path)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: failed_path } => fail std.sys.IoError { kind, path: failed_path },
+        error => .Some(error),
+    }
+}
+
+test "every command parses" {
+    assert cli.parse<Command>(["inspect", "a"])? == .Inspect { path: "a" }
+    assert cli.parse<Command>(["audit", "a"])? == .Audit { jsonl: false, fail_on_error: false, path: "a" }
+    assert cli.parse<Command>(["audit", "--jsonl", "--fail-on-error", "a"])? == .Audit { jsonl: true, fail_on_error: true, path: "a" }
+    assert cli.parse<Command>(["expressions", "a"])? == .Expressions { path: "a" }
+    assert cli.parse<Command>(["export-catalog", "--out-dir", "o", "a"])?
+        == .ExportCatalog { out_dir: "o", format: .Parquet, path: "a" }
+    assert cli.parse<Command>(["export-catalog", "a", "--format", "ipc", "--out-dir=o"])?
+        == .ExportCatalog { out_dir: "o", format: .Ipc, path: "a" }
+    assert cli.parse<Command>(["export-table", "--table", "t", "--out", "o", "a"])?
+        == .ExportTable { table: "t", out: "o", column: [], batch_rows: 65_536, format: .None, path: "a" }
+    assert cli.parse<Command>(["export-table", "a", "--table=t", "--out=o", "--column", "x", "--column", "y", "--batch-rows", "5", "--format", "ipc"])?
+        == .ExportTable { table: "t", out: "o", column: ["x", "y"], batch_rows: 5, format: .Some(.Ipc), path: "a" }
+    assert cli.parse<Command>(["convert-tmdl", "--out-dir", "o", "a"])? == .ConvertTmdl { out_dir: "o", path: "a" }
+    assert cli.parse<Command>(["diff", "a", "b"])? == .Diff { before_path: "a", after_path: "b" }
+}
+
+test "a refused command line has status 2 and help has status 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run([]) == STATUS_REFUSED
+        assert run(["inspect"]) == STATUS_REFUSED
+        assert run(["export-catalog", "a"]) == STATUS_REFUSED
+        assert run(["export-catalog", "--out-dir", "o", "--format", "csv", "a"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert run(["--help"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("export-catalog")
+    }
+}
+
+test "inspect prints one JSON object" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/in/model.bim", SALES_MODEL)?
+        assert run(["inspect", "/in/model.bim"]) == STATUS_OK
+        let expected = bloodpbi.export.to_inspect_json(bloodpbi.frontend.decode("model.bim", SALES_MODEL)?)
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "audit fails on errors only when asked" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/broken.bim", BROKEN_MODEL)?
+        put("/sales.bim", SALES_MODEL)?
+        assert run(["audit", "/broken.bim"]) == STATUS_OK
+        let document = std.json.Doc.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert document.root().is_object()
+        assert run(["audit", "--fail-on-error", "/broken.bim"]) == STATUS_FINDINGS
+        assert run(["audit", "--fail-on-error", "/sales.bim"]) == STATUS_OK
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["audit", "--jsonl", "--fail-on-error", "/broken.bim"]) == STATUS_FINDINGS
+        let report = bloodpbi.audit.run(bloodpbi.frontend.decode("broken.bim", BROKEN_MODEL)?)
+        assert report.error_count > 0
+        assert std.sys.Stdio.Capture.stdout_text()? == bloodpbi.export.to_audit_jsonl(report)
+    }
+}
+
+test "expressions prints one line for each expression" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/sales.bim", SALES_MODEL)?
+        assert run(["expressions", "/sales.bim"]) == STATUS_OK
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.ends_with("}\n")
+        assert text.trim().lines().len() == 1
+    }
+}
+
+test "diff compares two artifacts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/before.bim", BROKEN_MODEL)?
+        put("/after.bim", SALES_MODEL)?
+        assert run(["diff", "/before.bim", "/after.bim"]) == STATUS_OK
+        let before = bloodpbi.frontend.decode("before.bim", BROKEN_MODEL)?
+        let after = bloodpbi.frontend.decode("after.bim", SALES_MODEL)?
+        let expected = bloodpbi.export.to_diff_json(bloodpbi.export.diff_artifacts(before, after))
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+    }
+}
+
+test "export-catalog writes every table in the chosen format" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/sales.bim", SALES_MODEL)?
+        assert run(["export-catalog", "--out-dir", "/out/a", "/sales.bim"]) == STATUS_OK
+        assert run(["export-catalog", "--out-dir", "/out/a", "--format", "ipc", "/sales.bim"]) == STATUS_OK
+
+        let artifact = bloodpbi.frontend.decode("sales.bim", SALES_MODEL)?
+        let report = bloodpbi.audit.run(artifact)
+        for table in bloodpbi.export.CATALOG_TABLE_NAMES {
+            assert std.sys.Fs.read("/out/a/$table.parquet")? == bloodpbi.export.export_table_parquet(artifact, report, table)?
+            assert std.sys.Fs.read("/out/a/$table.ipc")? == bloodpbi.export.export_table_ipc(artifact, report, table)?
+        }
+        let printed = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert printed.len() == 2 * bloodpbi.export.CATALOG_TABLE_NAMES.len()
+        assert printed[0] == "/out/a/tables.parquet"
+        assert std.sys.Fs.list("/out/a")?.len() == printed.len()
+    }
+}
+
+test "a converted model reads back unchanged" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/sales.bim", SALES_MODEL)?
+        assert run(["convert-tmdl", "--out-dir", "/out", "/sales.bim"]) == STATUS_OK
+        let source = load_artifact("/sales.bim")?
+        let converted = load_artifact("/out")?
+        assert converted.kind is .Tmdl
+        assert converted.semantic_model == source.semantic_model
+        assert load_artifact("/out/definition")?.semantic_model == source.semantic_model
+
+        assert run(["convert-tmdl", "--out-dir", "/out", "/sales.bim"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: /out/definition: already exists\n"
+    }
+}
+
+test "a dataflow model.json and a Gen2 .Dataflow folder run through the CLI" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/flows/model.json", SALES_DATAFLOW)?
+        assert run(["expressions", "/flows/model.json"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.trim().lines().len() == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["convert-tmdl", "--out-dir", "/flows/tmdl", "/flows/model.json"]) == STATUS_OK
+        let flow = load_artifact("/flows/model.json")?
+        let converted = load_artifact("/flows/tmdl")?
+        assert flow.kind is .Dataflow
+        assert converted.semantic_model == flow.semantic_model
+
+        put("/flows/Ingest.Dataflow/mashup.pq", "[StagingDefinition = [Kind = \"FastCopy\"]]\nsection Section1;\nshared Raw = 1;\n")?
+        put("/flows/Ingest.Dataflow/queryMetadata.json", r#"{"formatVersion":"202502","queriesMetadata":{"Raw":{"loadEnabled":true}}}"#)?
+        let gen2 = load_artifact("/flows/Ingest.Dataflow")?
+        assert gen2.kind is .Dataflow
+        assert gen2.semantic_model.is_none()
+        assert run(["convert-tmdl", "--out-dir", "/flows/gen2-tmdl", "/flows/Ingest.Dataflow"]) == STATUS_REFUSED
+    }
+}
+
+test "failures name the file and have status 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/notes.txt", "hello")?
+        put("/Layout", LAYOUT)?
+        put("/bad.bim", "{")?
+        assert run(["inspect", "/missing.pbix"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("bloodpbi: /missing.pbix: ")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["inspect", "/notes.txt"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: /notes.txt: not a Power BI file or project\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["convert-tmdl", "--out-dir", "/out", "/Layout"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: /Layout: holds no semantic model\n"
+        assert !std.sys.Fs.exists("/out")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["diff", "/Layout", "/bad.bim"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("bloodpbi: /bad.bim: cannot decode: ")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "a closed pipe is not a failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        put("/sales.bim", SALES_MODEL)?
+        assert run(["inspect", "/sales.bim"]) == STATUS_OK
+    }
+}
+
+test "a folder is read as one project" {
+    provide { std.sys.MemFs } {
+        put_project("/work/Retail", "Retail", "Sales")?
+        put("/work/Retail/.git/Old.tmdl", "damaged")?
+        put("/work/Retail/Retail.SemanticModel/.pbi/cache.abf", "damaged")?
+        put("/work/Retail/Retail.Report/.platform", r#"{"metadata":{"displayName":"Retail sales"}}"#)?
+
+        let artifact = load_artifact("/work/Retail/")?
+        assert artifact.kind is .Pbip
+        assert artifact.name == "Retail"
+        assert table_names(artifact) == ["Sales"]
+        assert page_count(artifact) == 1
+        assert (artifact.report ?? bloodpbi.model.Report {}).name == "Retail sales"
+        assert [file.path.clone() for file in artifact.files] == [
+            "Retail/Retail.Report/.platform",
+            "Retail/Retail.Report/definition.pbir",
+            "Retail/Retail.Report/definition/pages/p1/page.json",
+            "Retail/Retail.Report/definition/report.json",
+            "Retail/Retail.SemanticModel/definition/model.tmdl",
+            "Retail/Retail.SemanticModel/definition/tables/Sales.tmdl",
+            "Retail/Retail.pbip",
+        ]
+    }
+}
+
+test "the report or model folder of a project can be read alone" {
+    provide { std.sys.MemFs } {
+        put_project("/work", "Retail", "Sales")?
+        let model = load_artifact("/work/Retail.SemanticModel")?
+        assert model.kind is .Tmdl
+        assert table_names(model) == ["Sales"]
+        let report = load_artifact("/work/Retail.Report/definition")?
+        assert report.kind is .Pbir
+        assert page_count(report) == 1
+    }
+}
+
+test "a .pbip file selects its project among others" {
+    provide { std.sys.MemFs } {
+        put_project("/work", "Retail", "Sales")?
+        put_project("/work", "Finance", "Ledger")?
+        let retail = load_artifact("/work/Retail.pbip")?
+        assert retail.kind is .Pbip
+        assert retail.name == "Retail.pbip"
+        assert table_names(retail) == ["Sales"]
+        assert page_count(retail) == 1
+        assert table_names(load_artifact("/work/Finance.pbip")?) == ["Ledger"]
+
+        assert load_failure("/work")? is .Some(.Decode { cause: .Ambiguous { .. }, .. })
+    }
+}
+
+test "a .pbip file can name folders with other names" {
+    provide { std.sys.MemFs } {
+        put("/work/a/Retail.PBIP", r#"{"artifacts":[{"report":{"path":"reports\\Weekly.Report"}}]}"#)?
+        put_report("/work/a/reports/Weekly.Report", "../../../shared/Core.SemanticModel")?
+        put_model("/work/shared/Core.SemanticModel", "Core")?
+        put_model("/work/a/Retail.SemanticModel", "Unused")?
+        let artifact = load_artifact("/work/a/Retail.PBIP")?
+        assert table_names(artifact) == ["Core"]
+        assert page_count(artifact) == 1
+    }
+}
+
+test "a .pbip file finds folders by the name of the project" {
+    provide { std.sys.MemFs } {
+        put("/work/Retail.pbip", "{}")?
+        put("/work/Retail.Report/report.json", LAYOUT)?
+        put("/work/Retail.Dataset/model.bim", SALES_MODEL)?
+        put("/work/Other.Dataset/model.bim", BROKEN_MODEL)?
+        let artifact = load_artifact("/work/Retail.pbip")?
+        assert table_names(artifact) == ["Sales"]
+        assert page_count(artifact) == 1
+    }
+}
+
+test "a .pbip file without folders of its own reads the folder around it" {
+    provide { std.sys.MemFs } {
+        put("/work/Retail/Retail.pbip", "{}")?
+        put_model("/work/Retail/Core.SemanticModel", "Core")?
+        let artifact = load_artifact("/work/Retail/Retail.pbip")?
+        assert artifact.kind is .Pbip
+        assert table_names(artifact) == ["Core"]
+    }
+}
+
+test "a .pbip file only follows report and model folders" {
+    provide { std.sys.MemFs } {
+        put("/secret/definition/model.tmdl", "model Model\n")?
+        put("/work/Retail.pbip", r#"{"artifacts":[{"report":{"path":"/secret"}}]}"#)?
+        put_report("/work/Retail.Report", "../../secret")?
+        assert load_failure("/work/Retail.pbip")? == .Some(.MissingModel { path: "/secret" })
+    }
+}
+
+test "a .pbip file refuses a missing model but allows a live connection" {
+    provide { std.sys.MemFs } {
+        put("/work/Retail.pbip", "{}")?
+        put_report("/work/Retail.Report", "../Gone.SemanticModel")?
+        assert load_failure("/work/Retail.pbip")? == .Some(.MissingModel { path: "/work/Gone.SemanticModel" })
+
+        put("/work/Retail.Report/definition.pbir", r#"{"datasetReference":{"byConnection":{}}}"#)?
+        let artifact = load_artifact("/work/Retail.pbip")?
+        assert artifact.semantic_model.is_none()
+        assert page_count(artifact) == 1
+    }
+}
+
+test "damaged project files are refused by name" {
+    provide { std.sys.MemFs } {
+        put("/work/a.pbip", "hello")?
+        assert load_failure("/work/a.pbip")? == .Some(.BadProjectFile { path: "/work/a.pbip" })
+        put("/work/b.pbip", "[]")?
+        assert load_failure("/work/b.pbip")? == .Some(.BadProjectFile { path: "/work/b.pbip" })
+        put("/work/c.pbip", "{}")?
+        put("/work/c.Report/definition.pbir", "{")?
+        assert load_failure("/work/c.pbip")? == .Some(.BadProjectFile { path: "/work/c.Report/definition.pbir" })
+    }
+}
+
+test "a single file may take more bytes than a folder, up to its own limit" {
+    assert MAX_FILE_BYTES == 68_719_476_736
+    assert (LoadedFiles {}).bytes_left == 4_294_967_296
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bloodpbi")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let path = folder.join("large.pbix")?
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_at(file, MAX_FILE_BYTES, b"\x00")?
+        assert load_failure(path)? == .Some(.TooLarge { path })
+    }
+}
+
+test "reading stops at the byte limit" {
+    provide { std.sys.MemFs } {
+        put("/work/a.bin", "12345")?
+        let loaded = LoadedFiles { bytes_left: 9 }
+        read_file("/work/a.bin", "a.bin", mut loaded)?
+        assert loaded.bytes_left == 4
+        let refusal: Option<Error> = try {
+            read_folder("/work", mut loaded)?
+            .None
+        } catch {
+            std.sys.IoError { .. } => .None,
+            error => .Some(error),
+        }
+        assert refusal == .Some(.TooLarge { path: "/work/a.bin" })
+        assert loaded.files.len() == 1
+    }
+}
+
+test "the real file system gives the same artifact" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bloodpbi")?
+        defer std.test.TempDir.close_quiet(move folder)
+        put_project(folder.path(), "Retail", "Sales")?
+        std.sys.Fs.symlink("..", folder.join("Retail.Report/loop")?)?
+        let artifact = load_artifact(folder.join("Retail.pbip")?)?
+        assert table_names(artifact) == ["Sales"]
+        assert page_count(artifact) == 1
+        assert artifact.files.len() == 6
+        assert run(["convert-tmdl", "--out-dir", folder.join("out")?, folder.join("Retail.pbip")?]) == STATUS_OK
+        assert std.sys.Fs.exists(folder.join("out/definition/tables/Sales.tmdl")?)?
+    }
+}

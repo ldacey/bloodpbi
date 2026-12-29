@@ -1,0 +1,319 @@
+/// Column-chunk dictionary builder and Parquet RLE_DICTIONARY hybrid index encoder.
+namespace bloodpbi.export
+
+/// Hashable 128-bit decimal key preserving exact two's complement representation.
+@derive(Copy, Eq, Hash)
+priv struct DecimalKey {
+    high: i64
+    low: u64
+}
+
+/// Outcome of scanning a column chunk for dictionary encoding.
+priv struct DictPlan {
+    use_dict: bool
+    bit_width: u8
+    dict_len: u64
+    raw_dict: Vec<u8>
+    indices: Vec<u32>
+}
+
+/// Returns a plan that falls back to PLAIN encoding.
+priv fn no_dict_plan() -> DictPlan {
+    DictPlan { use_dict: false, bit_width: 0, dict_len: 0, raw_dict: [], indices: [] }
+}
+
+/// Minimum bit width required to represent indices in `0..dict_len`.
+priv fn dict_bit_width(dict_len: u64) -> u8 {
+    if dict_len <= 1 { return 0 }
+    (64 - std.u64.leading_zeros(dict_len - 1)).to_u8()
+}
+
+/// Finalizes a dictionary candidate by checking whether dictionary + indices beat PLAIN size.
+priv fn finalize_dict_plan(
+    non_null: u64,
+    dict_len: u64,
+    move raw_dict: std.bytes.Bytes,
+    move indices: Vec<u32>,
+    plain_bytes: u64,
+) -> DictPlan {
+    if non_null == 0 || dict_len == 0 { return no_dict_plan() }
+    let bit_width = dict_bit_width(dict_len)
+    let estimated_index_bytes = 1 + (non_null * bit_width.to_u64() + 7) / 8
+    if raw_dict.len() + estimated_index_bytes >= plain_bytes {
+        return no_dict_plan()
+    }
+    DictPlan {
+        use_dict: true,
+        bit_width,
+        dict_len,
+        raw_dict: raw_dict.into_vec(),
+        indices,
+    }
+}
+
+/// Builds a dictionary candidate for a required catalog column.
+priv fn build_catalog_dict(values: ColumnValues, row_count: u64) -> DictPlan fails { Error } {
+    match values {
+        .Flag(_) => no_dict_plan(),
+        .Integer(integers) => build_u64_catalog_dict(integers, row_count),
+        .Real(reals) => build_f64_catalog_dict(reals, row_count),
+        .Text(texts) => build_str_catalog_dict(texts, row_count)?,
+    }
+}
+
+/// Builds a dictionary candidate for an integer catalog column.
+priv fn build_u64_catalog_dict(integers: [i64], row_count: u64) -> DictPlan {
+    let table: Map<u64, u32> = Map.new()
+    let raw_dict = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(row_count)
+    for row in 0..row_count {
+        let bits = integers[row].to_u64()
+        let code = match table.lookup(bits) {
+            .Some(existing) => existing,
+            .None => {
+                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
+                    return no_dict_plan()
+                }
+                let next = table.len().to_u32()
+                table.insert(bits, next)
+                raw_dict.push_u64_le(bits)
+                next
+            }
+        }
+        indices.push(code)
+    }
+    finalize_dict_plan(row_count, table.len(), move raw_dict, move indices, row_count * 8)
+}
+
+/// Builds a dictionary candidate for a floating-point catalog column using raw IEEE-754 bits.
+priv fn build_f64_catalog_dict(reals: [f64], row_count: u64) -> DictPlan {
+    let table: Map<u64, u32> = Map.new()
+    let raw_dict = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(row_count)
+    for row in 0..row_count {
+        let bits = reals[row].to_bits()
+        let code = match table.lookup(bits) {
+            .Some(existing) => existing,
+            .None => {
+                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
+                    return no_dict_plan()
+                }
+                let next = table.len().to_u32()
+                table.insert(bits, next)
+                raw_dict.push_u64_le(bits)
+                next
+            }
+        }
+        indices.push(code)
+    }
+    finalize_dict_plan(row_count, table.len(), move raw_dict, move indices, row_count * 8)
+}
+
+/// Builds a dictionary candidate for a text catalog column.
+priv fn build_str_catalog_dict(texts: [str], row_count: u64) -> DictPlan fails { Error } {
+    let table: Map<str, u32> = Map.new()
+    let raw_dict = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(row_count)
+    let plain_bytes: u64 = 0
+    for row in 0..row_count {
+        let text = texts[row]
+        let prefix = text_length_prefix(text.len())?
+        plain_bytes += 4 + text.len()
+        let code = match table.lookup(text) {
+            .Some(existing) => existing,
+            .None => {
+                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 4 + text.len() > MAX_DICT_BYTES {
+                    return no_dict_plan()
+                }
+                let next = table.len().to_u32()
+                table.insert(text.clone(), next)
+                raw_dict.push_u32_le(prefix)
+                raw_dict.push_str(text)
+                next
+            }
+        }
+        indices.push(code)
+    }
+    finalize_dict_plan(row_count, table.len(), move raw_dict, move indices, plain_bytes)
+}
+
+/// Builds a dictionary candidate for an optional Arrow array column chunk.
+priv fn build_array_dict(array: arrow.Array, row_count: u64) -> DictPlan fails { Error } {
+    match array {
+        .Boolean(_) => no_dict_plan(),
+        .Binary(texts) => build_binary_array_dict(texts, row_count)?,
+        .Primitive(numbers) => {
+            if numbers.byte_width() == DECIMAL_BYTES.to_u64() {
+                build_decimal_array_dict(numbers, row_count)
+            } else {
+                build_u64_array_dict(numbers, row_count)
+            }
+        }
+        _ => fail .SchemaMismatch,
+    }
+}
+
+/// Builds a dictionary candidate for a 64-bit primitive Arrow array (Int64, Timestamp, Float64).
+priv fn build_u64_array_dict(numbers: arrow.PrimitiveArray, row_count: u64) -> DictPlan {
+    let table: Map<u64, u32> = Map.new()
+    let raw_dict = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(row_count - numbers.null_count())
+    let non_null: u64 = 0
+    for row in 0..row_count {
+        if !numbers.is_valid(row) { continue }
+        let bits = numbers.u64_at(row)
+        let code = match table.lookup(bits) {
+            .Some(existing) => existing,
+            .None => {
+                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
+                    return no_dict_plan()
+                }
+                let next = table.len().to_u32()
+                table.insert(bits, next)
+                raw_dict.push_u64_le(bits)
+                next
+            }
+        }
+        indices.push(code)
+        non_null += 1
+    }
+    finalize_dict_plan(non_null, table.len(), move raw_dict, move indices, non_null * 8)
+}
+
+/// Builds a dictionary candidate for a Decimal128 Arrow array using 16-byte big-endian values.
+priv fn build_decimal_array_dict(numbers: arrow.PrimitiveArray, row_count: u64) -> DictPlan {
+    let table: Map<DecimalKey, u32> = Map.new()
+    let raw_dict = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(row_count - numbers.null_count())
+    let non_null: u64 = 0
+    for row in 0..row_count {
+        if !numbers.is_valid(row) { continue }
+        let (low, high) = numbers.decimal128_at(row)
+        let key = DecimalKey { high, low }
+        let code = match table.lookup(key) {
+            .Some(existing) => existing,
+            .None => {
+                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 16 > MAX_DICT_BYTES {
+                    return no_dict_plan()
+                }
+                let next = table.len().to_u32()
+                table.insert(key, next)
+                raw_dict.push_u64_be(high.to_u64())
+                raw_dict.push_u64_be(low)
+                next
+            }
+        }
+        indices.push(code)
+        non_null += 1
+    }
+    finalize_dict_plan(non_null, table.len(), move raw_dict, move indices, non_null * 16)
+}
+
+/// Builds a dictionary candidate for a LargeUtf8 Arrow binary array.
+priv fn build_binary_array_dict(texts: arrow.BinaryArray, row_count: u64) -> DictPlan fails { Error } {
+    let table: Map<Vec<u8>, u32> = Map.new()
+    let raw_dict = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(row_count - texts.null_count())
+    let non_null: u64 = 0
+    let plain_bytes: u64 = 0
+    for row in 0..row_count {
+        if !texts.is_valid(row) { continue }
+        let bytes = texts.bytes_at(row)
+        let prefix = text_length_prefix(bytes.len())?
+        plain_bytes += 4 + bytes.len()
+        let key = bytes.to_vec()
+        let code = match table.lookup(key) {
+            .Some(existing) => existing,
+            .None => {
+                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 4 + bytes.len() > MAX_DICT_BYTES {
+                    return no_dict_plan()
+                }
+                let next = table.len().to_u32()
+                table.insert(move key, next)
+                raw_dict.push_u32_le(prefix)
+                raw_dict.push_bytes(bytes)
+                next
+            }
+        }
+        indices.push(code)
+        non_null += 1
+    }
+    finalize_dict_plan(non_null, table.len(), move raw_dict, move indices, plain_bytes)
+}
+
+/// Encodes non-null dictionary indices using Parquet RLE_DICTIONARY hybrid RLE and bit-packing.
+priv fn encode_rle_dictionary(indices: [u32], bit_width: u8) -> Vec<u8> {
+    if indices.is_empty() { return [bit_width] }
+
+    let out = new_thrift_writer()
+    out.out.push_byte(bit_width)
+    if bit_width == 0 {
+        thrift_push_varint(mut out, indices.len() << 1)
+        return out.out.into_vec()
+    }
+
+    let byte_width = (bit_width.to_u64() + 7) / 8
+    let pos: u64 = 0
+    while pos < indices.len() {
+        let run = count_equal_indices(indices, pos, indices.len())
+        if run >= RLE_RUN_MIN || pos + run == indices.len() {
+            push_rle_index_run(mut out, indices[pos], run, byte_width)
+            pos += run
+            continue
+        }
+
+        let first = pos
+        let max_end = std.num.min(indices.len(), first + MAX_PACKED_GROUPS * 8)
+        while pos < max_end && (pos == first || count_equal_indices(indices, pos, indices.len()) < RLE_RUN_MIN) {
+            pos = std.num.min(pos + 8, max_end)
+        }
+        push_packed_index_groups(mut out, indices, first, pos, bit_width)
+    }
+    out.out.into_vec()
+}
+
+/// Counts consecutive equal indices starting at `pos`.
+priv fn count_equal_indices(indices: [u32], pos: u64, end: u64) -> u64 {
+    let target = indices[pos]
+    let next = pos + 1
+    while next < end && indices[next] == target {
+        next += 1
+    }
+    next - pos
+}
+
+/// Writes one RLE repeated-value run header and little-endian value bytes.
+priv fn push_rle_index_run(mut out: ThriftWriter, value: u32, count: u64, byte_width: u64) {
+    thrift_push_varint(mut out, count << 1)
+    for shift in 0..byte_width {
+        out.out.push_byte(((value >> (shift * 8).to_u32()) & 0xFF).to_u8())
+    }
+}
+
+/// Writes bit-packed groups of 8 indices LSB-first at `bit_width` bits per index.
+priv fn push_packed_index_groups(
+    mut out: ThriftWriter,
+    indices: [u32],
+    start: u64,
+    end: u64,
+    bit_width: u8,
+) {
+    let bw = bit_width.to_u64()
+    let group_count = (end - start + 7) / 8
+    thrift_push_varint(mut out, (group_count << 1) | 1)
+    for group in 0..group_count {
+        let base = start + group * 8
+        let bits: u64 = 0
+        let nbits: u64 = 0
+        for offset in 0u64..8 {
+            let value = if base + offset < end { indices[base + offset].to_u64() } else { 0 }
+            bits |= value << nbits
+            nbits += bw
+            while nbits >= 8 {
+                out.out.push_byte((bits & 0xFF).to_u8())
+                bits >>= 8
+                nbits -= 8
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+/// Tells the format of a single file from its content and name.
+namespace bloodpbi.frontend
+
+/// The kind of a file, or None when neither its content nor its name is known.
+priv fn detect_kind(path: str, bytes: [u8]) -> Option<bloodpbi.model.ArtifactKind> {
+    if archive_kind(path, bytes) is .Some(kind) { return .Some(kind) }
+    if bytes.starts_with(b"SQLite format 3\x00") { return .Some(.MetadataSqlite) }
+    if bloodpbi.abf.detect_compression(bytes) is .Some(_) { return .Some(.Abf) }
+    if is_mashup_stream(bytes) { return .Some(.DataMashup) }
+
+    let name = bloodpbi.model.to_ascii_lower(artifact_name(path))
+    if name.ends_with(".tmdl") { return .Some(.Tmdl) }
+    if name.ends_with(".bim") || name == "datamodelschema" { return .Some(.Bim) }
+    if name.ends_with(".mashup") || name == "datamashup" { return .Some(.DataMashup) }
+    if name.ends_with(".pq") || name == "model.json" { return .Some(.Dataflow) }
+    detect_text_kind(bytes)
+}
+
+/// The kind of an archive from its name and its first bytes, or None for any other file.
+priv fn archive_kind(path: str, head: [u8]) -> Option<bloodpbi.model.ArtifactKind> {
+    let is_archive = head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06")
+    if has_extension(path, ".pbit") { return .Some(.Pbit) }
+    if is_archive || has_extension(path, ".pbix") { return .Some(.Pbix) }
+    .None
+}
+
+/// Whether bytes start a binary DataMashup: version 0, a length, then a ZIP package.
+priv fn is_mashup_stream(bytes: [u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"\x00\x00\x00\x00") && bytes[8..].starts_with(b"PK\x03\x04")
+}
+
+/// The kind of an XML, JSON or Power Query M section document, by its root structure.
+priv fn detect_text_kind(bytes: [u8]) -> Option<bloodpbi.model.ArtifactKind> {
+    let text = bloodpbi.model.decode_text_auto(bytes) catch { bloodpbi.model.DecodeError { .. } => return .None }
+    let start = text.trim_view()
+    if start.starts_with("<") { return if text.contains("<DataMashup") { .Some(.DataMashup) } else { .None } }
+    if start.starts_with("{") {
+        let document = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+        let root = document.root()
+        if root.get("model").is_some() || root.get("tables").is_some() { return .Some(.Bim) }
+        if root.get("sections") is .Some(sections) && sections.is_array() { return .Some(.ReportLayout) }
+        if bloodpbi.dataflow.is_dataflow_json(root) { return .Some(.Dataflow) }
+        return .None
+    }
+    if bloodpbi.dataflow.is_section_document(text) { return .Some(.Dataflow) }
+    .None
+}

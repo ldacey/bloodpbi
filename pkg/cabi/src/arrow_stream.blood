@@ -1,0 +1,827 @@
+/// Zero-copy Apache Arrow C Data Interface and C Stream Interface exports.
+namespace bloodpbi.cabi
+
+priv const ARROW_FLAG_NULLABLE: i64 = 2
+priv const ARROW_EIO: i32 = 5
+priv const ARROW_EINVAL: i32 = 22
+priv const ARROW_SCHEMA_U64S: u64 = 9
+priv const ARROW_ARRAY_U64S: u64 = 10
+
+extern service ArrowCAbi {
+    fn needs_handle_slot() -> u64 = "bloodpbi_c_needs_handle_slot"
+    fn empty_buffer_addr() -> u64 = "bloodpbi_c_empty_buffer_addr"
+    fn slice_addr(@ptr bytes: [u8]) -> u64 = "bloodpbi_c_slice_addr"
+    fn u64_slice_addr(@ptr words: [u64]) -> u64 = "bloodpbi_c_u64_slice_addr"
+    fn write_u64_at_addr(addr: u64, value: u64) = "bloodpbi_c_write_u64_at_addr"
+    fn copy_from_addr(base_addr: u64, offset: u64, mut dst: [u8]) = "bloodpbi_c_copy_from_addr"
+    fn zero_stream(out_stream: std.ffi.MutPtr<u8>) = "bloodpbi_c_zero_stream"
+    fn init_stream(out_stream: std.ffi.MutPtr<u8>, handle: u64, slot_addr: u64) = "bloodpbi_c_init_stream"
+    fn write_child_schema(
+        @ptr mut child_structs: [u64],
+        @ptr mut child_ptrs: [u64],
+        index: u64,
+        format_addr: u64,
+        name_addr: u64,
+        flags: i64,
+        child_handle: u64,
+        child_slot_addr: u64,
+    ) = "bloodpbi_c_write_child_schema"
+    fn init_parent_schema(
+        out_schema: std.ffi.MutPtr<u8>,
+        n_children: i64,
+        child_ptrs_addr: u64,
+        parent_handle: u64,
+        parent_slot_addr: u64,
+    ) = "bloodpbi_c_init_parent_schema"
+    fn write_buffer_ptrs(
+        @ptr mut buf_ptrs: [u64],
+        n_buffers: u64,
+        b0: u64,
+        b1: u64,
+        b2: u64,
+    ) = "bloodpbi_c_write_buffer_ptrs"
+    fn write_child_array(
+        @ptr mut child_structs: [u64],
+        @ptr mut child_ptrs: [u64],
+        index: u64,
+        length: i64,
+        null_count: i64,
+        offset: i64,
+        n_buffers: i64,
+        buf_ptrs_addr: u64,
+        child_handle: u64,
+        child_slot_addr: u64,
+    ) = "bloodpbi_c_write_child_array"
+    fn init_parent_array(
+        out_array: std.ffi.MutPtr<u8>,
+        length: i64,
+        n_children: i64,
+        child_ptrs_addr: u64,
+        parent_handle: u64,
+        parent_slot_addr: u64,
+    ) = "bloodpbi_c_init_parent_array"
+    fn zero_array(out_array: std.ffi.MutPtr<u8>) = "bloodpbi_c_zero_array"
+}
+
+priv struct ChildSchemaBox {
+    format_bytes: Vec<u8>
+    name_bytes: Vec<u8>
+    handle_slot: Vec<u64>
+}
+
+priv struct ParentSchemaBox {
+    child_structs: Vec<u64>
+    child_ptrs: Vec<u64>
+    handle_slot: Vec<u64>
+}
+
+priv linear struct ChildArrayBox {
+    shared_batch: std.sync.Shared<arrow.RecordBatch>
+    norm_nulls: Option<Vec<u8>>
+    buffer_ptrs: Vec<u64>
+    handle_slot: Vec<u64>
+}
+
+priv struct ParentArrayBox {
+    child_structs: Vec<u64>
+    child_ptrs: Vec<u64>
+    handle_slot: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum StreamKind {
+    Catalog
+    Table
+    Model
+}
+
+priv struct ArrowStreamState {
+    kind: StreamKind
+    schema: arrow.Schema
+    catalog_pending: Option<arrow.RecordBatch> = .None
+    table_stream: Option<bloodpbi.export.TableStream> = .None
+    table_owned: Option<Vec<u8>> = .None
+    model_handle: u64 = 0
+    expected_generation: u64 = 0
+    borrowed_addr: u64 = 0
+    borrowed_size: u64 = 0
+    last_error: Vec<u8> = []
+    last_error_addr: u64 = 0
+    handle_slot: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct BufferExport {
+    length: i64
+    null_count: i64
+    offset: i64
+    n_buffers: u64
+    b0: u64
+    b1: u64
+    b2: u64
+}
+
+/// Opens a catalog table as an Apache Arrow C Stream (ArrowArrayStream) without IPC serialization.
+@export("bloodpbi_catalog_arrow_stream_open")
+pub fn catalog_arrow_stream_open(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 {
+    provide { ArrowCAbi } {
+        open_catalog_arrow_stream(name, kind_hint, input, table_name, out_stream)
+    }
+}
+
+/// Opens one DataModel table as a streaming Apache Arrow C Stream (ArrowArrayStream).
+@export("bloodpbi_table_arrow_stream_open")
+pub fn table_arrow_stream_open(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    batch_rows: u64,
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 {
+    provide { ArrowCAbi } {
+        open_table_arrow_stream(name, kind_hint, input, table_name, columns_json, batch_rows, out_stream)
+    }
+}
+
+/// Opens one table on an existing model session as a streaming Apache Arrow C Stream (ArrowArrayStream).
+@export("bloodpbi_model_arrow_stream_open")
+pub fn model_arrow_stream_open(
+    handle: u64,
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    batch_rows: u64,
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 {
+    provide { ArrowCAbi } {
+        open_model_arrow_stream(handle, input, table_name, columns_json, batch_rows, out_stream)
+    }
+}
+
+/// ArrowArrayStream.get_schema callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_get_schema")
+pub fn arrow_cb_get_schema(handle: u64, out_schema: std.ffi.MutPtr<u8>) -> i32 {
+    provide { ArrowCAbi } {
+        cb_get_schema(handle, out_schema)
+    }
+}
+
+/// ArrowArrayStream.get_next callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_get_next")
+pub fn arrow_cb_get_next(handle: u64, out_array: std.ffi.MutPtr<u8>) -> i32 {
+    provide { ArrowCAbi } {
+        cb_get_next(handle, out_array)
+    }
+}
+
+/// ArrowArrayStream.get_last_error callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_get_last_error")
+pub fn arrow_cb_get_last_error(handle: u64) -> u64 {
+    std.hot.try_with_box<ArrowStreamState, u64>(handle, { state => state.last_error_addr }) ?? 0
+}
+
+/// ArrowArrayStream.release callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_stream_release")
+pub fn arrow_cb_stream_release(handle: u64) {
+    let _ = std.hot.try_box_drop<ArrowStreamState>(handle)
+}
+
+/// Parent ArrowSchema.release callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_parent_schema_release")
+pub fn arrow_cb_parent_schema_release(handle: u64) {
+    let _ = std.hot.try_box_drop<ParentSchemaBox>(handle)
+}
+
+/// Child ArrowSchema.release callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_child_schema_release")
+pub fn arrow_cb_child_schema_release(handle: u64) {
+    let _ = std.hot.try_box_drop<ChildSchemaBox>(handle)
+}
+
+/// Parent ArrowArray.release callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_parent_array_release")
+pub fn arrow_cb_parent_array_release(handle: u64) {
+    let _ = std.hot.try_box_drop<ParentArrayBox>(handle)
+}
+
+/// Child ArrowArray.release callback invoked by the C ABI bridge.
+@c_fn("bpbi_arrow_cb_child_array_release")
+pub fn arrow_cb_child_array_release(handle: u64) {
+    if std.hot.try_box_into_inner<ChildArrayBox>(handle) is .Some(child_box) {
+        drop_child_array_box(move child_box)
+    }
+}
+
+priv fn drop_child_array_box(move child_box: ChildArrayBox) {
+    let ChildArrayBox { shared_batch, .. } = move child_box
+    shared_batch.release()
+}
+
+priv fn alloc_handle_slot() -> (Vec<u64>, u64) needs { ArrowCAbi } {
+    if ArrowCAbi.needs_handle_slot() == 0 { return ([], 0) }
+
+    let slot: Vec<u64> = [0u64]
+    let slot_addr = ArrowCAbi.u64_slice_addr(slot)
+    (move slot, slot_addr)
+}
+
+priv fn install_stream_box(
+    move state: ArrowStreamState,
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 needs { ArrowCAbi } {
+    let (handle_slot, slot_addr) = alloc_handle_slot()
+    state.handle_slot = move handle_slot
+    let handle = std.hot.box_new_shared(move state)
+    ArrowCAbi.write_u64_at_addr(slot_addr, handle)
+    ArrowCAbi.init_stream(out_stream, handle, slot_addr)
+    0
+}
+
+priv fn open_catalog_arrow_stream(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 needs { ArrowCAbi } {
+    ArrowCAbi.zero_stream(out_stream)
+    let batch = build_catalog_stream_batch(name, kind_hint, input, table_name) catch {
+        failure => return failure_code(failure)
+    }
+    let schema = batch.schema().to_owned()
+    let pending: Option<arrow.RecordBatch> = if batch.num_rows() == 0 { .None } else { .Some(move batch) }
+    let state = ArrowStreamState { kind: .Catalog, schema: move schema, catalog_pending: move pending }
+    install_stream_box(move state, out_stream)
+}
+
+priv fn build_catalog_stream_batch(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+) -> arrow.RecordBatch fails { Failure } {
+    let table = read_argument(table_name)?
+    let artifact = decode_input(name, kind_hint, input)?
+    let report = bloodpbi.audit.run(artifact)
+    bloodpbi.export.export_catalog_batch(artifact, report, table) catch {
+        bloodpbi.export.Error.UnknownTable { .. } => fail .UnknownTable,
+        _ => fail .Export,
+    }
+}
+
+priv fn open_table_arrow_stream(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    batch_rows: u64,
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 needs { ArrowCAbi } {
+    ArrowCAbi.zero_stream(out_stream)
+    let state = build_table_stream_state(name, kind_hint, input, table_name, columns_json, batch_rows) catch {
+        failure => return failure_code(failure)
+    }
+    install_stream_box(move state, out_stream)
+}
+
+priv fn build_table_stream_state(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    batch_rows: u64,
+) -> ArrowStreamState needs { ArrowCAbi } fails { Failure } {
+    let table = read_argument(table_name)?
+    let columns = read_column_names(columns_json)?
+    let model = locate_model(name, kind_hint, input)?
+    let stream = try {
+        let bytes = view_model(model, input)
+        bloodpbi.export.TableStream.open_batches_at(bytes.len(), table, columns, batch_rows, { at, count =>
+            bytes[at..at + count].to_vec()
+        })?
+    } catch {
+        bloodpbi.vertipaq.Error { kind, .. } => fail table_failure(kind),
+        bloodpbi.abf.Error { .. } | bloodpbi.xpress9.Error { .. } => fail .Decode,
+        _ => fail .Export,
+    }
+    let schema = stream.schema()
+    let (borrowed_addr, borrowed_size) = model_borrowed_span(model, input)
+    ArrowStreamState {
+        kind: .Table
+        schema: move schema
+        table_stream: .Some(move stream)
+        table_owned: move model.owned_bytes
+        borrowed_addr
+        borrowed_size
+    }
+}
+
+priv fn open_model_arrow_stream(
+    handle: u64,
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    batch_rows: u64,
+    out_stream: std.ffi.MutPtr<u8>,
+) -> i64 needs { ArrowCAbi } {
+    ArrowCAbi.zero_stream(out_stream)
+    let table = read_argument(table_name) catch { failure => return failure_code(failure) }
+    let columns = read_column_names(columns_json) catch { failure => return failure_code(failure) }
+    let .Some(session) = std.hot.try_box_take<ModelSession>(handle) else { return failure_code(.BadArgument) }
+
+    if input.len() != session.input_bytes {
+        let _ = std.hot.try_box_put<ModelSession>(handle, move session)
+        return failure_code(.BadArgument)
+    }
+
+    session.pending = .None
+    let open_result = try open_model_batches(mut session, input, table, columns, batch_rows)
+    if open_result is .Err(failure) {
+        let _ = std.hot.try_box_put<ModelSession>(handle, move session)
+        return failure_code(failure)
+    }
+
+    let schema = session.tables.active_schema() ?? arrow.Schema.new([])
+    let generation = session.tables.generation()
+    let (borrowed_addr, borrowed_size) = model_borrowed_span(session.model, input)
+    let _ = std.hot.try_box_put<ModelSession>(handle, move session)
+    let state = ArrowStreamState {
+        kind: .Model
+        schema: move schema
+        model_handle: handle
+        expected_generation: generation
+        borrowed_addr
+        borrowed_size
+    }
+    install_stream_box(move state, out_stream)
+}
+
+priv fn open_model_batches(
+    mut session: ModelSession,
+    input: [u8],
+    table: str,
+    columns: [str],
+    batch_rows: u64,
+) fails { Failure } {
+    try {
+        let bytes = view_model(session.model, input)
+        let _ = session.tables.open_table_batches_at(table, columns, batch_rows, { at, count =>
+            bytes[at..at + count].to_vec()
+        })?
+    } catch {
+        bloodpbi.vertipaq.Error { kind, .. } => fail table_failure(kind),
+        bloodpbi.abf.Error { .. } | bloodpbi.xpress9.Error { .. } => fail .Decode,
+        _ => fail .Export,
+    }
+}
+
+priv fn model_borrowed_span(model: ModelPlace, input: [u8]) -> (u64, u64) needs { ArrowCAbi } {
+    if model.owned_bytes.is_some() || model.size == 0 { return (0, 0) }
+    (ArrowCAbi.slice_addr(input[model.offset..model.offset + model.size]), model.size)
+}
+
+priv fn set_stream_error(mut state: ArrowStreamState, message: str) needs { ArrowCAbi } {
+    let bytes = std.bytes.of_str(message)
+    bytes.push(0)
+    state.last_error_addr = ArrowCAbi.slice_addr(bytes)
+    state.last_error = move bytes
+}
+
+priv fn cb_get_schema(handle: u64, out_schema: std.ffi.MutPtr<u8>) -> i32 needs { ArrowCAbi } {
+    let .Some(state) = std.hot.try_box_take<ArrowStreamState>(handle) else { return ARROW_EINVAL }
+    let code = export_schema_to_c(state.schema, out_schema) catch {
+        ExportMessage { text } => {
+            set_stream_error(mut state, text)
+            ARROW_EINVAL
+        }
+    }
+    let _ = std.hot.try_box_put<ArrowStreamState>(handle, move state)
+    code
+}
+
+priv fn cb_get_next(handle: u64, out_array: std.ffi.MutPtr<u8>) -> i32 needs { ArrowCAbi } {
+    let .Some(state) = std.hot.try_box_take<ArrowStreamState>(handle) else { return ARROW_EINVAL }
+    let code = next_stream_array(mut state, out_array)
+    let _ = std.hot.try_box_put<ArrowStreamState>(handle, move state)
+    code
+}
+
+priv fn next_stream_array(mut state: ArrowStreamState, out_array: std.ffi.MutPtr<u8>) -> i32 needs { ArrowCAbi } {
+    let batch_result = pull_next_batch(mut state)
+    match batch_result {
+        .Ok(.None) => {
+            ArrowCAbi.zero_array(out_array)
+            0
+        }
+        .Ok(.Some(batch)) => {
+            export_batch_to_c(move batch, out_array) catch {
+                ExportMessage { text } => {
+                    set_stream_error(mut state, text)
+                    ARROW_EINVAL
+                }
+            }
+        }
+        .Err((code, message)) => {
+            set_stream_error(mut state, message)
+            code
+        }
+    }
+}
+
+priv fn pull_next_batch(
+    mut state: ArrowStreamState,
+) -> Result<Option<arrow.RecordBatch>, (i32, str)> needs { ArrowCAbi } {
+    match state.kind {
+        .Catalog => .Ok(state.catalog_pending.take()),
+        .Table => pull_table_batch(mut state),
+        .Model => pull_model_batch(state.model_handle, state.expected_generation, state.borrowed_addr, state.borrowed_size),
+    }
+}
+
+priv fn pull_table_batch(
+    mut state: ArrowStreamState,
+) -> Result<Option<arrow.RecordBatch>, (i32, str)> needs { ArrowCAbi } {
+    let .Some(stream) = state.table_stream.take() else { return .Ok(.None) }
+    let result = read_table_stream_batch(mut stream, state.table_owned, state.borrowed_addr, state.borrowed_size)
+    state.table_stream = .Some(move stream)
+    result
+}
+
+priv fn read_table_stream_batch(
+    mut stream: bloodpbi.export.TableStream,
+    owned: Option<Vec<u8>>,
+    borrowed_addr: u64,
+    borrowed_size: u64,
+) -> Result<Option<arrow.RecordBatch>, (i32, str)> needs { ArrowCAbi } {
+    if owned is .Some(bytes) {
+        let next = try {
+            stream.next_batch({ at, count => read_owned_window(bytes, at, count)? })?
+        } catch { _ => return .Err((ARROW_EIO, "failed to decode table batch")) }
+        return .Ok(move next)
+    }
+
+    let next = try {
+        stream.next_batch({ at, count => read_borrowed_window(borrowed_addr, borrowed_size, at, count)? })?
+    } catch { _ => return .Err((ARROW_EIO, "failed to decode table batch")) }
+    .Ok(move next)
+}
+
+priv fn pull_model_batch(
+    model_handle: u64,
+    expected_generation: u64,
+    borrowed_addr: u64,
+    borrowed_size: u64,
+) -> Result<Option<arrow.RecordBatch>, (i32, str)> needs { ArrowCAbi } {
+    let .Some(session) = std.hot.try_box_take<ModelSession>(model_handle) else {
+        return .Err((ARROW_EINVAL, "model session is closed or invalid"))
+    }
+    if session.tables.generation() != expected_generation {
+        let _ = std.hot.try_box_put<ModelSession>(model_handle, move session)
+        return .Err((ARROW_EINVAL, "model session switched to another table"))
+    }
+
+    let result = read_model_session_batch(mut session, borrowed_addr, borrowed_size)
+    let _ = std.hot.try_box_put<ModelSession>(model_handle, move session)
+    result
+}
+
+priv fn read_model_session_batch(
+    mut session: ModelSession,
+    borrowed_addr: u64,
+    borrowed_size: u64,
+) -> Result<Option<arrow.RecordBatch>, (i32, str)> needs { ArrowCAbi } {
+    if session.model.owned_bytes is .Some(bytes) {
+        let next = try {
+            session.tables.next_batch_at({ at, count => read_owned_window(bytes, at, count)? })?
+        } catch { _ => return .Err((ARROW_EIO, "failed to decode model table batch")) }
+        return .Ok(move next)
+    }
+
+    let next = try {
+        session.tables.next_batch_at({ at, count => read_borrowed_window(borrowed_addr, borrowed_size, at, count)? })?
+    } catch { _ => return .Err((ARROW_EIO, "failed to decode model table batch")) }
+    .Ok(move next)
+}
+
+priv fn read_owned_window(bytes: [u8], at: u64, count: u64) -> Vec<u8> fails { Failure } {
+    if at > bytes.len() || count > bytes.len() - at { fail .Decode }
+    bytes[at..at + count].to_vec()
+}
+
+priv fn read_borrowed_window(addr: u64, size: u64, at: u64, count: u64) -> Vec<u8> needs { ArrowCAbi } fails { Failure } {
+    if at > size || count > size - at { fail .Decode }
+    if count == 0 { return [] }
+
+    let buffer: Vec<u8> = Vec.filled(count, 0)
+    ArrowCAbi.copy_from_addr(addr, at, mut buffer)
+    buffer
+}
+
+priv struct ExportMessage {
+    text: str
+}
+
+priv fn format_for_data_type(data_type: arrow.DataType) -> str fails { ExportMessage } {
+    match data_type {
+        .Null => "n",
+        .Boolean => "b",
+        .Int8 => "c",
+        .Int16 => "s",
+        .Int32 => "i",
+        .Int64 => "l",
+        .UInt8 => "C",
+        .UInt16 => "S",
+        .UInt32 => "I",
+        .UInt64 => "L",
+        .Float32 => "f",
+        .Float64 => "g",
+        .Utf8 => "u",
+        .LargeUtf8 => "U",
+        .Binary => "z",
+        .LargeBinary => "Z",
+        .Date32 => "tdD",
+        .Date64 => "tdm",
+        .Decimal128 { precision, scale } => "d:$precision,$scale",
+        .Timestamp { unit, timezone } => format_timestamp_type(unit, timezone),
+        _ => fail ExportMessage { text: "unsupported Arrow data type for C Data Interface" },
+    }
+}
+
+priv fn format_timestamp_type(unit: arrow.TimeUnit, timezone: Option<str>) -> str {
+    let prefix = match unit {
+        .Second => "tss:",
+        .Millisecond => "tsm:",
+        .Microsecond => "tsu:",
+        .Nanosecond => "tsn:",
+    }
+    match timezone {
+        .Some(tz) => "$prefix$tz",
+        .None => prefix,
+    }
+}
+
+priv fn c_string_bytes(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    bytes
+}
+
+priv fn export_schema_to_c(
+    schema: arrow.Schema,
+    out_schema: std.ffi.MutPtr<u8>,
+) -> i32 needs { ArrowCAbi } fails { ExportMessage } {
+    let num_cols = schema.fields.len()
+    let child_structs: Vec<u64> = Vec.filled(num_cols * ARROW_SCHEMA_U64S, 0)
+    let child_ptrs: Vec<u64> = Vec.filled(num_cols, 0)
+    let child_handles: Vec<u64> = Vec.with_capacity(num_cols)
+
+    for index in 0..num_cols {
+        let field = schema.fields[index]
+        let format_text = format_for_data_type(field.data_type) catch {
+            ExportMessage { text } => {
+                release_schema_handles(child_handles)
+                fail ExportMessage { text }
+            }
+        }
+        let format_bytes = c_string_bytes(format_text)
+        let name_bytes = c_string_bytes(field.name)
+        let format_addr = ArrowCAbi.slice_addr(format_bytes)
+        let name_addr = ArrowCAbi.slice_addr(name_bytes)
+        let flags: i64 = if field.nullable { ARROW_FLAG_NULLABLE } else { 0 }
+        let (child_slot, child_slot_addr) = alloc_handle_slot()
+        let child_box = ChildSchemaBox {
+            format_bytes: move format_bytes
+            name_bytes: move name_bytes
+            handle_slot: move child_slot
+        }
+        let child_handle = std.hot.box_new_shared(move child_box)
+        ArrowCAbi.write_u64_at_addr(child_slot_addr, child_handle)
+        child_handles.push(child_handle)
+        ArrowCAbi.write_child_schema(
+            mut child_structs,
+            mut child_ptrs,
+            index,
+            format_addr,
+            name_addr,
+            flags,
+            child_handle,
+            child_slot_addr,
+        )
+    }
+
+    let child_ptrs_addr = if num_cols == 0 { 0 } else { ArrowCAbi.u64_slice_addr(child_ptrs) }
+    let (parent_slot, parent_slot_addr) = alloc_handle_slot()
+    let parent_box = ParentSchemaBox {
+        child_structs: move child_structs
+        child_ptrs: move child_ptrs
+        handle_slot: move parent_slot
+    }
+    let parent_handle = std.hot.box_new_shared(move parent_box)
+    ArrowCAbi.write_u64_at_addr(parent_slot_addr, parent_handle)
+    ArrowCAbi.init_parent_schema(out_schema, num_cols.to_i64(), child_ptrs_addr, parent_handle, parent_slot_addr)
+    0
+}
+
+priv fn release_schema_handles(handles: [u64]) {
+    for handle in handles {
+        let _ = std.hot.try_box_drop<ChildSchemaBox>(handle)
+    }
+}
+
+priv fn export_batch_to_c(
+    move batch: arrow.RecordBatch,
+    out_array: std.ffi.MutPtr<u8>,
+) -> i32 needs { ArrowCAbi } fails { ExportMessage } {
+    let num_rows = batch.num_rows()
+    let num_cols = batch.num_columns()
+    let shared_batch = std.sync.Shared.new(move batch)
+    let child_structs: Vec<u64> = Vec.filled(num_cols * ARROW_ARRAY_U64S, 0)
+    let child_ptrs: Vec<u64> = Vec.filled(num_cols, 0)
+    let child_handles: Vec<u64> = Vec.with_capacity(num_cols)
+
+    for index in 0..num_cols {
+        let child_handle = export_child_array(
+            shared_batch,
+            index,
+            mut child_structs,
+            mut child_ptrs,
+        ) catch {
+            ExportMessage { text } => {
+                release_array_handles(child_handles)
+                shared_batch.release()
+                fail ExportMessage { text }
+            }
+        }
+        child_handles.push(child_handle)
+    }
+
+    shared_batch.release()
+    let child_ptrs_addr = if num_cols == 0 { 0 } else { ArrowCAbi.u64_slice_addr(child_ptrs) }
+    let (parent_slot, parent_slot_addr) = alloc_handle_slot()
+    let parent_box = ParentArrayBox {
+        child_structs: move child_structs
+        child_ptrs: move child_ptrs
+        handle_slot: move parent_slot
+    }
+    let parent_handle = std.hot.box_new_shared(move parent_box)
+    ArrowCAbi.write_u64_at_addr(parent_slot_addr, parent_handle)
+    ArrowCAbi.init_parent_array(
+        out_array,
+        num_rows.to_i64(),
+        num_cols.to_i64(),
+        child_ptrs_addr,
+        parent_handle,
+        parent_slot_addr,
+    )
+    0
+}
+
+priv fn export_child_array(
+    shared_batch: std.sync.Shared<arrow.RecordBatch>,
+    index: u64,
+    mut child_structs: Vec<u64>,
+    mut child_ptrs: Vec<u64>,
+) -> u64 needs { ArrowCAbi } fails { ExportMessage } {
+    let (exported, norm_nulls) = inspect_batch_column(shared_batch, index)?
+    let buffer_ptrs: Vec<u64> = Vec.filled(3, 0)
+    ArrowCAbi.write_buffer_ptrs(mut buffer_ptrs, exported.n_buffers, exported.b0, exported.b1, exported.b2)
+    let buffer_ptrs_addr = ArrowCAbi.u64_slice_addr(buffer_ptrs)
+    let (child_slot, child_slot_addr) = alloc_handle_slot()
+    let child_box = ChildArrayBox {
+        shared_batch: shared_batch.share()
+        norm_nulls: move norm_nulls
+        buffer_ptrs: move buffer_ptrs
+        handle_slot: move child_slot
+    }
+    let child_handle = match std.hot.try_box_new_shared(move child_box) {
+        .Ok(allocated) => allocated,
+        .Err(returned_box) => {
+            drop_child_array_box(move returned_box)
+            fail ExportMessage { text: "failed to allocate Arrow child array box" }
+        }
+    }
+    ArrowCAbi.write_u64_at_addr(child_slot_addr, child_handle)
+    ArrowCAbi.write_child_array(
+        mut child_structs,
+        mut child_ptrs,
+        index,
+        exported.length,
+        exported.null_count,
+        exported.offset,
+        exported.n_buffers.to_i64(),
+        buffer_ptrs_addr,
+        child_handle,
+        child_slot_addr,
+    )
+    child_handle
+}
+
+priv fn release_array_handles(handles: [u64]) {
+    for handle in handles {
+        if std.hot.try_box_into_inner<ChildArrayBox>(handle) is .Some(child_box) {
+            drop_child_array_box(move child_box)
+        }
+    }
+}
+
+priv fn inspect_batch_column(
+    shared_batch: std.sync.Shared<arrow.RecordBatch>,
+    index: u64,
+) -> (BufferExport, Option<Vec<u8>>) needs { ArrowCAbi } fails { ExportMessage } {
+    let result: Result<(BufferExport, Option<Vec<u8>>), ExportMessage> = shared_batch.with({ batch =>
+        try {
+            .Ok(describe_column_buffers(batch.column(index))?)
+        } catch { err => .Err(err) }
+    })
+    result?
+}
+
+priv fn describe_column_buffers(
+    array: arrow.Array,
+) -> (BufferExport, Option<Vec<u8>>) needs { ArrowCAbi } fails { ExportMessage } {
+    let empty_addr = ArrowCAbi.empty_buffer_addr()
+    match array {
+        .Primitive(prim) => {
+            describe_two_buffer_column(prim.nulls_view(), prim.raw_values(), prim.len(), prim.null_count(), prim.offset(), empty_addr)
+        }
+        .Boolean(flags) => {
+            describe_two_buffer_column(flags.nulls_view(), flags.values_bytes(), flags.len(), flags.null_count(), flags.offset(), empty_addr)
+        }
+        .Binary(bins) => describe_binary_column(bins, empty_addr),
+        .Null(nulls) => {
+            let len = nulls.len().to_i64()
+            (BufferExport { length: len, null_count: len, offset: 0, n_buffers: 0, b0: 0, b1: 0, b2: 0 }, .None)
+        }
+        _ => fail ExportMessage { text: "unsupported Arrow array variant for C Data Interface" },
+    }
+}
+
+priv fn describe_two_buffer_column(
+    nulls: arrow.NullView,
+    raw: [u8],
+    length: u64,
+    null_count: u64,
+    offset: u64,
+    empty_addr: u64,
+) -> (BufferExport, Option<Vec<u8>>) needs { ArrowCAbi } {
+    let (b0, norm_nulls) = validity_buffer(nulls, length, offset)
+    let b1 = if raw.is_empty() { empty_addr } else { ArrowCAbi.slice_addr(raw) }
+    let export = BufferExport {
+        length: length.to_i64()
+        null_count: null_count.to_i64()
+        offset: offset.to_i64()
+        n_buffers: 2
+        b0
+        b1
+        b2: 0
+    }
+    (export, move norm_nulls)
+}
+
+priv fn describe_binary_column(
+    bins: arrow.BinaryArray,
+    empty_addr: u64,
+) -> (BufferExport, Option<Vec<u8>>) needs { ArrowCAbi } {
+    let offset = bins.offset()
+    let (b0, norm_nulls) = validity_buffer(bins.nulls_view(), bins.len(), offset)
+    let offsets = bins.offsets_bytes()
+    let data = bins.data_bytes()
+    let min_offsets: u64 = if bins.is_large() { 8 } else { 4 }
+    let b1 = if offsets.len() < min_offsets { empty_addr } else { ArrowCAbi.slice_addr(offsets) }
+    let b2 = if data.is_empty() { empty_addr } else { ArrowCAbi.slice_addr(data) }
+    let export = BufferExport {
+        length: bins.len().to_i64()
+        null_count: bins.null_count().to_i64()
+        offset: offset.to_i64()
+        n_buffers: 3
+        b0
+        b1
+        b2
+    }
+    (export, move norm_nulls)
+}
+
+priv fn validity_buffer(
+    nulls: arrow.NullView,
+    length: u64,
+    array_offset: u64,
+) -> (u64, Option<Vec<u8>>) needs { ArrowCAbi } {
+    if nulls.null_count() == 0 || !nulls.has_bitmap() { return (0, .None) }
+    if nulls.bit_offset() == array_offset {
+        return (ArrowCAbi.slice_addr(nulls.raw_bytes()), .None)
+    }
+
+    let copied = arrow.copy_bit_slice(nulls.raw_bytes(), nulls.bit_offset(), length).into_vec()
+    let addr = ArrowCAbi.slice_addr(copied)
+    (addr, .Some(move copied))
+}

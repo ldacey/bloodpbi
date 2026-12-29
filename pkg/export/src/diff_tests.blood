@@ -1,0 +1,194 @@
+/// Tests for comparing two artifacts.
+namespace bloodpbi.export
+
+priv fn edited(edit: (mut bloodpbi.model.SemanticModel) -> ()) -> bloodpbi.model.Artifact {
+    let artifact = full_artifact()
+    let model = artifact.semantic_model ?? bloodpbi.model.SemanticModel {}
+    edit(mut model)
+    artifact.semantic_model = .Some(model)
+    artifact
+}
+
+/// Each change as its kind, object, name and changed properties.
+priv fn change_labels(diff: ModelDiff) -> Vec<str> {
+    let labels: Vec<str> = []
+    for change in diff.changes {
+        let properties = std.text.join(change.changed_properties, ",")
+        labels.push("${change.kind.as_str()} ${change.object.as_str()} ${change.object_name} $properties".trim())
+    }
+    labels
+}
+
+test "an artifact has no differences from itself" {
+    let diff = diff_artifacts(full_artifact(), full_artifact())
+    assert diff.changes.is_empty()
+    assert diff.byte_deltas.is_empty()
+    assert diff.before_bytes == 562
+    assert diff.delta_bytes == 0
+}
+
+test "order, lineage tags, line endings and relationship names are not differences" {
+    let after = edited { mut model =>
+        model.tables.reverse()
+        model.tables[1].columns.reverse()
+        model.tables[1].lineage_tag = "new"
+        model.tables[0].hierarchies[0].lineage_tag = "new"
+        model.tables[1].measures[0].expression = "SUM(\n\tSales[Amount]\n)\n"
+        model.relationships[0].name = "r-regenerated"
+        model.roles.reverse()
+        model.roles[0].members.reverse()
+    }
+    assert change_labels(diff_artifacts(full_artifact(), after)) == []
+}
+
+test "changed properties are named" {
+    let after = edited { mut model =>
+        model.tables[0].description = "Changed"
+        model.tables[0].partitions[0].expression = "let Source = 3 in Source"
+        model.tables[0].calculation_items[0].ordinal = 4
+        model.tables[0].columns[1].data_type = .Double
+        model.tables[0].columns[1].is_hidden = true
+        model.tables[0].measures[0].expression = "SUM(Sales[Margin])"
+        model.relationships[0].is_active = false
+        model.roles[1].table_permissions[0].filter_expression = "[Amount] > 1"
+        model.roles[1].members = []
+    }
+    assert change_labels(diff_artifacts(full_artifact(), after)) == [
+        "modified table Sales description,partitions,calculation_items",
+        "modified column Sales[Amount] data_type,is_hidden",
+        "modified measure Sales[Total \"Net\" Umsätze] expression",
+        "modified relationship Sales[OrderKey] -> Date[DateKey] is_active",
+        "modified role Region table_permissions,members",
+    ]
+}
+
+test "a measure that changes table is modified, not removed and added" {
+    let after = edited { mut model =>
+        let measure = model.tables[0].measures[0].clone()
+        model.tables[0].measures = []
+        model.tables[1].measures = [measure]
+    }
+    let diff = diff_artifacts(full_artifact(), after)
+    assert change_labels(diff) == ["modified measure Date[Total \"Net\" Umsätze] table"]
+}
+
+test "row-number columns are not differences" {
+    let after = edited { mut model =>
+        for table in mut model.tables {
+            table.columns.push(bloodpbi.model.Column { name: "RowNumber-1", kind: .RowNumber, data_type: .Int64 })
+        }
+    }
+    assert diff_artifacts(full_artifact(), after).changes.is_empty()
+    assert diff_artifacts(after, full_artifact()).changes.is_empty()
+    assert diff_artifacts(bloodpbi.model.Artifact { kind: .Pbit }, after).count(.Column, .Added) == 4
+}
+
+test "a data column with a row-number name is still compared" {
+    let after = edited { mut model => model.tables[0].columns.push(bloodpbi.model.Column { name: "RowNumber-1" }) }
+    assert change_labels(diff_artifacts(full_artifact(), after)) == ["added column Sales[RowNumber-1]"]
+}
+
+test "a measure data type differs only when both sides know it" {
+    let unknown = edited { mut model => model.tables[0].measures[0].data_type = .Unknown }
+    let decimal = edited { mut model => model.tables[0].measures[0].data_type = .Decimal }
+    let double = edited { mut model => model.tables[0].measures[0].data_type = .Double }
+    assert diff_artifacts(unknown, unknown).changes.is_empty()
+    assert diff_artifacts(unknown, decimal).changes.is_empty()
+    assert diff_artifacts(decimal, unknown).changes.is_empty()
+    assert change_labels(diff_artifacts(decimal, double)) == ["modified measure Sales[Total \"Net\" Umsätze] data_type"]
+}
+
+test "added and removed objects are listed with the objects they hold" {
+    let after = edited { mut model =>
+        model.tables = [model.tables[0].clone()]
+        model.tables[0].columns.push(bloodpbi.model.Column { name: "New" })
+        model.relationships = []
+        model.roles = [model.roles[1].clone()]
+    }
+    let forward = diff_artifacts(full_artifact(), after)
+    assert change_labels(forward) == [
+        "removed table Date",
+        "removed column Date[DateKey]",
+        "added column Sales[New]",
+        "removed relationship Sales[OrderKey] -> Date[DateKey]",
+        "removed role Empty",
+    ]
+    assert forward.count(.Column, .Added) == 1
+    assert forward.count(.Column, .Removed) == 1
+    assert diff_artifacts(after, full_artifact()).count(.Table, .Added) == 1
+}
+
+test "visuals are matched by page and identifier" {
+    let after = full_artifact()
+    let report = full_report()
+    report.pages[0].visuals[0].x = 11.0
+    report.pages[0].visuals[0].field_refs = []
+    report.pages[0].visuals[1].id = "v3"
+    after.report = .Some(report)
+    let diff = diff_artifacts(full_artifact(), after)
+    assert change_labels(diff) == [
+        "modified visual v1 position,field_refs",
+        "removed visual v2",
+        "added visual v3",
+    ]
+    assert diff.changes[0].path == "report/pages/p1/visuals/v1"
+}
+
+test "storage deltas cover grown, shrunk, added and removed columns" {
+    let after = full_artifact()
+    let storage = full_storage()
+    storage.tables[0].columns[0].data_bytes = 50
+    storage.tables[0].columns[1].column = "Other"
+    storage.tables.push(bloodpbi.model.TableFootprint { table: "New", relationship_bytes: 8 })
+    after.storage = .Some(storage)
+    let diff = diff_artifacts(full_artifact(), after)
+    assert diff.delta_bytes == -42
+    assert ["${delta.table}[${delta.column}] ${delta.delta_bytes}" for delta in diff.byte_deltas] == [
+        "Sales[] -50",
+        "Sales[Amount] -50",
+        "Sales[OrderKey] -430",
+        "Sales[Other] 430",
+        "New[] 8",
+    ]
+}
+
+test "an absent part compares as empty" {
+    let diff = diff_artifacts(bloodpbi.model.Artifact { kind: .Pbix }, full_artifact())
+    assert diff.count(.Table, .Added) == 2
+    assert diff.count(.Column, .Added) == 4
+    assert diff.count(.Measure, .Added) == 1
+    assert diff.count(.Relationship, .Added) == 1
+    assert diff.count(.Role, .Added) == 2
+    assert diff.count(.Visual, .Added) == 2
+    assert diff.delta_bytes == 562
+}
+
+test "repeated names pair in order" {
+    let pairs = pair_keys(["a", "A", "b"], ["A", "c"])
+    assert pairs == [
+        Pairing { before: .Some(0), after: .Some(0) },
+        Pairing { before: .Some(1), after: .None },
+        Pairing { before: .Some(2), after: .None },
+        Pairing { before: .None, after: .Some(1) },
+    ]
+}
+
+test "size differences stay inside the signed range" {
+    assert signed_difference(0, std.u64.MAX) == std.i64.MAX
+    assert signed_difference(std.u64.MAX, 0) == -std.i64.MAX
+}
+
+test "diff JSON holds the summary, changes and storage" {
+    let after = edited { mut model => model.tables[0].description = "Changed" }
+    after.storage = .None
+    let text = to_diff_json(diff_artifacts(full_artifact(), after))
+    let root = std.json.Cursor.new(text)
+    assert root.field("summary")?.field("table")?.field("modified")?.as_u64()? == 1
+    assert root.field("summary")?.field("visual")?.field("added")?.as_u64()? == 0
+    let change = root.field("changes")?.index(0)?
+    assert change.field("kind")?.as_str()? == "modified"
+    assert change.field("object_type")?.as_str()? == "table"
+    assert change.field("changed_properties")?.index(0)?.as_str()? == "description"
+    assert root.field("storage")?.field("delta_bytes")?.as_i64()? == -562
+    assert root.field("storage")?.field("deltas")?.index(0)?.field("table")?.as_str()? == "Sales"
+}

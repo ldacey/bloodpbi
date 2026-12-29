@@ -1,0 +1,180 @@
+/// Reads Analysis Services backup containers, the format of a Power BI DataModel part.
+namespace bloodpbi.abf
+
+/// Input that the reader refused. The offset at counts bytes from the start of the decompressed backup.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub at: u64
+}
+
+/// Why the reader refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Truncated
+    UnknownFormat
+    TooLarge
+    BadText
+    BadXml
+    MissingField
+    BadNumber
+    BadRange
+    OverlappingEntries
+    DuplicateEntry
+    MissingEntry
+    SizeMismatch
+    Encrypted
+    BadEntryData
+    /// The entry exists, but open_selected was not asked to load it.
+    NotLoaded
+}
+
+/// How the DataModel part was stored.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None
+    Xpress9
+    Xpress9Multithreaded
+}
+
+/// The stable name used in exported catalogs.
+pub fn Compression.as_str(compression: Compression) -> str {
+    match compression {
+        .None => "none",
+        .Xpress9 => "xpress9",
+        .Xpress9Multithreaded => "xpress9-multithreaded",
+    }
+}
+
+/// One file of a backup. The path is relative to the database folder and uses forward slashes.
+@derive(Eq, Show)
+pub struct Entry {
+    pub path: str
+    pub storage_path: str
+    pub offset: u64
+    pub stored_bytes: u64
+    pub size: u64
+}
+
+/// A run of loaded bytes and its offset in the decompressed backup.
+priv struct LoadedPart {
+    offset: u64
+    bytes: Vec<u8>
+}
+
+/// One opened backup. The entries keep the order of the backup log, and the parts are sorted.
+pub struct Backup {
+    pub compression: Compression
+    pub compressed_bytes: u64
+    pub object_name: str
+    pub has_compressed_entries: bool
+    pub entries: Vec<Entry>
+    priv max_entry_bytes: u64
+    priv image_bytes: u64
+    priv parts: Vec<LoadedPart>
+}
+
+/// The compression named by the first bytes, or None when they start no DataModel part.
+pub fn detect_compression(bytes: [u8]) -> Option<Compression> {
+    if bytes.starts_with(stream_signature()) { return .Some(.None) }
+
+    match bloodpbi.xpress9.detect_stream(bytes) {
+        .Some(.SingleThreaded) => .Some(.Xpress9),
+        .Some(.MultiThreaded) => .Some(.Xpress9Multithreaded),
+        .None => .None,
+    }
+}
+
+/// Opens a DataModel part. Neither the decompressed backup nor an entry passes max_output_bytes.
+pub fn open(bytes: [u8], max_output_bytes: u64) -> Backup fails { Error, bloodpbi.xpress9.Error } {
+    let .Some(compression) = detect_compression(bytes) else { fail Error { kind: .UnknownFormat, at: 0 } }
+
+    let image: Vec<u8> = []
+    if compression is .None {
+        if bytes.len() > max_output_bytes { fail Error { kind: .TooLarge, at: 0 } }
+        image.push_bytes(bytes)
+    } else {
+        image = bloodpbi.xpress9.decompress_stream(bytes, max_output_bytes)?
+    }
+
+    let header = read_header(image[..std.num.min(HEADER_END, image.len())], image.len())?
+    let directory = read_directory(view_part(image, 0, header.directory), header, image.len())?
+    let log_part = locate_log(header, directory)?
+    let log = read_log(view_part(image, 0, log_part), log_part.offset)?
+    Backup {
+        compression
+        compressed_bytes: if compression is .None { 0 } else { bytes.len() }
+        object_name: log.object_name.clone()
+        has_compressed_entries: header.has_compressed_entries
+        entries: match_entries(header, directory, log)?
+        max_entry_bytes: max_output_bytes
+        image_bytes: image.len()
+        parts: [LoadedPart { offset: 0, bytes: image }]
+    }
+}
+
+/// Reads every file of a DataModel part.
+pub fn read_files(
+    bytes: [u8],
+    max_output_bytes: u64,
+) -> Vec<bloodpbi.model.VirtualFile> fails { Error, bloodpbi.xpress9.Error } {
+    let backup = open(bytes, max_output_bytes)?
+    let files: Vec<bloodpbi.model.VirtualFile> = Vec.with_capacity(backup.entries.len())
+    for index in 0..backup.entries.len() {
+        files.push(bloodpbi.model.VirtualFile { path: backup.entries[index].path.clone(), bytes: backup.read_entry(index)? })
+    }
+    files
+}
+
+/// The bytes of a range, from a view that starts at an offset of the backup and holds the range.
+priv fn view_part(bytes: [u8], bytes_offset: u64, part: bloodpbi.xpress9.ByteRange) -> [u8] {
+    let start = part.offset - bytes_offset
+    bytes[start..start + part.size]
+}
+
+/// The size of the backup after decompression.
+pub fn Backup.image_bytes(backup: Backup) -> u64 {
+    backup.image_bytes
+}
+
+/// The index of the entry with this path, ignoring ASCII case. A name without a slash also matches
+/// the last segment of a path.
+pub fn Backup.find_entry(backup: Backup, path: str) -> Option<u64> {
+    find_path(backup.entries, path)
+}
+
+/// The content of the entry at an index, decompressed when the backup compressed its entries.
+pub fn Backup.read_entry(backup: Backup, index: u64) -> Vec<u8> fails { Error } {
+    if index >= backup.entries.len() { fail Error { kind: .MissingEntry, at: 0 } }
+
+    let entry = backup.entries[index]
+    let stored = find_stored_bytes(backup, entry)?
+    if !backup.has_compressed_entries { return stored.to_vec() }
+    if entry.size > backup.max_entry_bytes { fail Error { kind: .TooLarge, at: entry.offset } }
+    decode_entry(stored, entry.size, entry.offset)?
+}
+
+/// Where the stored bytes of an entry lie in the decompressed backup.
+priv fn stored_range(entry: Entry) -> bloodpbi.xpress9.ByteRange {
+    bloodpbi.xpress9.ByteRange { offset: entry.offset, size: entry.stored_bytes }
+}
+
+/// The stored bytes of an entry, from the loaded part that holds them, by binary search.
+priv fn find_stored_bytes(backup: Backup, entry: Entry) -> [u8] fails { Error } {
+    if entry.stored_bytes == 0 { return b"" }
+
+    let low: u64 = 0
+    let high = backup.parts.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if backup.parts[middle].offset <= entry.offset { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 || !holds_range(backup.parts[low - 1], stored_range(entry)) { fail Error { kind: .NotLoaded, at: entry.offset } }
+    view_part(backup.parts[low - 1].bytes, backup.parts[low - 1].offset, stored_range(entry))
+}
+
+/// Whether a loaded part holds a whole range of the backup.
+priv fn holds_range(part: LoadedPart, range: bloodpbi.xpress9.ByteRange) -> bool {
+    if range.offset < part.offset || range.offset - part.offset > part.bytes.len() { return false }
+    part.bytes.len() - (range.offset - part.offset) >= range.size
+}

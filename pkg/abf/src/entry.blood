@@ -1,0 +1,86 @@
+/// Entries stored with their own compression: chunks of [MS-XCA] plain LZ77.
+namespace bloodpbi.abf
+
+/// Decodes the chunks of one entry. Each chunk starts with its original and its stored size as u16
+/// values, and equal sizes mark a chunk without compression.
+priv fn decode_entry(stored: [u8], size: u64, at: u64) -> Vec<u8> fails { Error } {
+    let output: Vec<u8> = []
+    let next: u64 = 0
+    while next < stored.len() {
+        let original_bytes = take_number(stored, mut next, 2, at)?
+        let chunk_bytes = take_number(stored, mut next, 2, at)?
+        if stored.len() - next < chunk_bytes || size - output.len() < original_bytes { fail Error { kind: .BadEntryData, at: at + next } }
+
+        let chunk = stored[next..next + chunk_bytes]
+        if chunk_bytes == original_bytes {
+            output.push_bytes(chunk)
+        } else {
+            decode_entry_chunk(chunk, original_bytes, at + next, mut output)?
+        }
+        next += chunk_bytes
+    }
+    if output.len() != size { fail Error { kind: .SizeMismatch, at } }
+    output
+}
+
+/// Decodes one chunk. A set flag bit announces a match, and a clear one a literal byte.
+priv fn decode_entry_chunk(chunk: [u8], original_bytes: u64, at: u64, mut output: Vec<u8>) fails { Error } {
+    let next: u64 = 0
+    let flags: u64 = 0
+    let flag_count: u64 = 0
+    let half_used: Option<u64> = .None
+    let _ = output.write_spare_u8(original_bytes, { mut writer =>
+        while writer.remaining() > 0 {
+            if flag_count == 0 {
+                flags = take_number(chunk, mut next, 4, at)?
+                flag_count = 32
+            }
+            flag_count -= 1
+            if (flags >> flag_count) & 1 == 0 {
+                writer.push(take_number(chunk, mut next, 1, at)?.to_u8())
+                continue
+            }
+
+            let pair = take_number(chunk, mut next, 2, at)?
+            let distance = (pair >> 3) + 1
+            let length = (pair & 7) + 3
+            if length == 10 { length += take_extra_length(chunk, mut next, mut half_used, at)? }
+            if distance > writer.written_len() || length > writer.remaining() { fail Error { kind: .BadEntryData, at } }
+            writer.copy_within(distance, length)
+        }
+    })
+}
+
+/// Reads the part of a match length that its pair cannot hold. Two matches share one byte for
+/// their first four bits.
+priv fn take_extra_length(chunk: [u8], mut next: u64, mut half_used: Option<u64>, at: u64) -> u64 fails { Error } {
+    let length: u64 = 0
+    if half_used is .Some(half_at) {
+        length = chunk[half_at].to_u64() >> 4
+        half_used = .None
+    } else {
+        half_used = .Some(next)
+        length = take_number(chunk, mut next, 1, at)? & 15
+    }
+    if length < 15 { return length }
+
+    let more = take_number(chunk, mut next, 1, at)?
+    if more < 255 { return more + 15 }
+
+    let whole = take_number(chunk, mut next, 2, at)?
+    if whole == 0 { whole = take_number(chunk, mut next, 4, at)? }
+    if whole < 22 { fail Error { kind: .BadEntryData, at } }
+    whole - 7
+}
+
+/// Reads a little-endian number of up to eight bytes and moves the offset past it.
+priv fn take_number(bytes: [u8], mut next: u64, count: u64, at: u64) -> u64 fails { Error } {
+    if next > bytes.len() || bytes.len() - next < count { fail Error { kind: .Truncated, at: at + next } }
+
+    let value: u64 = 0
+    for index in 0..count {
+        value |= bytes[next + index].to_u64() << (index * 8)
+    }
+    next += count
+    value
+}

@@ -1,0 +1,217 @@
+/// Tests for the C ABI entry points.
+namespace bloodpbi.cabi
+
+priv const MODEL: str = r#"{"name":"Retail","model":{"tables":[{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}],"measures":[{"name":"Total","expression":"SUM(Sales[Amount])"}]}],"relationships":[]}}"#
+
+priv const LAYOUT: str = r#"{"sections":[{"name":"p1","displayName":"Overview"}]}"#
+
+priv const PROJECT: str = r#"[{"path":"A.SemanticModel/definition/tables/Größe.tmdl","text":"table Größe\n\n\tcolumn Amount\n\t\tdataType: int64\n"},{"path":"A.Report/report.json","base64":"eyJzZWN0aW9ucyI6W119"}]"#
+
+/// A buffer of exactly the size that a resize result asks for.
+priv fn buffer_for(result: i64) -> Vec<u8> {
+    assert result <= -RESIZE_BASE
+    Vec.filled((-result - RESIZE_BASE).to_u64(), 0)
+}
+
+test "the abi version starts at one" {
+    assert abi_version() == 1
+}
+
+test "a result fills the start of a large enough buffer" {
+    let large: Vec<u8> = b"......"
+    assert write_result("abcd", mut large) == 4
+    assert large == b"abcd.."
+    let exact: Vec<u8> = b"...."
+    assert write_result("abcd", mut exact) == 4
+    assert exact == b"abcd"
+}
+
+test "a small buffer stays untouched and learns the size" {
+    let small: Vec<u8> = b"..."
+    assert write_result("abcd", mut small) == -1004
+    assert small == b"..."
+    let nothing: Vec<u8> = []
+    assert write_result("a", mut nothing) == -1001
+    assert write_result("", mut nothing) == 0
+}
+
+test "inspect writes the exported JSON" {
+    let expected = bloodpbi.export.to_inspect_json(bloodpbi.frontend.decode("a", MODEL)?)
+    for hint in ["", "bim"] {
+        let nothing: Vec<u8> = []
+        let out = buffer_for(inspect_bytes_into("a", hint, MODEL, mut nothing))
+        assert inspect_bytes_into("a", hint, MODEL, mut out) == out.len().to_i64()
+        assert out.to_str()? == expected
+    }
+}
+
+test "audit writes the exported report" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(audit_bytes_into("a", "", MODEL, mut nothing))
+    assert audit_bytes_into("a", "", MODEL, mut out) == out.len().to_i64()
+    let report = bloodpbi.audit.run(bloodpbi.frontend.decode("a", MODEL)?)
+    assert out.to_str()? == bloodpbi.export.to_audit_json(report)
+}
+
+test "expressions writes one line for each expression" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(expressions_jsonl_into("a", "", MODEL, mut nothing))
+    assert expressions_jsonl_into("a", "", MODEL, mut out) == out.len().to_i64()
+    let lines = out.to_str()?
+    assert lines.ends_with("}\n")
+    assert lines.trim().lines().len() == 1
+    assert lines.contains("SUM(Sales[Amount])")
+    assert expressions_jsonl_into("a", "", LAYOUT, mut nothing) == 0
+}
+
+test "catalog tables are written in both formats" {
+    let artifact = bloodpbi.frontend.decode("a", MODEL)?
+    let report = bloodpbi.audit.run(artifact)
+    for table in bloodpbi.export.CATALOG_TABLE_NAMES {
+        let nothing: Vec<u8> = []
+        let stream = buffer_for(export_ipc_into("a", "", MODEL, table, mut nothing))
+        assert export_ipc_into("a", "", MODEL, table, mut stream) == stream.len().to_i64()
+        assert stream == bloodpbi.export.export_table_ipc(artifact, report, table)?
+
+        let parquet = buffer_for(export_parquet_into("a", "", MODEL, table, mut nothing))
+        assert export_parquet_into("a", "", MODEL, table, mut parquet) == parquet.len().to_i64()
+        assert parquet == bloodpbi.export.export_table_parquet(artifact, report, table)?
+    }
+}
+
+/// Splits a result of export_all_catalog_into into its tables.
+priv fn split_tables(framed: [u8]) -> Vec<Vec<u8>> {
+    let tables: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < framed.len() {
+        let size = std.bytes.load_u64_le(framed, at)
+        tables.push(framed[at + 8..at + 8 + size].to_vec())
+        at += 8 + size
+    }
+    assert at == framed.len()
+    tables
+}
+
+test "all catalog tables are written at once in both formats" {
+    for case in [("", MODEL), ("bim", MODEL), ("", LAYOUT), ("files_json", PROJECT)] {
+        let artifact = decode_input("a", case.0, case.1) catch { _ => return assert false }
+        let report = bloodpbi.audit.run(artifact)
+        for format in ["ipc", "parquet"] {
+            let nothing: Vec<u8> = []
+            let out = buffer_for(export_all_catalog_into("a", case.0, case.1, format, mut nothing))
+            assert export_all_catalog_into("a", case.0, case.1, format, mut out) == out.len().to_i64()
+
+            let tables = split_tables(out)
+            assert tables.len() == 12
+            for index in 0..tables.len() {
+                let table = bloodpbi.export.CATALOG_TABLE_NAMES[index]
+                let expected = if format == "ipc" {
+                    bloodpbi.export.export_table_ipc(artifact, report, table)?
+                } else {
+                    bloodpbi.export.export_table_parquet(artifact, report, table)?
+                }
+                assert tables[index] == expected
+            }
+        }
+    }
+}
+
+test "a buffer one byte too small for all tables stays untouched" {
+    let nothing: Vec<u8> = []
+    let needed = export_all_catalog_into("a", "", MODEL, "parquet", mut nothing)
+    let small = buffer_for(needed)
+    let _ = small.pop()?
+    assert export_all_catalog_into("a", "", MODEL, "parquet", mut small) == needed
+    assert small.all({ byte => byte == 0 })
+}
+
+test "all tables need a known format, a valid name and a readable input" {
+    let nothing: Vec<u8> = []
+    for format in ["", "IPC", "csv", "parquet "] {
+        assert export_all_catalog_into("a", "", MODEL, format, mut nothing) == -1
+        assert export_all_catalog_into("a", "", "?", format, mut nothing) == -1
+    }
+    assert export_all_catalog_into("a", "", MODEL, b"\xFF", mut nothing) == -1
+    assert export_all_catalog_into(b"\xFF", "", MODEL, "ipc", mut nothing) == -1
+    assert export_all_catalog_into("a", "xlsx", MODEL, "ipc", mut nothing) == -1
+    assert export_all_catalog_into("a", "", "?", "ipc", mut nothing) == -2
+    assert export_all_catalog_into("a", "files_json", "[]", "parquet", mut nothing) == -2
+}
+
+test "a converted model reads back as a list of files" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(convert_tmdl_json_into("a", "", MODEL, mut nothing))
+    assert convert_tmdl_json_into("a", "", MODEL, mut out) == out.len().to_i64()
+
+    let .Some(model) = bloodpbi.frontend.decode("a", MODEL)?.semantic_model else { return assert false }
+    let files = bloodpbi.frontend.decode_virtual_files_json(out)?
+    assert files == bloodpbi.tmdl.emit(model)
+    assert files.all({ file => file.path.starts_with("definition/") })
+    assert bloodpbi.frontend.decode_files("a", files)?.semantic_model == .Some(model)
+}
+
+test "a list of files is read as one project" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(inspect_bytes_into("a", "files_json", PROJECT, mut nothing))
+    assert inspect_bytes_into("a", "files_json", PROJECT, mut out) == out.len().to_i64()
+    let document = std.json.Doc.parse_bytes(out)?
+    let .Some(kind) = document.root().get("kind") else { return assert false }
+    assert kind.as_str() == .Some("pbip")
+
+    let converted = buffer_for(convert_tmdl_json_into("a", "files_json", PROJECT, mut nothing))
+    assert convert_tmdl_json_into("a", "files_json", PROJECT, mut converted) == converted.len().to_i64()
+    assert converted.to_str()?.contains("table 'Größe'")
+}
+
+test "diff compares two inputs" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(diff_bytes_into("a", "", MODEL, "b", "", LAYOUT, mut nothing))
+    assert diff_bytes_into("a", "", MODEL, "b", "", LAYOUT, mut out) == out.len().to_i64()
+
+    let before = bloodpbi.frontend.decode("a", MODEL)?
+    let after = bloodpbi.frontend.decode("b", LAYOUT)?
+    assert out.to_str()? == bloodpbi.export.to_diff_json(bloodpbi.export.diff_artifacts(before, after))
+    assert out.to_str()?.contains("removed")
+}
+
+test "text that is not UTF-8 and unknown hints are bad arguments" {
+    let nothing: Vec<u8> = []
+    assert inspect_bytes_into(b"\xFF", "", MODEL, mut nothing) == -1
+    assert inspect_bytes_into("a", b"\xFF", MODEL, mut nothing) == -1
+    assert inspect_bytes_into("a", "xlsx", MODEL, mut nothing) == -1
+    assert audit_bytes_into("a", "FILES_JSON", MODEL, mut nothing) == -1
+    assert expressions_jsonl_into("a", "xlsx", MODEL, mut nothing) == -1
+    assert export_ipc_into("a", "", MODEL, b"\xFF", mut nothing) == -1
+    assert export_parquet_into("a", "xlsx", MODEL, "tables", mut nothing) == -1
+    assert convert_tmdl_json_into("a", "xlsx", MODEL, mut nothing) == -1
+    assert diff_bytes_into("a", "xlsx", MODEL, "b", "", MODEL, mut nothing) == -1
+    assert diff_bytes_into("a", "", MODEL, "b", "xlsx", MODEL, mut nothing) == -1
+}
+
+test "damaged input is a decode failure" {
+    let nothing: Vec<u8> = []
+    assert inspect_bytes_into("a", "", "", mut nothing) == -2
+    assert inspect_bytes_into("a", "files_json", MODEL, mut nothing) == -2
+    assert inspect_bytes_into("a", "files_json", "[]", mut nothing) == -2
+    assert audit_bytes_into("a", "pbix", MODEL, mut nothing) == -2
+    assert expressions_jsonl_into("a", "", "?", mut nothing) == -2
+    assert export_ipc_into("a", "", "?", "tables", mut nothing) == -2
+    assert export_parquet_into("a", "", "?", "tables", mut nothing) == -2
+    assert convert_tmdl_json_into("a", "", "?", mut nothing) == -2
+    assert diff_bytes_into("a", "", "?", "b", "", MODEL, mut nothing) == -2
+    assert diff_bytes_into("a", "", MODEL, "b", "", "?", mut nothing) == -2
+}
+
+test "unknown tables and missing models have their own codes" {
+    let nothing: Vec<u8> = []
+    assert export_ipc_into("a", "", MODEL, "sales", mut nothing) == -3
+    assert export_parquet_into("a", "", MODEL, "", mut nothing) == -3
+    assert convert_tmdl_json_into("a", "", LAYOUT, mut nothing) == -5
+}
+
+test "failure codes stay fixed and apart from resize results" {
+    let failures = [Failure.BadArgument, Failure.Decode, Failure.UnknownTable, Failure.Export, Failure.NoModel, Failure.UnknownColumn]
+    let codes = [failure_code(failure) for failure in failures]
+    assert codes == [-1, -2, -3, -4, -5, -6]
+    assert codes.all({ code => code > -RESIZE_BASE })
+}

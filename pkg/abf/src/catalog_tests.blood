@@ -1,0 +1,232 @@
+/// Tests for catalogs, their cursors and backups opened through a callback.
+namespace bloodpbi.abf
+
+/// Files whose sizes make the entries lie in several sessions of a stream with small chunks.
+priv fn many_files(count: u64) -> Vec<bloodpbi.model.VirtualFile> {
+    let files: Vec<bloodpbi.model.VirtualFile> = []
+    for index in 0..count {
+        let bytes: Vec<u8> = [((index * 7 + position) % 251).to_u8() for position in 0..index * 397 % 5000]
+        files.push(bloodpbi.model.VirtualFile { path: "T (${index}).tbl/${index}.idf", bytes })
+    }
+    files
+}
+
+/// How far the reads of a source went.
+@derive(Copy)
+priv struct ReadLog {
+    count: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn ReadLog.add(mut log: ReadLog, count: u64) {
+    log.count += 1
+    log.bytes += count
+}
+
+priv fn catalog_failure(bytes: [u8], limits: Limits) -> Option<Error> {
+    try {
+        Catalog.open(bytes, limits)?
+        .None
+    } catch {
+        Error { kind, at } => .Some(Error { kind, at })
+        bloodpbi.xpress9.Error { .. } => .None
+    }
+}
+
+test "a catalog lists the entries of the whole backup" {
+    let files = many_files(9)
+    for bytes in stored_forms(bloodpbi.testfixtures.build_uncompressed_abf(files)) {
+        let whole = open(bytes, CAP)?
+        for limits in [Limits {}, NO_TAIL, Limits { tail_bytes: 700 }] {
+            let catalog = Catalog.open(bytes, limits)?
+            assert catalog.entries == whole.entries
+            assert catalog.object_name == whole.object_name
+            assert catalog.compression == whole.compression
+            assert catalog.compressed_bytes == whole.compressed_bytes
+            assert catalog.image_bytes == whole.image_bytes()
+            assert catalog.has_compressed_entries == whole.has_compressed_entries
+            assert catalog.find_entry("t (3).tbl/3.idf") == .Some(3)
+            assert catalog.find_entry("4.IDF") == .Some(4)
+            assert catalog.find_entry("missing") is .None
+        }
+    }
+}
+
+test "a cursor reads entries in any order from both sources" {
+    let files = many_files(12)
+    for bytes in stored_forms(bloodpbi.testfixtures.build_uncompressed_abf(files)) {
+        let catalog = Catalog.open(bytes, Limits {})?
+        let cursor = catalog.cursor()
+        for index in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 5, 2, 11, 0, 7] {
+            assert cursor.read_entry(catalog, index, bytes)? == files[index].bytes
+            assert cursor.read_entry_at(catalog, index, { at, count => bytes[at..at + count].to_vec() })? == files[index].bytes
+        }
+        assert cursor.read_path(catalog, files[6].path, bytes)? == files[6].bytes
+        assert cursor.read_path_at(catalog, "3.idf", { at, count => bytes[at..at + count].to_vec() })? == files[3].bytes
+
+        let missing = try { cursor.read_path(catalog, "nothing", bytes)?; false } catch {
+            Error { kind, .. } => kind is .MissingEntry
+            bloodpbi.xpress9.Error { .. } => false
+        }
+        assert missing
+        let outside = try { cursor.read_entry(catalog, 12, bytes)?; false } catch {
+            Error { kind, .. } => kind is .MissingEntry
+            bloodpbi.xpress9.Error { .. } => false
+        }
+        assert outside
+    }
+}
+
+test "a catalog reads each entry with its own compression" {
+    let stored: Vec<u8> = b"\x18\x00\x0A\x00\xFF\xFF\xFF\x7Fa\x07\x00\x21\x07\x00"
+    let image = bloodpbi.testfixtures.build_uncompressed_abf([bloodpbi.model.VirtualFile { path: "a.xml", bytes: stored }])
+    let flagged = patch(image, "<ApplyCompression>false</ApplyCompression>", "<ApplyCompression>true</ApplyCompression> ")?
+    let sized = patch(flagged, "</LastWriteTime><Size>14<", "</LastWriteTime><Size>24<")?
+    for bytes in stored_forms(sized) {
+        let catalog = Catalog.open(bytes, Limits {})?
+        assert catalog.has_compressed_entries
+        let cursor = catalog.cursor()
+        assert cursor.read_entry(catalog, 0, bytes)?.to_str()? == "aaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+}
+
+test "a catalog refuses entries above its limit" {
+    let files = sample_files()
+    files[0].bytes = Vec.filled(20_000, 1)
+    for bytes in stored_forms(bloodpbi.testfixtures.build_uncompressed_abf(files)) {
+        let catalog = Catalog.open(bytes, Limits { max_entry_bytes: 19_999 })?
+        let cursor = catalog.cursor()
+        let failure: Option<Error> = try { cursor.read_entry(catalog, 0, bytes)?; .None } catch {
+            Error { kind, at } => .Some(Error { kind, at })
+            bloodpbi.xpress9.Error { .. } => .None
+        }
+        assert failure == .Some(Error { kind: .TooLarge, at: 4096 })
+        assert cursor.read_entry(catalog, 1, bytes)? == b"\x01\x02\x03"
+    }
+}
+
+test "a catalog refuses the manifests the whole reader refuses" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    for change in [
+        ("<EncryptionFlag>false", "<EncryptionFlag>true "),
+        ("<Size>3</Size><m_cbOffsetHeader>4102<", "<Size>3</Size><m_cbOffsetHeader>4101<"),
+        ("<Size>6</Size><m_cbOffsetHeader>4096<", "<Size>6</Size><m_cbOffsetHeader>9999<"),
+        ("<StoragePath>FILE2<", "<StoragePath>FILE9<"),
+        ("<Path>LOG</Path>", "<Path>GOL</Path>"),
+    ] {
+        let damaged = patch(image, change.0, change.1)?
+        for bytes in stored_forms(damaged) {
+            assert catalog_failure(bytes, Limits {}) == failure_of(damaged)
+            assert catalog_failure(bytes, NO_TAIL) == failure_of(damaged)
+        }
+    }
+}
+
+test "a selected backup is the same through a callback" {
+    let files = many_files(9)
+    for bytes in stored_forms(bloodpbi.testfixtures.build_uncompressed_abf(files)) {
+        for tail_bytes in [0u64, 700, CAP] {
+            let limits = Limits { max_image_bytes: CAP, tail_bytes }
+            let expected = open_selected(bytes, limits, { entry => entry.size > 1000 })?
+            let backup = open_selected_at(bytes.len(), limits, { at, count => bytes[at..at + count].to_vec() }, { entry => entry.size > 1000 })?
+            assert backup.entries == expected.entries && backup.object_name == expected.object_name
+            assert backup.compressed_bytes == expected.compressed_bytes && backup.image_bytes() == expected.image_bytes()
+            for index in 0..files.len() {
+                assert (try backup.read_entry(index)) == (try expected.read_entry(index))
+            }
+        }
+    }
+}
+
+test "damage in a thread that no entry needs stays unseen through a callback" {
+    let files = sample_files()
+    files[1].bytes = Vec.filled(9000, 5)
+    let stream = bloodpbi.testfixtures.build_literal_stream(bloodpbi.testfixtures.build_uncompressed_abf(files), 1500, .MultiThreaded)
+    let magic = [0x2Au8, 0xD7, 0x86, 0x4E]
+    stream[std.bytes.find(stream, 9000, stream.len(), magic)] ^= 1
+
+    let backup = open_selected_at(stream.len(), Limits {}, { at, count => stream[at..at + count].to_vec() }, { entry => entry.size == 6 })?
+    assert backup.read_entry(0)? == b"SQLite"
+    let is_refused = try {
+        open_selected_at(stream.len(), Limits {}, { at, count => stream[at..at + count].to_vec() }, { entry => entry.size == 9000 })?
+        false
+    } catch {
+        bloodpbi.xpress9.Error { kind, .. } => kind is .BadMagic
+        Error { .. } => false
+    }
+    assert is_refused
+}
+
+test "a backup behind four gibibytes takes a few small reads" {
+    let gap_bytes: u64 = 60_000_000_000
+    let files = many_files(5)
+    let parts = bloodpbi.testfixtures.build_spread_abf(files, gap_bytes)
+    let rest_at = parts.0.len() + gap_bytes
+    let total = rest_at + parts.1.len()
+
+    let log = ReadLog {}
+    let catalog = Catalog.open_at(total, Limits {}, { at, count => log.add(count); read_spread(parts.0, parts.1, rest_at, at, count) })?
+    assert catalog.image_bytes == total && catalog.entries.len() == 5
+    let cursor = catalog.cursor()
+    for index in 0..5 {
+        assert catalog.entries[index].offset >= rest_at
+        let bytes = cursor.read_entry_at(catalog, index, { at, count => log.add(count); read_spread(parts.0, parts.1, rest_at, at, count) })?
+        assert bytes == files[index].bytes
+    }
+    assert log.count <= 9 && log.bytes < parts.0.len() + parts.1.len() + 200
+}
+
+priv fn read_spread(page: [u8], rest: [u8], rest_at: u64, at: u64, count: u64) -> Vec<u8> {
+    if at >= rest_at { return rest[at - rest_at..at - rest_at + count].to_vec() }
+
+    let bytes: Vec<u8> = Vec.filled(count, 0)
+    if at < page.len() {
+        let held = std.num.min(count, page.len() - at)
+        bytes.copy_from_slice(0, page, at, held)
+    }
+    bytes
+}
+
+test "entries inside the retained tail decode without touching the stream cursor" {
+    let files = many_files(9)
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let single = bloodpbi.testfixtures.build_literal_stream(image, 4_000, .SingleThreaded)
+    let catalog = Catalog.open(single, Limits {})?
+    let cursor = catalog.cursor()
+
+    let reads = ReadLog {}
+    for index in [8u64, 0, 5, 2, 7, 1, 4, 3, 6] {
+        let got = cursor.read_entry_at(catalog, index, { at, count =>
+            reads.add(count)
+            single[at..at + count].to_vec()
+        })?
+        assert got == files[index].bytes
+    }
+    assert reads.count == 0
+}
+
+test "entries before a small tail still stream cleanly while tail entries stay cached" {
+    let files = many_files(9)
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let single = bloodpbi.testfixtures.build_literal_stream(image, 4_000, .SingleThreaded)
+    let small_tail = Limits { tail_bytes: 10_000 }
+    let catalog = Catalog.open(single, small_tail)?
+    let cursor = catalog.cursor()
+
+    assert !holds_range(catalog.tail, stored_range(catalog.entries[1]))
+    let earlier_reads = ReadLog {}
+    assert cursor.read_entry_at(catalog, 1, { at, count =>
+        earlier_reads.add(count)
+        single[at..at + count].to_vec()
+    })? == files[1].bytes
+    assert earlier_reads.count > 0
+
+    let tail_index = files.len() - 1
+    assert holds_range(catalog.tail, stored_range(catalog.entries[tail_index]))
+    let tail_reads = ReadLog {}
+    assert cursor.read_entry_at(catalog, tail_index, { at, count =>
+        tail_reads.add(count)
+        single[at..at + count].to_vec()
+    })? == files[tail_index].bytes
+    assert tail_reads.count == 0
+}

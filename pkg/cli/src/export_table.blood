@@ -1,0 +1,300 @@
+/// Writes the rows of one table to a file without holding the table or the input in memory.
+namespace bloodpbi.cli
+
+/// The permission bits of a new file, before the umask: read for all and write for the owner.
+priv const NEW_FILE_MODE: u32 = 420
+
+/// Where a DataModel lies in a file, or its bytes when the file stores it compressed.
+priv struct ModelPart {
+    offset: u64
+    size: u64
+    unpacked: Option<Vec<u8>> = .None
+}
+
+/// The format that the extension of an output file names, or Arrow IPC for standard output.
+priv fn format_of(out: str) -> TableFormat {
+    if out == "-" { return .Ipc }
+    let name = bloodpbi.model.to_ascii_lower(out)
+    if name.ends_with(".ipc") || name.ends_with(".arrow") { .Ipc } else { .Parquet }
+}
+
+/// Exports a table to a file that appears once it is complete, or streams it directly to stdout.
+priv fn write_table(
+    path: str,
+    table: str,
+    columns: [str],
+    batch_rows: u64,
+    format: TableFormat,
+    out: str,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    if stat_target(path)?.kind is .Dir {
+        let _ = load_artifact(path)?
+        fail .NoRows { path: path.clone() }
+    }
+    let file = open_input(path)?
+    defer std.sys.Fs.close_quiet(move file)
+
+    let part = locate_model(path, file, std.sys.Fs.size(file)?)?
+    let stream_format: bloodpbi.export.StreamFormat = match format {
+        .Parquet => .Parquet,
+        .Ipc => .Ipc,
+    }
+    let stream = bloodpbi.export.TableStream.open_at(part.size, table, columns, stream_format, batch_rows, { at, count =>
+        read_model(file, part, at, count)?
+    }) catch {
+        bloodpbi.vertipaq.Error { kind: .MissingTable, .. } => fail .UnknownTable { path: path.clone(), table: table.clone() },
+        bloodpbi.vertipaq.Error { kind: .MissingColumn, at } => {
+            fail .UnknownColumn { table: table.clone(), column: columns[at].clone() }
+        }
+        bloodpbi.vertipaq.Error { kind, at } => fail damaged_metadata(path, kind, at),
+        bloodpbi.abf.Error { kind, at } => fail damaged_backup(path, kind, at),
+        bloodpbi.xpress9.Error { kind, at } => fail damaged_stream(path, kind, at),
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        cause => fail .Export { table: table.clone(), cause },
+    }
+
+    if out == "-" {
+        write_table_stdout(mut stream, path, table, file, part)?
+        return
+    }
+
+    std.sys.Fs.make_dir_all(std.path.parent(out) ?? ".")?
+    let staged = std.sys.AtomicFile.create(out, NEW_FILE_MODE)?
+    let written = true
+    while written {
+        written = write_next_chunk(staged, mut stream, path, table, file, part) catch {
+            cause => {
+                std.sys.AtomicFile.abort(move staged)
+                fail cause
+            }
+        }
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}
+
+/// Streams every chunk of an open table stream to stdout, stopping cleanly on a broken pipe.
+priv fn write_table_stdout(
+    mut stream: bloodpbi.export.TableStream,
+    path: str,
+    table: str,
+    file: std.os.Fd,
+    part: ModelPart,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    loop {
+        let chunk = next_table_chunk(mut stream, path, table, file, part)?
+        if chunk.is_empty() { return }
+        if !write_stdout_chunk(chunk)? { return }
+    }
+}
+
+/// Writes one binary chunk to standard output, returning false when the reader closed the pipe.
+priv fn write_stdout_chunk(chunk: [u8]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(chunk)?
+        true
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => false,
+        error => fail error,
+    }
+}
+
+/// Reads the next encoded chunk from an open table stream and maps stream errors to CLI errors.
+priv fn next_table_chunk(
+    mut stream: bloodpbi.export.TableStream,
+    path: str,
+    table: str,
+    file: std.os.Fd,
+    part: ModelPart,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    stream.next_chunk({ at, count => read_model(file, part, at, count)? }) catch {
+        bloodpbi.vertipaq.Error { kind, at } => fail damaged_metadata(path, kind, at),
+        bloodpbi.abf.Error { kind, at } => fail damaged_backup(path, kind, at),
+        bloodpbi.xpress9.Error { kind, at } => fail damaged_stream(path, kind, at),
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        cause => fail .Export { table: table.clone(), cause },
+    }
+}
+
+/// Appends the next chunk of a table to a file, and tells whether there was one.
+priv fn write_next_chunk(
+    staged: std.sys.AtomicFile,
+    mut stream: bloodpbi.export.TableStream,
+    path: str,
+    table: str,
+    file: std.os.Fd,
+    part: ModelPart,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let chunk = next_table_chunk(mut stream, path, table, file, part)?
+    if !chunk.is_empty() { staged.write_all(chunk)? }
+    !chunk.is_empty()
+}
+
+/// Exports multiple tables to out_dir in ascending ABF offset order in one forward pass.
+priv fn write_tables(
+    path: str,
+    out_dir: str,
+    requested: [str],
+    batch_rows: u64,
+    format: TableFormat,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if stat_target(path)?.kind is .Dir {
+        let _ = load_artifact(path)?
+        fail .NoRows { path: path.clone() }
+    }
+    let file = open_input(path)?
+    defer std.sys.Fs.close_quiet(move file)
+
+    let part = locate_model(path, file, std.sys.Fs.size(file)?)?
+    let model = bloodpbi.export.ModelTables.open_at(part.size, { at, count => read_model(file, part, at, count)? }) catch {
+        bloodpbi.vertipaq.Error { kind, at } => fail damaged_metadata(path, kind, at),
+        bloodpbi.abf.Error { kind, at } => fail damaged_backup(path, kind, at),
+        bloodpbi.xpress9.Error { kind, at } => fail damaged_stream(path, kind, at),
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+    }
+
+    let selected = select_tables_to_export(path, model, requested, format)?
+    let stream_format: bloodpbi.export.StreamFormat = match format {
+        .Parquet => .Parquet,
+        .Ipc => .Ipc,
+    }
+    let extension = format_extension(format)
+    let stems = bloodpbi.model.StemPool.new()
+    let written: Vec<str> = Vec.with_capacity(selected.len())
+    if !selected.is_empty() { std.sys.Fs.make_dir_all(out_dir)? }
+
+    for table in selected {
+        let out = std.path.join(out_dir, "${stems.unique_stem(table)}.$extension")
+        write_one_model_table(mut model, path, table, batch_rows, stream_format, out, file, part)?
+        written.push(out)
+    }
+    written
+}
+
+priv fn select_tables_to_export(
+    path: str,
+    model: bloodpbi.export.ModelTables,
+    requested: [str],
+    format: TableFormat,
+) -> Vec<str> fails { Error } {
+    if requested.is_empty() { return model.table_names().to_vec() }
+
+    let selected = model.order_tables(requested) catch {
+        bloodpbi.vertipaq.Error { kind: .MissingTable, at } => {
+            fail .UnknownTable { path: path.clone(), table: requested[at].clone() }
+        }
+        bloodpbi.vertipaq.Error { kind, at } => fail damaged_metadata(path, kind, at),
+    }
+    if format is .Parquet {
+        let data_tables = model.table_names()
+        for table in selected {
+            if !data_tables.any({ item => item == table }) {
+                fail .Export { table: table.clone(), cause: .EmptySchema }
+            }
+        }
+    }
+    selected
+}
+
+priv fn write_one_model_table(
+    mut model: bloodpbi.export.ModelTables,
+    path: str,
+    table: str,
+    batch_rows: u64,
+    stream_format: bloodpbi.export.StreamFormat,
+    out: str,
+    file: std.os.Fd,
+    part: ModelPart,
+) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let _ = model.open_table_at(table, [], stream_format, batch_rows, { at, count =>
+        read_model(file, part, at, count)?
+    }) catch {
+        bloodpbi.vertipaq.Error { kind: .MissingTable, .. } => fail .UnknownTable { path: path.clone(), table: table.clone() },
+        bloodpbi.vertipaq.Error { kind, at } => fail damaged_metadata(path, kind, at),
+        bloodpbi.abf.Error { kind, at } => fail damaged_backup(path, kind, at),
+        bloodpbi.xpress9.Error { kind, at } => fail damaged_stream(path, kind, at),
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        cause => fail .Export { table: table.clone(), cause },
+    }
+
+    let staged = std.sys.AtomicFile.create(out, NEW_FILE_MODE)?
+    let written = true
+    while written {
+        written = write_next_model_chunk(staged, mut model, path, table, file, part) catch {
+            cause => {
+                std.sys.AtomicFile.abort(move staged)
+                fail cause
+            }
+        }
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}
+
+priv fn write_next_model_chunk(
+    staged: std.sys.AtomicFile,
+    mut model: bloodpbi.export.ModelTables,
+    path: str,
+    table: str,
+    file: std.os.Fd,
+    part: ModelPart,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let chunk = model.next_chunk_at({ at, count => read_model(file, part, at, count)? }) catch {
+        bloodpbi.vertipaq.Error { kind, at } => fail damaged_metadata(path, kind, at),
+        bloodpbi.abf.Error { kind, at } => fail damaged_backup(path, kind, at),
+        bloodpbi.xpress9.Error { kind, at } => fail damaged_stream(path, kind, at),
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        cause => fail .Export { table: table.clone(), cause },
+    }
+    if !chunk.is_empty() { staged.write_all(chunk)? }
+    !chunk.is_empty()
+}
+
+/// Finds the DataModel of an open file. A file without one is refused as damaged when it does not
+/// decode, and as an artifact without rows when it does.
+priv fn locate_model(
+    path: str,
+    file: std.os.Fd,
+    size: u64,
+) -> ModelPart needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    try {
+        let head = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, bloodpbi.xpress9.BANNER_BYTES))?
+        if bloodpbi.abf.detect_compression(head).is_some() { return ModelPart { offset: 0, size } }
+
+        if head.view_of().starts_with(b"PK") {
+            let archive = bloodpbi.frontend.open_archive_at(size, { at, count => std.sys.Fs.read_exact_at(file, at, count)? })?
+            if archive.data_model is .Some(part) {
+                if part.method is .Stored { return ModelPart { offset: part.offset, size: part.stored_bytes } }
+
+                let bytes = part.unpack_at({ at, count => std.sys.Fs.read_exact_at(file, at, count)? })?
+                return ModelPart { offset: 0, size: bytes.len(), unpacked: .Some(bytes) }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        cause => fail .Decode { path: path.clone(), cause },
+    }
+    let _ = load_artifact(path)?
+    fail .NoRows { path: path.clone() }
+}
+
+/// Reads bytes of a DataModel from its file, or from memory when it was unpacked.
+priv fn read_model(
+    file: std.os.Fd,
+    part: ModelPart,
+    at: u64,
+    count: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if part.unpacked is .Some(bytes) { return bytes[at..at + count].to_vec() }
+    std.sys.Fs.read_exact_at(file, part.offset + at, count)?
+}
+
+priv fn damaged_metadata(path: str, kind: bloodpbi.vertipaq.Error.Kind, at: u64) -> Error {
+    .Decode { path: path.clone(), cause: .Metadata { cause: bloodpbi.vertipaq.Error { kind, at } } }
+}
+
+priv fn damaged_backup(path: str, kind: bloodpbi.abf.Error.Kind, at: u64) -> Error {
+    .Decode { path: path.clone(), cause: .Backup { cause: bloodpbi.abf.Error { kind, at } } }
+}
+
+priv fn damaged_stream(path: str, kind: bloodpbi.xpress9.Error.Kind, at: u64) -> Error {
+    .Decode { path: path.clone(), cause: .Compression { cause: bloodpbi.xpress9.Error { kind, at } } }
+}

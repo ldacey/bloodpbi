@@ -1,0 +1,121 @@
+/// Reads the semantic model, the storage footprint and the table rows of a Power BI DataModel.
+namespace bloodpbi.vertipaq
+
+/// Input that the reader refused. The offset at counts bytes from the start of the file that was
+/// being read, unless the kind says otherwise.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub at: u64
+}
+
+/// Why the reader refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Truncated
+    NotSqlite
+    BadPageSize
+    UnsupportedEncoding
+    BadPage
+    RepeatedPage
+    TooDeep
+    BadPayload
+    BadRecord
+    BadText
+    BadSchema
+    MissingTable
+    UnsupportedTable
+    MissingMetadata
+    BadSegments
+    /// The table has no column with a requested name, and at is its position in the request.
+    MissingColumn
+    /// The metadata names a storage file that the backup does not list.
+    MissingFile
+    /// A segment packs its rows in a way this build cannot read.
+    UnsupportedSegment
+    BadDictionary
+    /// A row holds a data ID without a value of the column type, and at is that data ID.
+    BadDataId
+    /// A column does not have as many rows as the first one, and at is its position in the plan.
+    UnevenColumns
+    /// Arrow refused the decoded columns.
+    BadBatch
+}
+
+/// The semantic model of a DataModel part and the storage it uses.
+pub struct DataModel {
+    pub model: bloodpbi.model.SemanticModel
+    pub storage: bloodpbi.model.StorageSummary
+}
+
+const METADATA_FILE: str = "metadata.sqlitedb"
+
+/// Reads a DataModel part whose decompressed backup does not pass max_image_bytes. Only the files
+/// that describe the model are held in memory, and each of them has to fit the limits of the backup
+/// reader.
+pub fn read_data_model(
+    bytes: [u8],
+    max_image_bytes: u64,
+) -> DataModel fails { Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error } {
+    let limits = bloodpbi.abf.Limits { max_image_bytes }
+    read_backup(bloodpbi.abf.open_selected(bytes, limits, { entry => is_description(entry.path) })?)?
+}
+
+/// Whether read_backup reads the content of a file and not only its size.
+priv fn is_description(path: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), METADATA_FILE)
+        || has_extension(path, ".db.xml")
+        || has_extension(path, ".idfmeta")
+}
+
+/// Reads the semantic model and the storage footprint of an opened backup.
+pub fn read_backup(backup: bloodpbi.abf.Backup) -> DataModel fails { Error, bloodpbi.abf.Error } {
+    let .Some(metadata_index) = backup.find_entry(METADATA_FILE) else { fail Error { kind: .MissingMetadata, at: 0 } }
+    let metadata = backup.read_entry(metadata_index)?
+
+    let files: Vec<StoredFile> = Vec.with_capacity(backup.entries.len())
+    for index in 0..backup.entries.len() {
+        let entry = backup.entries[index]
+        let segments: Option<SegmentSummary> = .None
+        if has_extension(entry.path, ".idfmeta") { segments = (try read_segments(backup.read_entry(index)?)).ok() }
+        files.push(StoredFile { path: entry.path.clone(), size: entry.size, segments })
+    }
+
+    let database = open_database(metadata)?
+    let indexed = read_indexed_model(metadata, database)?
+    let storage = measure_files(metadata, database, indexed, files)?
+    storage.compression = backup.compression.as_str()
+    storage.compressed_bytes = backup.compressed_bytes
+    storage.decompressed_abf_bytes = backup.image_bytes()
+
+    let model = indexed.model.clone()
+    model.compatibility_level = read_compatibility_level(backup)?
+    DataModel { model, storage }
+}
+
+/// Measures the storage the files of a DataModel use. One of them has to be metadata.sqlitedb.
+pub fn read_storage(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.StorageSummary fails { Error } {
+    let stored: Vec<StoredFile> = []
+    let metadata_index: Option<u64> = .None
+    for index in 0..files.len() {
+        let file = files[index]
+        if bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(file.path), METADATA_FILE) { metadata_index = .Some(index) }
+        let segments: Option<SegmentSummary> = .None
+        if has_extension(file.path, ".idfmeta") { segments = (try read_segments(file.bytes)).ok() }
+        stored.push(StoredFile { path: file.path.clone(), size: file.bytes.len(), segments })
+    }
+    let .Some(index) = metadata_index else { fail Error { kind: .MissingMetadata, at: 0 } }
+    measure_storage(files[index].bytes, stored)?
+}
+
+/// The compatibility level in the database definition, or 0 when the backup does not record one.
+priv fn read_compatibility_level(backup: bloodpbi.abf.Backup) -> u64 fails { bloodpbi.abf.Error } {
+    for index in 0..backup.entries.len() {
+        if !has_extension(backup.entries[index].path, ".db.xml") { continue }
+
+        let elements = bloodpbi.abf.read_elements(backup.read_entry(index)?, backup.entries[index].offset)?
+        let text = bloodpbi.abf.find_element_text(elements, "CompatibilityLevel") ?? ""
+        return std.num.parse_u64(text) ?? 0
+    }
+    0
+}

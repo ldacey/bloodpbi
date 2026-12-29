@@ -1,0 +1,59 @@
+/// Walks XML parts and checks that their elements nest correctly.
+namespace bloodpbi.mashup
+
+/// The deepest element nesting a part may use.
+priv const MAX_XML_DEPTH: u64 = 64
+
+/// The largest single token, which bounds the base64 text of a wrapper.
+priv const MAX_XML_TOKEN_BYTES: u64 = 268_435_456
+
+/// One XML part with the names of its open elements.
+priv struct XmlReader {
+    scanner: xml.Scanner
+    open_names: Vec<str>
+    part: Error.Part
+}
+
+/// Starts a reader over the whole text of one part.
+priv fn open_xml(text: str, part: Error.Part) -> XmlReader {
+    let options = xml.Options { max_token_bytes: MAX_XML_TOKEN_BYTES }
+    let scanner = xml.Scanner.with_options(options)
+    scanner.push(text)
+    scanner.finish()
+    XmlReader { scanner, open_names: [], part }
+}
+
+/// The next token, or None at the end of a well-nested document.
+priv fn next_token(mut reader: XmlReader) -> Option<xml.Token> fails { Error } {
+    let part = reader.part
+    let step = reader.scanner.next() catch {
+        xml.Error.Malformed { at, .. } => fail Error { kind: .InvalidXml, part, at }
+        xml.Error.Truncated { at } => fail Error { kind: .Truncated, part, at }
+        xml.Error.TooLarge { at, .. } => fail Error { kind: .InvalidXml, part, at }
+        xml.Error.TooManyAttributes { at, .. } => fail Error { kind: .InvalidXml, part, at }
+        xml.Error.WrongState { at } => fail Error { kind: .InvalidXml, part, at }
+    }
+    let .Token(token) = step else {
+        if !reader.open_names.is_empty() {
+            fail Error { kind: .Truncated, part, at: reader.scanner.offset() }
+        }
+        return .None
+    }
+
+    if token.kind is .StartTag {
+        if reader.open_names.len() >= MAX_XML_DEPTH { fail Error { kind: .InvalidXml, part, at: token.start } }
+        let name = xml.decode(token.qualified(reader.scanner.buffer()))
+        reader.open_names.push(name)
+    }
+    if token.kind is .EndTag {
+        let name = xml.decode(token.qualified(reader.scanner.buffer()))
+        let expected = reader.open_names.try_pop() ?? ""
+        if name != expected { fail Error { kind: .InvalidXml, part, at: token.start } }
+    }
+    .Some(token)
+}
+
+/// The decoded value of an attribute, or an empty string when the tag does not set it.
+priv fn attribute_value(token: xml.Token, buffer: [u8], name: str) -> str {
+    if token.attr(buffer, name) is .Some(attribute) { attribute.value(buffer) } else { "" }
+}

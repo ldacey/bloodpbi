@@ -1,0 +1,245 @@
+/// Tests for the export-table command.
+namespace bloodpbi.cli
+
+priv fn put_model_part(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let model = bloodpbi.testfixtures.build_rows_model() catch { _ => return assert false }
+    std.sys.Fs.write(path, model)?
+}
+
+/// The bytes that the exporter gives for the table Readings.
+priv fn expected_table(columns: [str], format: bloodpbi.export.StreamFormat, batch_rows: u64) -> Vec<u8> fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    try {
+        let model = bloodpbi.testfixtures.build_rows_model()?
+        let stream = bloodpbi.export.TableStream.open_at(model.len(), "Readings", columns, format, batch_rows, { at, count =>
+            model[at..at + count].to_vec()
+        })?
+        let is_open = true
+        while is_open {
+            let chunk = stream.next_chunk({ at, count => model[at..at + count].to_vec() })?
+            is_open = !chunk.is_empty()
+            bytes.push_bytes(chunk)
+        }
+    } catch {
+        _ => fail std.sys.io(.Invalid, "the model with rows")
+    }
+    bytes
+}
+
+/// The message that a refused command line prints.
+priv fn refusal(arguments: [str]) -> str needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        assert run(arguments.to_vec()) == STATUS_REFUSED
+        std.sys.Stdio.Capture.stderr_text() ?? ""
+    }
+}
+
+test "the output name decides the format" {
+    for name in ["-", "a.ipc", "a.IPC", "a.arrow", "b/a.Arrow"] {
+        assert format_of(name) == .Ipc
+    }
+    for name in ["a.parquet", "a", "ipc", "a.csv"] {
+        assert format_of(name) == .Parquet
+    }
+}
+
+test "export-table streams Arrow IPC and Parquet V2 to stdout with --out -" {
+    provide { std.sys.MemFs } {
+        put_model_part("/sales.abf")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(["export-table", "--table", "Readings", "--out", "-", "/sales.abf"]) == STATUS_OK
+            assert std.sys.Stdio.Capture.stdout_bytes() == expected_table([], .Ipc, 0)?
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run(["export-table", "--table", "Readings", "--out", "-", "--format", "parquet", "/sales.abf"]) == STATUS_OK
+            assert std.sys.Stdio.Capture.stdout_bytes() == expected_table([], .Parquet, 0)?
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+        assert !std.sys.Fs.exists("-")?
+    }
+}
+
+test "export-table to stdout stops cleanly on broken pipe and validates before writing" {
+    provide { std.sys.MemFs } {
+        put_model_part("/sales.abf")?
+        provide { std.sys.Stdio.BrokenPipe } {
+            assert run(["export-table", "--table", "Readings", "--out", "-", "--batch-rows", "5", "/sales.abf"]) == STATUS_OK
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run(["export-table", "--table", "Gone", "--out", "-", "/sales.abf"]) == STATUS_REFUSED
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("has no table Gone")
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run(["export-table", "--table", "Totals", "--out", "-", "--format", "parquet", "/sales.abf"]) == STATUS_REFUSED
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("has no columns")
+        }
+    }
+}
+
+test "export-table writes the chosen format and prints the path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_model_part("/sales.abf")?
+        assert run(["export-table", "--table", "readings", "--out", "/out/a.parquet", "/sales.abf"]) == STATUS_OK
+        assert run(["export-table", "--table", "Readings", "--out", "/out/a.arrow", "--batch-rows", "5", "/sales.abf"]) == STATUS_OK
+        assert run(["export-table", "--table", "Readings", "--out", "/out/a.bin", "--format", "ipc", "/sales.abf"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "/out/a.parquet\n/out/a.arrow\n/out/a.bin\n"
+        assert std.sys.Fs.read("/out/a.parquet")? == expected_table([], .Parquet, 0)?
+        assert std.sys.Fs.read("/out/a.arrow")? == expected_table([], .Ipc, 5)?
+        assert std.sys.Fs.read("/out/a.bin")? == expected_table([], .Ipc, 0)?
+        assert std.sys.Fs.list("/out")?.len() == 3
+    }
+}
+
+test "export-table keeps the order of the columns" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_model_part("/sales.abf")?
+        let arguments = ["export-table", "--table", "Readings", "--out", "/a.ipc", "--column", "Label", "--column", "key", "/sales.abf"]
+        assert run(arguments.to_vec()) == STATUS_OK
+        assert std.sys.Fs.read("/a.ipc")? == expected_table(["Label", "Key"], .Ipc, 0)?
+    }
+}
+
+test "export-table names what it refuses and writes nothing" {
+    provide { std.sys.MemFs } {
+        put_model_part("/sales.abf")?
+        put("/sales.bim", SALES_MODEL)?
+        put("/notes.txt", "hello")?
+        put_project("/work", "Retail", "Sales")?
+        put("/keep.parquet", "older")?
+
+        assert refusal(["export-table", "--table", "Gone", "--out", "/keep.parquet", "/sales.abf"]) == "bloodpbi: /sales.abf: has no table Gone\n"
+        assert refusal(["export-table", "--table", "Readings", "--out", "/keep.parquet", "--column", "Key", "--column", "Gone", "/sales.abf"])
+            == "bloodpbi: table Readings: has no column Gone\n"
+        assert refusal(["export-table", "--table", "Readings", "--out", "/keep.parquet", "--batch-rows", "0", "/sales.abf"])
+            == "bloodpbi: --batch-rows: has to be at least 1\n"
+        for path in ["/sales.bim", "/work", "/work/Retail.pbip"] {
+            assert refusal(["export-table", "--table", "Sales", "--out", "/keep.parquet", path.clone()]) == "bloodpbi: $path: stores no table rows\n"
+        }
+        assert refusal(["export-table", "--table", "Sales", "--out", "/keep.parquet", "/notes.txt"])
+            == "bloodpbi: /notes.txt: not a Power BI file or project\n"
+        assert std.sys.Fs.read_text("/keep.parquet")? == "older"
+    }
+}
+
+test "a table without columns is written as Arrow only" {
+    provide { std.sys.MemFs } {
+        put_model_part("/sales.abf")?
+        assert refusal(["export-table", "--table", "Totals", "--out", "/out/a.parquet", "/sales.abf"])
+            == "bloodpbi: table Totals: has no columns, which Parquet cannot store; use --format ipc\n"
+        assert !std.sys.Fs.exists("/out")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(["export-table", "--table", "Totals", "--out", "/out/a.ipc", "/sales.abf"]) == STATUS_OK
+        }
+        assert std.sys.Fs.exists("/out/a.ipc")?
+    }
+}
+
+test "a damaged table leaves no file behind" {
+    provide { std.sys.MemFs } {
+        let model = bloodpbi.testfixtures.build_rows_model()?
+        let run: Vec<u8> = b"\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00"
+        let at = std.bytes.find(model, 0, model.len(), run)
+        assert at < model.len()
+        model[at + 8] = 0x99
+        std.sys.Fs.write("/sales.abf", model)?
+        let message = refusal(["export-table", "--table", "Readings", "--out", "/out/a.parquet", "/sales.abf"])
+        assert message.starts_with("bloodpbi: /sales.abf: cannot decode: ")
+        assert std.sys.Fs.list("/out")?.is_empty()
+    }
+}
+
+test "the real file system gives the same table" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bloodpbi")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let path = folder.join("sales.abf")?
+        put_model_part(path)?
+        let out = folder.join("new/readings.ipc")?
+        assert run(["export-table", "--table", "Readings", "--out", out.clone(), "--batch-rows", "7", path]) == STATUS_OK
+        assert std.sys.Fs.read(out)? == expected_table([], .Ipc, 7)?
+        assert std.sys.Fs.list(folder.join("new")?)?.len() == 1
+    }
+}
+
+priv fn expected_named_table(
+    table: str,
+    format: bloodpbi.export.StreamFormat,
+    batch_rows: u64,
+) -> Vec<u8> fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    try {
+        let model = bloodpbi.testfixtures.build_rows_model()?
+        let stream = bloodpbi.export.TableStream.open_at(model.len(), table, [], format, batch_rows, { at, count =>
+            model[at..at + count].to_vec()
+        })?
+        let is_open = true
+        while is_open {
+            let chunk = stream.next_chunk({ at, count => model[at..at + count].to_vec() })?
+            is_open = !chunk.is_empty()
+            bytes.push_bytes(chunk)
+        }
+    } catch {
+        _ => fail std.sys.io(.Invalid, "the model with rows")
+    }
+    bytes
+}
+
+test "export-tables exports all data tables from compressed XPress9 models" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw = bloodpbi.testfixtures.build_rows_model() catch { _ => return assert false }
+        let packed = bloodpbi.testfixtures.build_literal_stream(raw, 4_096, .SingleThreaded)
+        std.sys.Fs.write("/packed.abf", packed)?
+
+        assert run(["export-tables", "--out-dir", "/out", "--batch-rows", "5", "/packed.abf"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "/out/Readings.parquet\n/out/Pending.parquet\n"
+        assert std.sys.Fs.read("/out/Readings.parquet")? == expected_named_table("Readings", .Parquet, 5)?
+        assert std.sys.Fs.read("/out/Pending.parquet")? == expected_named_table("Pending", .Parquet, 5)?
+        assert std.sys.Fs.list("/out")?.len() == 2
+    }
+}
+
+test "export-tables supports table subsets, IPC format and unique stems" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_model_part("/sales.abf")?
+        let args = [
+            "export-tables",
+            "--out-dir", "/out",
+            "--table", "Pending",
+            "--table", "readings",
+            "--table", "Readings",
+            "--table", "Totals",
+            "--format", "ipc",
+            "/sales.abf",
+        ]
+        assert run(args.to_vec()) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()?
+            == "/out/Readings.ipc\n/out/Readings-2.ipc\n/out/Pending.ipc\n/out/Totals.ipc\n"
+        assert std.sys.Fs.read("/out/Readings.ipc")? == expected_named_table("Readings", .Ipc, 0)?
+        assert std.sys.Fs.read("/out/Readings-2.ipc")? == expected_named_table("Readings", .Ipc, 0)?
+        assert std.sys.Fs.read("/out/Pending.ipc")? == expected_named_table("Pending", .Ipc, 0)?
+        assert std.sys.Fs.read("/out/Totals.ipc")? == expected_named_table("Totals", .Ipc, 0)?
+    }
+}
+
+test "export-tables escapes special characters in table names" {
+    assert bloodpbi.model.file_stem("Sales / Q1:2026*") == "Sales %2F Q1%3A2026%2A"
+    let stems = bloodpbi.model.StemPool.new()
+    assert stems.unique_stem("A/B") == "A%2FB"
+    assert stems.unique_stem("a/b") == "a%2Fb-2"
+}
+
+test "export-tables fails closed without creating output files on bad requests" {
+    provide { std.sys.MemFs } {
+        put_model_part("/sales.abf")?
+        assert refusal(["export-tables", "--out-dir", "/out", "--table", "Readings", "--table", "Gone", "/sales.abf"])
+            == "bloodpbi: /sales.abf: has no table Gone\n"
+        assert refusal(["export-tables", "--out-dir", "/out", "--table", "Readings", "--table", "Totals", "/sales.abf"])
+            == "bloodpbi: table Totals: has no columns, which Parquet cannot store; use --format ipc\n"
+        assert refusal(["export-tables", "--out-dir", "/out", "--batch-rows", "0", "/sales.abf"])
+            == "bloodpbi: --batch-rows: has to be at least 1\n"
+        assert !std.sys.Fs.exists("/out")?
+    }
+}

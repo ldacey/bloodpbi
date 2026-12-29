@@ -1,0 +1,191 @@
+/// The commands of the program and what each one prints or writes.
+namespace bloodpbi.cli
+
+/// The file formats of an exported catalog table.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum TableFormat {
+    /// Parquet V2 with Zstd compression
+    Parquet
+    /// Arrow IPC stream
+    Ipc
+}
+
+/// The extension of a file in this format, without a dot.
+priv fn format_extension(format: TableFormat) -> str {
+    match format {
+        .Parquet => "parquet",
+        .Ipc => "ipc",
+    }
+}
+
+/// Inspects, audits and converts Power BI files and projects.
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "bloodpbi")
+pub enum Command {
+    /// Print everything an artifact holds as JSON
+    Inspect {
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
+    /// Report broken references, risky settings and wasted storage as JSON
+    Audit {
+        @cli.Command(help: "Print one finding on each line")
+        jsonl: bool
+        @cli.Command(help: "Exit with status 1 when a finding is an error")
+        fail_on_error: bool
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
+    /// Print the M, DAX and SQL expressions as JSON Lines
+    Expressions {
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
+    /// Write the catalog tables, one file each
+    ExportCatalog {
+        @cli.Command(value_name: "DIR", help: "The folder to write to")
+        out_dir: str
+        @cli.Command(help: "The format of the files", default: "parquet")
+        format: TableFormat
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
+    /// Write the rows of one table to a file
+    ExportTable {
+        @cli.Command(help: "The table to export")
+        table: str
+        @cli.Command(value_name: "FILE", help: "The file to write, or - for standard output")
+        out: str
+        @cli.Command(help: "A column to export, in this order; repeat it for more, or leave it out for all")
+        column: Vec<str>
+        @cli.Command(value_name: "ROWS", help: "The rows held in memory at a time", default: "65536")
+        batch_rows: u64
+        @cli.Command(help: "The format of the file; without it, -, .ipc and .arrow are ipc and others parquet")
+        format: Option<TableFormat>
+        @cli.Command(positional: true, help: "A .pbix file or a DataModel")
+        path: str
+    }
+    /// Write the rows of multiple tables to a folder in one forward pass
+    ExportTables {
+        @cli.Command(value_name: "DIR", help: "The folder to write to")
+        out_dir: str
+        @cli.Command(help: "A table to export; repeat it for more, or leave it out for all data tables")
+        table: Vec<str>
+        @cli.Command(value_name: "ROWS", help: "The rows held in memory at a time", default: "65536")
+        batch_rows: u64
+        @cli.Command(help: "The format of the files", default: "parquet")
+        format: TableFormat
+        @cli.Command(positional: true, help: "A .pbix file or a DataModel")
+        path: str
+    }
+    /// Write the semantic model as a TMDL definition folder
+    ConvertTmdl {
+        @cli.Command(value_name: "DIR", help: "The folder to write to")
+        out_dir: str
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
+    /// Print the differences between two artifacts as JSON
+    Diff {
+        @cli.Command(positional: true, help: "The older file or project folder")
+        before_path: str
+        @cli.Command(positional: true, help: "The newer file or project folder")
+        after_path: str
+    }
+}
+
+/// Runs one command and returns its exit status.
+priv fn run_command(
+    command: Command,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    match command {
+        .Inspect { path } => print_line(bloodpbi.export.to_inspect_json(load_artifact(path)?))?,
+        .Audit { jsonl, fail_on_error, path } => {
+            let report = bloodpbi.audit.run(load_artifact(path)?)
+            if jsonl {
+                print_text(bloodpbi.export.to_audit_jsonl(report))?
+            } else {
+                print_line(bloodpbi.export.to_audit_json(report))?
+            }
+            if fail_on_error && report.error_count > 0 { return STATUS_FINDINGS }
+        }
+        .Expressions { path } => {
+            let expressions = bloodpbi.audit.extract_expressions(load_artifact(path)?)
+            print_text(bloodpbi.export.to_expressions_jsonl(expressions))?
+        }
+        .ExportCatalog { out_dir, format, path } => {
+            write_files(out_dir, export_catalog(load_artifact(path)?, format)?)?
+        }
+        .ExportTable { table, out, column, batch_rows, format, path } => {
+            if batch_rows == 0 { fail .NoBatchRows }
+            write_table(path, table, column, batch_rows, format ?? format_of(out), out)?
+            if out != "-" { print_line(out)? }
+        }
+        .ExportTables { out_dir, table, batch_rows, format, path } => {
+            if batch_rows == 0 { fail .NoBatchRows }
+            let written = write_tables(path, out_dir, table, batch_rows, format)?
+            let output = ""
+            for out in written {
+                output.push("$out\n")
+            }
+            print_text(output)?
+        }
+        .ConvertTmdl { out_dir, path } => {
+            let .Some(model) = load_artifact(path)?.semantic_model else { fail .NoModel { path: path.clone() } }
+            let definition = std.path.join(out_dir, "definition")
+            if std.sys.Fs.exists(definition)? { fail .OutputExists { path: definition } }
+            write_files(out_dir, bloodpbi.tmdl.emit(model))?
+        }
+        .Diff { before_path, after_path } => {
+            let before = load_artifact(before_path)?
+            let after = load_artifact(after_path)?
+            print_line(bloodpbi.export.to_diff_json(bloodpbi.export.diff_artifacts(before, after)))?
+        }
+    }
+    STATUS_OK
+}
+
+/// Encodes every catalog table as one file.
+priv fn export_catalog(
+    artifact: bloodpbi.model.Artifact,
+    format: TableFormat,
+) -> Vec<bloodpbi.model.VirtualFile> fails { Error } {
+    let report = bloodpbi.audit.run(artifact)
+    let files: Vec<bloodpbi.model.VirtualFile> = []
+    for table in bloodpbi.export.CATALOG_TABLE_NAMES {
+        let bytes = try {
+            match format {
+                .Parquet => bloodpbi.export.export_table_parquet(artifact, report, table)?,
+                .Ipc => bloodpbi.export.export_table_ipc(artifact, report, table)?,
+            }
+        } catch {
+            cause => fail .Export { table: table.clone(), cause }
+        }
+        files.push(bloodpbi.model.VirtualFile { path: "$table.${format_extension(format)}", bytes })
+    }
+    files
+}
+
+/// Writes files below a folder, which is made when it is missing, and prints the path of each one.
+priv fn write_files(
+    out_dir: str,
+    files: [bloodpbi.model.VirtualFile],
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let written = ""
+    for file in files {
+        let path = std.path.join(out_dir, file.path)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, file.bytes)?
+        written.push("$path\n")
+    }
+    print_text(written)?
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_text("$text\n")?
+}
+
+/// Prints text. A reader that closed the pipe has seen enough, which is not a failure.
+priv fn print_text(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+}

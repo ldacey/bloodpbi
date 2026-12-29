@@ -1,0 +1,65 @@
+/// Writes small uncompressed ABF backups for tests.
+namespace bloodpbi.testfixtures
+
+const STREAM_SIGNATURE: str = "\u{FEFF}STREAM_STORAGE_SIGNATURE_)!@#$%^&*("
+const PAGE_BYTES: u64 = 4096
+const LOG_NAME: str = "LOG"
+const BUILD_SERVER_ROOT: str = "C:\\bloodpbi\\Data"
+const BUILD_DATABASE: str = "model"
+
+/// Builds an uncompressed backup of these files. Equal input gives equal bytes.
+pub fn build_uncompressed_abf(files: [bloodpbi.model.VirtualFile]) -> Vec<u8> {
+    let parts = build_spread_abf(files, 0)
+    parts.0.push_bytes(parts.1)
+    parts.0
+}
+
+/// Builds the header page and the rest of an uncompressed backup that holds gap_bytes of unused
+/// space between them, so that a test can reach far offsets without storing the space.
+pub fn build_spread_abf(files: [bloodpbi.model.VirtualFile], gap_bytes: u64) -> (Vec<u8>, Vec<u8>) {
+    let start = PAGE_BYTES + gap_bytes
+    let image: Vec<u8> = []
+
+    let directory = "<VirtualDirectory>"
+    let log = "<BackupLog><ServerRoot>$BUILD_SERVER_ROOT</ServerRoot><ObjectName>$BUILD_DATABASE</ObjectName><FileGroups><FileGroup>"
+    let folder = "$BUILD_SERVER_ROOT\\$BUILD_DATABASE.0.db"
+    log.push("<PersistLocationPath>$folder</PersistLocationPath><FileList>")
+    for index in 0..files.len() {
+        let storage_path = "FILE${index + 1}"
+        let path = escape_xml("$folder\\${files[index].path.replace("/", "\\")}")
+        push_directory_entry(mut directory, storage_path, start + image.len(), files[index].bytes.len())
+        log.push("<BackupFile><Path>$path</Path><StoragePath>$storage_path</StoragePath><LastWriteTime>0</LastWriteTime>")
+        log.push("<Size>${files[index].bytes.len()}</Size></BackupFile>")
+        image.push_bytes(files[index].bytes)
+    }
+    log.push("</FileList></FileGroup></FileGroups></BackupLog>")
+
+    let log_bytes = bloodpbi.model.encode_utf16le("\u{FEFF}$log")
+    push_directory_entry(mut directory, LOG_NAME, start + image.len(), log_bytes.len())
+    directory.push("</VirtualDirectory>")
+    image.push_bytes(log_bytes)
+
+    let directory_bytes = bloodpbi.model.encode_utf16le(directory)
+    let header = "<BackupLog><BackupRestoreSyncVersion>140</BackupRestoreSyncVersion><Fault>false</Fault><faultcode>0</faultcode>"
+    header.push("<ErrorCode>false</ErrorCode><EncryptionFlag>false</EncryptionFlag><EncryptionKey>0</EncryptionKey>")
+    header.push("<ApplyCompression>false</ApplyCompression><m_cbOffsetHeader>${start + image.len()}</m_cbOffsetHeader>")
+    header.push("<DataSize>${directory_bytes.len()}</DataSize><Files>${files.len() + 1}</Files>")
+    header.push("<ObjectID>$BUILD_DATABASE</ObjectID><m_cbOffsetData>$PAGE_BYTES</m_cbOffsetData></BackupLog>")
+    image.push_bytes(directory_bytes)
+
+    let page = bloodpbi.model.encode_utf16le(STREAM_SIGNATURE)
+    page.push_bytes(bloodpbi.model.encode_utf16le(header))
+    page.resize_u8(PAGE_BYTES, 0)
+    (page, image)
+}
+
+priv fn push_directory_entry(mut directory: str, storage_path: str, offset: u64, size: u64) {
+    directory.push("<BackupFile><Path>$storage_path</Path><Size>$size</Size><m_cbOffsetHeader>$offset</m_cbOffsetHeader>")
+    directory.push("<Delete>false</Delete><CreatedTimestamp>0</CreatedTimestamp><Access>0</Access><LastWriteTime>0</LastWriteTime></BackupFile>")
+}
+
+priv fn escape_xml(text: str) -> str {
+    let escaped = std.bytes.Bytes.new()
+    xml.escape_text(mut escaped, text)
+    escaped.into_str_lossy()
+}

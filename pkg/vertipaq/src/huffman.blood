@@ -1,0 +1,72 @@
+/// Decodes the Huffman-compressed pages of string dictionaries.
+namespace bloodpbi.vertipaq
+
+const SYMBOL_COUNT: u64 = 256
+const CODE_LENGTH_BYTES: u64 = 128
+const MAX_CODE_BITS: u64 = 15
+
+/// A lookup table over the next code_bits bits of a stream. An entry holds the symbol in its high
+/// byte and the length of its code in its low byte.
+priv struct HuffmanTable {
+    code_bits: u64
+    entries: Vec<u16>
+}
+
+/// Builds the table of a canonical code from its 128 bytes of code lengths, which hold two symbols
+/// each with the even one in the low half. A code that leaves bit patterns unused is refused.
+priv fn build_huffman_table(lengths: [u8], at: u64) -> HuffmanTable fails { Error } {
+    let counts: [u64; 16] = [0; 16]
+    for symbol in 0..SYMBOL_COUNT {
+        counts[code_length(lengths, symbol)] += 1
+    }
+    counts[0] = 0
+    let code_bits: u64 = MAX_CODE_BITS
+    while code_bits > 0 && counts[code_bits] == 0 {
+        code_bits -= 1
+    }
+    if code_bits == 0 { return HuffmanTable { code_bits: 0, entries: [] } }
+
+    let table_size: u64 = 1 << code_bits
+    let starts: [u64; 16] = [0; 16]
+    let next: u64 = 0
+    for length in 1..=code_bits {
+        starts[length] = next
+        next += counts[length] << (code_bits - length)
+    }
+    if next != table_size { fail Error { kind: .BadDictionary, at } }
+
+    let entries: Vec<u16> = Vec.filled(table_size, 0)
+    for symbol in 0..SYMBOL_COUNT {
+        let length = code_length(lengths, symbol)
+        if length == 0 { continue }
+
+        let span: u64 = 1 << (code_bits - length)
+        let entry = (symbol << 8 | length).to_u16()
+        for index in starts[length]..starts[length] + span {
+            entries[index] = entry
+        }
+        starts[length] += span
+    }
+    HuffmanTable { code_bits, entries }
+}
+
+priv fn code_length(lengths: [u8], symbol: u64) -> u64 {
+    let pair = lengths[symbol / 2].to_u64()
+    if symbol % 2 == 0 { pair & 15 } else { pair >> 4 }
+}
+
+/// Decodes the symbol at a bit offset and moves the offset past it. The stream is a sequence of
+/// little-endian 16-bit words, each read from its highest bit down.
+priv fn take_symbol(stream: [u8], table: HuffmanTable, mut bit: u64) -> u64 {
+    let at = bit / 16 * 2
+    let window = load_word(stream, at) << 16 | load_word(stream, at + 2)
+    let index = window >> (32 - bit % 16 - table.code_bits) & ((1 << table.code_bits) - 1)
+    let entry = table.entries[index].to_u64()
+    bit += entry & 0xFF
+    entry >> 8
+}
+
+/// The 16-bit word at an offset, or 0 past the end of the stream.
+priv fn load_word(stream: [u8], at: u64) -> u64 {
+    if stream.len() >= at + 2 { std.bytes.load_u16_le(stream, at).to_u64() } else { 0 }
+}

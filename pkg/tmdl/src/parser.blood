@@ -1,0 +1,540 @@
+/// Reads TMDL model definitions.
+namespace bloodpbi.tmdl
+
+/// A model under construction. The seen set holds one key for every object already declared.
+priv struct Builder {
+    model: bloodpbi.model.SemanticModel
+    model_name: str
+    has_model: bool
+    table_indexes: std.BTreeMap<str, u64>
+    table_order: std.BTreeMap<str, u64>
+    role_order: std.BTreeMap<str, u64>
+    seen: std.BTreeSet<str>
+}
+
+/// Parses the .tmdl files of a definition folder in path order. Objects the model types do not hold,
+/// such as annotations and perspectives, are skipped.
+pub fn parse(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticModel fails { Error } {
+    let order: Vec<u64> = [
+        index for index in 0..files.len()
+        if bloodpbi.model.to_ascii_lower(files[index].path).ends_with(".tmdl")
+    ]
+    order.sort_by { left, right => files[left].path.cmp(files[right].path) }
+
+    let builder = Builder {
+        model: bloodpbi.model.SemanticModel {}
+        model_name: ""
+        has_model: false
+        table_indexes: std.BTreeMap.new()
+        table_order: std.BTreeMap.new()
+        role_order: std.BTreeMap.new()
+        seen: std.BTreeSet.new()
+    }
+    for index in order {
+        let document = read_document(files[index])?
+        let at: u64 = 0
+        parse_root(document, mut at, 0, mut builder)?
+    }
+    if !builder.has_model { fail Error { kind: .MissingModel } }
+    finish(move builder)
+}
+
+/// Puts tables and roles in the order of their ref lines. The others follow in reading order.
+priv fn finish(move builder: Builder) -> bloodpbi.model.SemanticModel {
+    let table_order = std.mem.replace(mut builder.table_order, std.BTreeMap.new())
+    let role_order = std.mem.replace(mut builder.role_order, std.BTreeMap.new())
+    let model = std.mem.replace(mut builder.model, bloodpbi.model.SemanticModel {})
+    model.tables.sort_by { left, right => rank_of(table_order, left.name).cmp(rank_of(table_order, right.name)) }
+    model.roles.sort_by { left, right => rank_of(role_order, left.name).cmp(rank_of(role_order, right.name)) }
+    if model.name.is_empty() && builder.model_name != "Model" { model.name = builder.model_name.clone() }
+    model
+}
+
+priv fn rank_of(order: std.BTreeMap<str, u64>, name: str) -> u64 {
+    order.get_cloned(name) ?? std.u64.MAX
+}
+
+priv fn parse_root(document: Document, mut at: u64, level: u64, mut builder: Builder) fails { Error } {
+    while next_entry(document, mut at, level)? is .Some(entry) {
+        match entry.key {
+            "createorreplace" if level == 0 => {
+                at += 1
+                parse_root(document, mut at, 1, mut builder)?
+            }
+            "database" => parse_database(document, mut at, entry, mut builder)?,
+            "model" => parse_model(document, mut at, entry, mut builder)?,
+            _ => parse_model_object(document, mut at, entry, mut builder)?,
+        }
+    }
+}
+
+priv fn parse_database(document: Document, mut at: u64, entry: Entry, mut builder: Builder) fails { Error } {
+    let level = document.lines[at].level
+    if !entry.rest.is_empty() { builder.model.name = read_header(document, at, entry)?.name.clone() }
+    builder.has_model = true
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "compatibilitylevel" => builder.model.compatibility_level = take_u64(document, mut at, child)?,
+            "model" => parse_model(document, mut at, child, mut builder)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+}
+
+priv fn parse_model(document: Document, mut at: u64, entry: Entry, mut builder: Builder) fails { Error } {
+    let level = document.lines[at].level
+    if !entry.rest.is_empty() { builder.model_name = read_header(document, at, entry)?.name.clone() }
+    if !entry.description.is_empty() { builder.model.description = entry.description.clone() }
+    builder.has_model = true
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "culture" => builder.model.culture = take_text(document, mut at, child)?,
+            "description" => builder.model.description = take_text(document, mut at, child)?,
+            "defaultmode" => builder.model.default_mode = take_mode(document, mut at, child)?,
+            _ => parse_model_object(document, mut at, child, mut builder)?,
+        }
+    }
+}
+
+/// Parses one child object of the model and skips a kind the model types do not hold.
+priv fn parse_model_object(document: Document, mut at: u64, entry: Entry, mut builder: Builder) fails { Error } {
+    match entry.key {
+        "table" => parse_table(document, mut at, entry, mut builder)?,
+        "ref" => parse_ref(document, mut at, entry, mut builder)?,
+        "relationship" => {
+            let relationship = parse_relationship(document, mut at, entry)?
+            builder.model.relationships.push(relationship)
+        }
+        "role" => {
+            let line = at
+            let role = parse_role(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "role", role.name)?
+            builder.model.roles.push(role)
+        }
+        "expression" => {
+            let line = at
+            let expression = parse_shared_expression(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "expression", expression.name)?
+            builder.model.expressions.push(expression)
+        }
+        _ => skip_entry(document, mut at)?,
+    }
+}
+
+/// Parses a ref line, which sets the order of an object or opens a partial table.
+priv fn parse_ref(document: Document, mut at: u64, entry: Entry, mut builder: Builder) fails { Error } {
+    let target = read_target(document, at, entry)?
+    let next = at + 1
+    skip_filler_lines(document, mut next)
+    let has_body = next < document.lines.len() && document.lines[next].level > document.lines[at].level
+    if has_body && target.key == "table" {
+        parse_table(document, mut at, target, mut builder)?
+        return
+    }
+
+    let name = read_header(document, at, target)?.name.clone()
+    if target.key == "table" { add_to_order(mut builder.table_order, name) }
+    if target.key == "role" { add_to_order(mut builder.role_order, name) }
+    skip_entry(document, mut at)?
+}
+
+/// The object type and name after the ref keyword.
+priv fn read_target(document: Document, at: u64, entry: Entry) -> Entry fails { Error } {
+    let offset: u64 = 0
+    let .Some(kind) = take_name(entry.rest, mut offset, '=') else {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    Entry { key: bloodpbi.model.to_ascii_lower(kind), rest: trim_blank(entry.rest[offset..]), description: "" }
+}
+
+priv fn add_to_order(mut order: std.BTreeMap<str, u64>, name: str) {
+    if order.contains(name) { return }
+    let position = order.len()
+    order.insert(name.clone(), position)
+}
+
+/// Records that an object exists and refuses a second one of the same kind and name.
+priv fn claim(
+    document: Document,
+    at: u64,
+    mut seen: std.BTreeSet<str>,
+    scope: str,
+    name: str,
+) fails { Error } {
+    if !seen.insert("$scope\n$name") { fail line_error(document, at, .DuplicateObject) }
+}
+
+priv fn parse_table(document: Document, mut at: u64, entry: Entry, mut builder: Builder) fails { Error } {
+    let level = document.lines[at].level
+    let name = read_header(document, at, entry)?.name.clone()
+    builder.has_model = true
+    let index = builder.table_indexes.get_cloned(name) ?? builder.model.tables.len()
+    if index == builder.model.tables.len() {
+        builder.table_indexes.insert(name.clone(), index)
+        builder.model.tables.push(bloodpbi.model.Table { name: name.clone() })
+    }
+
+    let empty_table = bloodpbi.model.Table { name: "" }
+    let table = std.mem.replace(mut builder.model.tables[index], empty_table)
+    if !entry.description.is_empty() { table.description = entry.description.clone() }
+    let implicit_columns: Vec<u64> = []
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        let line = at
+        match child.key {
+            "column" => {
+                let has_type = false
+                let column = parse_column(document, mut at, child, mut has_type)?
+                claim(document, line, mut builder.seen, "column $index", column.name)?
+                if !has_type { implicit_columns.push(table.columns.len()) }
+                table.columns.push(column)
+            }
+            "measure" => {
+                let measure = parse_measure(document, mut at, child)?
+                claim(document, line, mut builder.seen, "measure $index", measure.name)?
+                table.measures.push(measure)
+            }
+            "partition" => {
+                let partition = parse_partition(document, mut at, child)?
+                claim(document, line, mut builder.seen, "partition $index", partition.name)?
+                table.partitions.push(partition)
+            }
+            "hierarchy" => {
+                let hierarchy = parse_hierarchy(document, mut at, child)?
+                claim(document, line, mut builder.seen, "hierarchy $index", hierarchy.name)?
+                table.hierarchies.push(hierarchy)
+            }
+            "calculationgroup" => parse_calculation_group(document, mut at, mut table.calculation_items)?,
+            "description" => table.description = take_text(document, mut at, child)?,
+            "datacategory" => table.data_category = take_text(document, mut at, child)?,
+            "lineagetag" => table.lineage_tag = take_text(document, mut at, child)?,
+            "ishidden" => table.is_hidden = take_flag(document, mut at, child)?,
+            "isprivate" => table.is_private = take_flag(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+
+    let is_calculated = has_calculated_partition(table)
+    for column_index in implicit_columns {
+        table.columns[column_index].kind = implied_column_kind(table.columns[column_index], is_calculated)
+    }
+    builder.model.tables[index] = table
+}
+
+/// Whether a DAX expression defines the rows of a table.
+priv fn has_calculated_partition(table: bloodpbi.model.Table) -> bool {
+    table.partitions.any { partition => partition.kind is .Calculated }
+}
+
+/// The kind of a column whose definition does not state one.
+priv fn implied_column_kind(column: bloodpbi.model.Column, is_calculated_table: bool) -> bloodpbi.model.ColumnKind {
+    if !column.expression.is_empty() { return .Calculated }
+    if is_calculated_table { .CalculatedTableColumn } else { .Data }
+}
+
+priv fn parse_column(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    mut has_type: bool,
+) -> bloodpbi.model.Column fails { Error } {
+    let level = document.lines[at].level
+    let (name, expression) = take_expression_header(document, mut at, entry)?
+    let column = bloodpbi.model.Column { name, expression, description: entry.description.clone() }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "type" => {
+                let kind = bloodpbi.model.ColumnKind.from_name(take_plain_value(document, at, child)?)
+                let .Some(known_kind) = kind else { fail line_error(document, at, .UnknownValue) }
+                column.kind = known_kind
+                has_type = true
+                at += 1
+            }
+            "datatype" => column.data_type = take_data_type(document, mut at, child)?,
+            "sourcecolumn" => column.source_column = take_text(document, mut at, child)?,
+            "description" => column.description = take_text(document, mut at, child)?,
+            "formatstring" => column.format_string = take_text(document, mut at, child)?,
+            "displayfolder" => column.display_folder = take_text(document, mut at, child)?,
+            "datacategory" => column.data_category = take_text(document, mut at, child)?,
+            "summarizeby" => column.summarize_by = take_text(document, mut at, child)?,
+            "sortbycolumn" => column.sort_by_column = take_reference(document, mut at, child)?,
+            "lineagetag" => column.lineage_tag = take_text(document, mut at, child)?,
+            "ishidden" => column.is_hidden = take_flag(document, mut at, child)?,
+            "iskey" => column.is_key = take_flag(document, mut at, child)?,
+            "isnullable" => column.is_nullable = take_flag(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    column
+}
+
+priv fn parse_measure(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Measure fails { Error } {
+    let level = document.lines[at].level
+    let (name, expression) = take_expression_header(document, mut at, entry)?
+    let measure = bloodpbi.model.Measure { name, expression, description: entry.description.clone() }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "description" => measure.description = take_text(document, mut at, child)?,
+            "formatstring" => measure.format_string = take_text(document, mut at, child)?,
+            "formatstringdefinition" => {
+                measure.format_string_expression = take_property_expression(document, mut at, child)?
+            }
+            "displayfolder" => measure.display_folder = take_text(document, mut at, child)?,
+            "datatype" => measure.data_type = take_data_type(document, mut at, child)?,
+            "lineagetag" => measure.lineage_tag = take_text(document, mut at, child)?,
+            "ishidden" => measure.is_hidden = take_flag(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    measure
+}
+
+priv fn parse_partition(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Partition fails { Error } {
+    let level = document.lines[at].level
+    let header = read_header(document, at, entry)?
+    let partition = bloodpbi.model.Partition { name: header.name.clone() }
+    if header.default_text is .Some(kind_name) {
+        let .Some(kind) = bloodpbi.model.PartitionKind.from_name(kind_name) else {
+            fail line_error(document, at, .UnknownValue)
+        }
+        partition.kind = kind
+    }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "mode" => partition.mode = take_mode(document, mut at, child)?,
+            "source" if child.rest.is_empty() => parse_partition_source(document, mut at, mut partition)?,
+            "source" => partition.expression = take_property_expression(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    partition
+}
+
+priv fn parse_partition_source(
+    document: Document,
+    mut at: u64,
+    mut partition: bloodpbi.model.Partition,
+) fails { Error } {
+    let level = document.lines[at].level
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "query" | "expression" => partition.expression = take_property_expression(document, mut at, child)?,
+            "datasource" => partition.data_source = take_reference(document, mut at, child)?,
+            "entityname" => partition.entity_name = take_text(document, mut at, child)?,
+            "schemaname" => partition.schema_name = take_text(document, mut at, child)?,
+            "expressionsource" => partition.expression_source = take_reference(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+}
+
+priv fn parse_hierarchy(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Hierarchy fails { Error } {
+    let level = document.lines[at].level
+    let name = read_header(document, at, entry)?.name.clone()
+    let hierarchy = bloodpbi.model.Hierarchy { name, description: entry.description.clone() }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "level" => {
+                let ordinal = hierarchy.levels.len()
+                hierarchy.levels.push(parse_level(document, mut at, child, ordinal)?)
+            }
+            "description" => hierarchy.description = take_text(document, mut at, child)?,
+            "displayfolder" => hierarchy.display_folder = take_text(document, mut at, child)?,
+            "lineagetag" => hierarchy.lineage_tag = take_text(document, mut at, child)?,
+            "ishidden" => hierarchy.is_hidden = take_flag(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    hierarchy
+}
+
+priv fn parse_level(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    ordinal: u64,
+) -> bloodpbi.model.HierarchyLevel fails { Error } {
+    let line = at
+    let level = document.lines[at].level
+    let hierarchy_level = bloodpbi.model.HierarchyLevel {
+        name: read_header(document, at, entry)?.name.clone()
+        column: ""
+        ordinal
+    }
+    let has_column = false
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "column" => {
+                hierarchy_level.column = take_reference(document, mut at, child)?
+                has_column = true
+            }
+            "ordinal" => hierarchy_level.ordinal = take_u64(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    if !has_column { fail line_error(document, line, .MissingValue) }
+    hierarchy_level
+}
+
+priv fn parse_calculation_group(
+    document: Document,
+    mut at: u64,
+    mut items: Vec<bloodpbi.model.CalculationItem>,
+) fails { Error } {
+    let level = document.lines[at].level
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if child.key == "calculationitem" {
+            items.push(parse_calculation_item(document, mut at, child)?)
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+}
+
+priv fn parse_calculation_item(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.CalculationItem fails { Error } {
+    let level = document.lines[at].level
+    let (name, expression) = take_expression_header(document, mut at, entry)?
+    let item = bloodpbi.model.CalculationItem { name, expression, description: entry.description.clone() }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "ordinal" => item.ordinal = take_i64(document, mut at, child)?,
+            "formatstringdefinition" => {
+                item.format_string_expression = take_property_expression(document, mut at, child)?
+            }
+            "description" => item.description = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    item
+}
+
+priv fn parse_relationship(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.Relationship fails { Error } {
+    let line = at
+    let level = document.lines[at].level
+    let relationship = bloodpbi.model.Relationship {
+        name: read_header(document, at, entry)?.name.clone()
+        from_table: ""
+        from_column: ""
+        to_table: ""
+        to_column: ""
+    }
+    let has_from = false
+    let has_to = false
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "fromcolumn" => {
+                let (table, column) = take_endpoint(document, mut at, child)?
+                relationship.from_table = table
+                relationship.from_column = column
+                has_from = true
+            }
+            "tocolumn" => {
+                let (table, column) = take_endpoint(document, mut at, child)?
+                relationship.to_table = table
+                relationship.to_column = column
+                has_to = true
+            }
+            "fromcardinality" => relationship.from_cardinality = take_cardinality(document, mut at, child)?,
+            "tocardinality" => relationship.to_cardinality = take_cardinality(document, mut at, child)?,
+            "crossfilteringbehavior" => {
+                let cross_filter = bloodpbi.model.CrossFilter.from_name(take_plain_value(document, at, child)?)
+                let .Some(known_filter) = cross_filter else { fail line_error(document, at, .UnknownValue) }
+                relationship.cross_filter = known_filter
+                at += 1
+            }
+            "isactive" => relationship.is_active = take_flag(document, mut at, child)?,
+            "relyonreferentialintegrity" => {
+                relationship.relies_on_referential_integrity = take_flag(document, mut at, child)?
+            }
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    if !has_from || !has_to { fail line_error(document, line, .MissingValue) }
+    relationship
+}
+
+priv fn parse_role(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Role fails { Error } {
+    let level = document.lines[at].level
+    let name = read_header(document, at, entry)?.name.clone()
+    let role = bloodpbi.model.Role { name, description: entry.description.clone() }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "modelpermission" => role.model_permission = take_text(document, mut at, child)?,
+            "description" => role.description = take_text(document, mut at, child)?,
+            "tablepermission" => {
+                let (table, filter_expression) = take_expression_header(document, mut at, child)?
+                role.table_permissions.push(bloodpbi.model.TablePermission { table, filter_expression })
+                while next_entry(document, mut at, level + 2)? is .Some(_) {
+                    skip_entry(document, mut at)?
+                }
+            }
+            "member" => {
+                role.members.push(read_header(document, at, child)?.name.clone())
+                skip_entry(document, mut at)?
+            }
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    role
+}
+
+priv fn parse_shared_expression(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.SharedExpression fails { Error } {
+    let level = document.lines[at].level
+    let (name, text) = take_expression_header(document, mut at, entry)?
+    let expression = bloodpbi.model.SharedExpression {
+        name
+        expression: text
+        description: entry.description.clone()
+    }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "description" => expression.description = take_text(document, mut at, child)?,
+            "querygroup" => expression.query_group = take_reference(document, mut at, child)?,
+            "lineagetag" => expression.lineage_tag = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    expression
+}
+
+priv fn take_mode(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.StorageMode fails { Error } {
+    let parsed = bloodpbi.model.StorageMode.from_name(take_plain_value(document, at, entry)?)
+    let .Some(mode) = parsed else { fail line_error(document, at, .UnknownValue) }
+    at += 1
+    mode
+}
+
+priv fn take_data_type(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.DataType fails { Error } {
+    let parsed = bloodpbi.model.DataType.from_name(take_plain_value(document, at, entry)?)
+    let .Some(data_type) = parsed else { fail line_error(document, at, .UnknownValue) }
+    at += 1
+    data_type
+}
+
+priv fn take_cardinality(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Cardinality fails { Error } {
+    let parsed = bloodpbi.model.Cardinality.from_name(take_plain_value(document, at, entry)?)
+    let .Some(cardinality) = parsed else { fail line_error(document, at, .UnknownValue) }
+    at += 1
+    cardinality
+}

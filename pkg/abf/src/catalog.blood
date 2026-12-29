@@ -1,0 +1,250 @@
+/// Lists the files of a backup and reads them one at a time, for backups larger than memory.
+namespace bloodpbi.abf
+
+/// The largest decompressed backup that is opened in parts by default: 64 GiB.
+pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 68_719_476_736
+
+/// How much of a backup is decoded and held.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The size of the whole decompressed backup.
+    pub max_image_bytes: u64 = DEFAULT_MAX_IMAGE_BYTES
+    /// The size of one loaded entry, stored and decompressed, and of each manifest: 512 MiB.
+    pub max_entry_bytes: u64 = 536_870_912
+    /// The stored size of all entries that open_selected loads: 4 GiB.
+    pub max_loaded_bytes: u64 = 4_294_967_296
+    /// The bytes before the virtual directory that are read with it: 32 MiB. The backup log
+    /// usually lies there, which saves another pass.
+    pub tail_bytes: u64 = 33_554_432
+}
+
+/// The files of a backup and where their bytes lie, without the bytes. The entries keep the order
+/// of the backup log.
+pub struct Catalog {
+    pub compression: Compression
+    /// The size of the compressed stream, or 0 for a backup without compression.
+    pub compressed_bytes: u64
+    pub image_bytes: u64
+    pub object_name: str
+    pub has_compressed_entries: bool
+    pub entries: Vec<Entry>
+    priv max_entry_bytes: u64
+    priv index: bloodpbi.xpress9.StreamIndex
+    priv tail: LoadedPart = LoadedPart { offset: 0, bytes: [] }
+}
+
+/// Reads the entries of one backup. Entries in the order of their offsets decode each session of
+/// the stream once, and any other order starts a session again. The cursor holds no entry.
+pub struct CatalogCursor {
+    priv image: ImageReader
+}
+
+/// Lists the files of a DataModel part in memory. The bytes of the files are not checked.
+pub fn Catalog.open(bytes: [u8], limits: Limits) -> Catalog fails { Error, bloodpbi.xpress9.Error } {
+    Catalog.open_at(bytes.len(), limits, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+/// Lists the files of a DataModel part of part_bytes through read_at, which returns the count bytes
+/// at an offset of the part. The bytes of the files are not checked.
+pub fn Catalog.open_at(
+    part_bytes: u64,
+    limits: Limits,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Catalog fails { Error, bloodpbi.xpress9.Error, E } {
+    let opened = open_image(part_bytes, limits, false, read_at)?
+    opened.catalog.tail = move opened.tail
+    opened.catalog
+}
+
+/// A cursor in front of the first entry.
+pub fn Catalog.cursor(catalog: Catalog) -> CatalogCursor {
+    CatalogCursor { image: open_reader(catalog) }
+}
+
+/// The index of the entry with this path, ignoring ASCII case. A name without a slash also matches
+/// the last segment of a path.
+pub fn Catalog.find_entry(catalog: Catalog, path: str) -> Option<u64> {
+    find_path(catalog.entries, path)
+}
+
+/// Reads the content of the entry at an index of the catalog from a part in memory.
+pub fn CatalogCursor.read_entry(
+    mut cursor: CatalogCursor,
+    catalog: Catalog,
+    index: u64,
+    bytes: [u8],
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error } {
+    cursor.read_entry_at(catalog, index, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+/// Reads the content of the entry at an index of the catalog through read_at, decompressed when the
+/// backup compressed its entries. The catalog has to be the one the cursor came from.
+pub fn CatalogCursor.read_entry_at(
+    mut cursor: CatalogCursor,
+    catalog: Catalog,
+    index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error, E } {
+    if index >= catalog.entries.len() { fail Error { kind: .MissingEntry, at: 0 } }
+
+    let entry = catalog.entries[index]
+    require_entry_size(entry, catalog.max_entry_bytes)?
+    let stored: Vec<u8> = []
+    if entry.stored_bytes > 0 {
+        let range = stored_range(entry)
+        stored = if holds_range(catalog.tail, range) {
+            view_part(catalog.tail.bytes, catalog.tail.offset, range).to_vec()
+        } else {
+            read_image(mut cursor.image, range, read_at)?
+        }
+    }
+    if !catalog.has_compressed_entries { return stored }
+    decode_entry(stored, entry.size, entry.offset)?
+}
+
+/// Reads the content of the entry that find_entry finds, from a part in memory.
+pub fn CatalogCursor.read_path(
+    mut cursor: CatalogCursor,
+    catalog: Catalog,
+    path: str,
+    bytes: [u8],
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error } {
+    cursor.read_path_at(catalog, path, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+/// Reads the content of the entry that find_entry finds, through read_at.
+pub fn CatalogCursor.read_path_at(
+    mut cursor: CatalogCursor,
+    catalog: Catalog,
+    path: str,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error, E } {
+    let .Some(index) = catalog.find_entry(path) else { fail Error { kind: .MissingEntry, at: 0 } }
+    cursor.read_entry_at(catalog, index, read_at)?
+}
+
+/// Reads ranges of the decompressed backup. The stream stays unused for one without compression.
+priv struct ImageReader {
+    is_plain: bool
+    stream: bloodpbi.xpress9.StreamCursor
+}
+
+priv fn open_reader(catalog: Catalog) -> ImageReader {
+    ImageReader {
+        is_plain: catalog.compression is .None
+        stream: bloodpbi.xpress9.StreamCursor.new(catalog.index.clone())
+    }
+}
+
+/// Reads one range that lies inside the backup.
+priv fn read_image(
+    mut image: ImageReader,
+    range: bloodpbi.xpress9.ByteRange,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error, E } {
+    if !image.is_plain { return image.stream.read_at(range, read_at)? }
+    read_exactly(range.offset, range.size, read_at)?
+}
+
+/// Calls read_at and refuses an answer of another length.
+priv fn read_exactly(
+    at: u64,
+    count: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    let bytes = read_at(at, count)?
+    if bytes.len() != count { fail Error { kind: .Truncated, at } }
+    bytes
+}
+
+/// A catalog, the reader that opened it, and the last bytes the reader gave.
+priv struct OpenedImage {
+    catalog: Catalog
+    image: ImageReader
+    tail: LoadedPart
+}
+
+/// Reads the header, the directory and the log. The rest of a compressed stream is decoded only
+/// when it has to be checked.
+priv fn open_image(
+    part_bytes: u64,
+    limits: Limits,
+    is_checked: bool,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> OpenedImage fails { Error, bloodpbi.xpress9.Error, E } {
+    let head = read_exactly(0, std.num.min(part_bytes, bloodpbi.xpress9.BANNER_BYTES), read_at)?
+    let .Some(compression) = detect_compression(head) else { fail Error { kind: .UnknownFormat, at: 0 } }
+
+    let catalog = Catalog {
+        compression
+        compressed_bytes: 0
+        image_bytes: part_bytes
+        object_name: ""
+        has_compressed_entries: false
+        entries: []
+        max_entry_bytes: limits.max_entry_bytes
+        index: bloodpbi.xpress9.StreamIndex { kind: .SingleThreaded, stream_bytes: 0 }
+    }
+    if compression is .None {
+        if part_bytes > limits.max_image_bytes { fail Error { kind: .TooLarge, at: 0 } }
+    } else {
+        catalog.index = bloodpbi.xpress9.StreamIndex.open_at(part_bytes, limits.max_image_bytes, read_at)?
+        catalog.compressed_bytes = part_bytes
+        catalog.image_bytes = catalog.index.output_bytes
+    }
+
+    let image = open_reader(catalog)
+    let page = read_image(mut image, bloodpbi.xpress9.ByteRange { offset: 0, size: std.num.min(HEADER_END, catalog.image_bytes) }, read_at)?
+    let header = read_header(page, catalog.image_bytes)?
+    require_size(header.directory, limits.max_entry_bytes)?
+
+    let tail_range = tail_range(catalog, header.directory, limits.tail_bytes)
+    let is_read_whole = is_checked && !image.is_plain
+    let tail_part = LoadedPart {
+        offset: tail_range.offset
+        bytes: if is_read_whole { image.stream.check_at(tail_range, read_at)? } else { read_image(mut image, tail_range, read_at)? }
+    }
+    let directory = read_directory(view_part(tail_part.bytes, tail_part.offset, header.directory), header, catalog.image_bytes)?
+    let log_part = locate_log(header, directory)?
+    require_size(log_part, limits.max_entry_bytes)?
+    let log = if holds_range(tail_part, log_part) {
+        read_log(view_part(tail_part.bytes, tail_part.offset, log_part), log_part.offset)?
+    } else {
+        read_log(read_image(mut image, log_part, read_at)?, log_part.offset)?
+    }
+
+    catalog.object_name = log.object_name.clone()
+    catalog.has_compressed_entries = header.has_compressed_entries
+    catalog.entries = match_entries(header, directory, log)?
+    OpenedImage { catalog, image, tail: tail_part }
+}
+
+/// The directory and up to tail_bytes before it that its session decodes anyway. Without
+/// compression the bytes before it cost a read of their own, so they are left out.
+priv fn tail_range(
+    catalog: Catalog,
+    directory: bloodpbi.xpress9.ByteRange,
+    tail_bytes: u64,
+) -> bloodpbi.xpress9.ByteRange {
+    let .Some(session) = catalog.index.find_session(directory.offset) else { return directory }
+
+    let offset = std.num.max(directory.offset.saturating_sub(tail_bytes), catalog.index.sessions[session].output.offset)
+    bloodpbi.xpress9.ByteRange { offset, size: directory.offset - offset + directory.size }
+}
+
+priv fn require_size(part: bloodpbi.xpress9.ByteRange, max_bytes: u64) fails { Error } {
+    if part.size > max_bytes { fail Error { kind: .TooLarge, at: part.offset } }
+}
+
+priv fn require_entry_size(entry: Entry, max_bytes: u64) fails { Error } {
+    if std.num.max(entry.stored_bytes, entry.size) > max_bytes { fail Error { kind: .TooLarge, at: entry.offset } }
+}
+
+priv fn find_path(entries: Vec<Entry>, path: str) -> Option<u64> {
+    let exact = entries.find_index { entry => bloodpbi.model.eq_ignore_ascii_case(entry.path, path) }
+    if exact.is_some() || path.contains("/") { return exact }
+
+    entries.find_index { entry =>
+        bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(entry.path), path)
+    }
+}

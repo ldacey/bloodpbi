@@ -1,0 +1,413 @@
+/// Tests for Power BI Dataflow model.json documents, Fabric Dataflow Gen2 folders and M sections.
+namespace bloodpbi.dataflow
+
+priv const MODEL_JSON: str = """
+    {
+      "name": "RetailDataflow",
+      "description": "Curated retail entities",
+      "version": "1.0",
+      "culture": "en-US",
+      "pbi:mashup": {
+        "fastCombine": true,
+        "allowNativeQueries": true,
+        "queriesMetadata": {
+          "Sales": {
+            "queryId": "10000000-0000-0000-0000-000000000001",
+            "queryName": "Sales",
+            "queryGroupId": "BBBBBBBB-1111-2222-3333-444444444444",
+            "loadEnabled": true,
+            "resultTypeName": "Table"
+          },
+          "StagingRaw": {
+            "queryId": "10000000-0000-0000-0000-000000000002",
+            "queryName": "StagingRaw",
+            "description": "Unloaded staging step",
+            "isHidden": true,
+            "loadEnabled": false,
+            "queryGroupId": "99999999-9999-9999-9999-999999999999",
+            "resultType": "Record"
+          },
+          "HiddenLookup": {
+            "isHidden": true
+          },
+          "IgnoredNull": null
+        },
+        "queryGroups": [
+          {
+            "id": "aaaaaaaa-1111-2222-3333-444444444444",
+            "name": "Transform",
+            "parentId": null
+          },
+          {
+            "id": "bbbbbbbb-1111-2222-3333-444444444444",
+            "name": "Facts",
+            "parentId": "AAAAAAAA-1111-2222-3333-444444444444"
+          }
+        ],
+        "document": "section Section1;\\r\\n[Description = \\"Section note\\"]\\r\\nshared Sales = let Source = StagingRaw in Source;\\r\\nshared StagingRaw = [OrderKey = 1];\\r\\nshared HiddenLookup = 42;\\r\\n"
+      },
+      "entities": [
+        {
+          "$$type": "LocalEntity",
+          "name": "Sales",
+          "description": "Completed orders",
+          "attributes": [
+            { "name": "OrderKey", "dataType": "int64", "description": "Primary key" },
+            { "name": "OrderTimestamp", "dataType": "dateTimeOffset" },
+            { "name": "OrderDate", "dataType": "date" },
+            { "name": "OrderTime", "dataType": "time" },
+            { "name": "NetAmount", "dataType": "decimal" },
+            { "name": "UnitCost", "dataType": "currency" },
+            { "name": "TaxRate", "dataType": "double" },
+            { "name": "DiscountFactor", "dataType": "float" },
+            { "name": "Quantity", "dataType": "int32" },
+            { "name": "LineNumber", "dataType": "int16" },
+            { "name": "ChannelCode", "dataType": "byte" },
+            { "name": "IsReturn", "dataType": "boolean" },
+            { "name": "TrackingGuid", "dataType": "guid" },
+            { "name": "PayloadJson", "dataType": "json" },
+            { "name": "FlagChar", "dataType": "char" },
+            { "name": "CustomerName", "dataType": "string" },
+            { "name": "RawBlob", "dataType": "binary" },
+            { "name": "Mystery", "dataType": "unclassified" },
+            { "name": "Untyped" }
+          ],
+          "partitions": [
+            { "name": "Part2026", "location": "https://storage.example.com/Sales/Part2026.csv" },
+            { "location": "https://storage.example.com/Sales/Snapshot.csv" }
+          ]
+        },
+        {
+          "$$type": "ReferenceEntity",
+          "name": "Region",
+          "description": "Upstream region entity",
+          "source": "DimRegion",
+          "modelId": "upstream-model-guid",
+          "attributes": [
+            { "name": "RegionKey", "dataType": "int64" },
+            { "name": "Country", "dataType": "string" }
+          ]
+        },
+        {
+          "$$type": "cdm:ReferenceEntity",
+          "name": "HiddenLookup",
+          "source": { "entityName": "SharedLookup", "modelId": "nested-model-guid" },
+          "attributes": [{ "name": "Key", "dataType": "string" }]
+        }
+      ],
+      "relationships": [
+        {
+          "$$type": "SingleKeyRelationship",
+          "name": "Sales_Region",
+          "fromAttribute": { "entityName": "Sales", "attributeName": "OrderKey" },
+          "toAttribute": { "entityName": "Region", "attributeName": "RegionKey" }
+        },
+        {
+          "fromAttribute": { "entityName": "Sales", "attributeName": "CustomerName" },
+          "toAttribute": { "entityName": "HiddenLookup", "attributeName": "Key" }
+        }
+      ]
+    }
+    """
+
+priv const GEN2_MASHUP: str = """
+    [StagingDefinition = [Kind = "FastCopy"]]
+    section Section1;
+    shared #"New Users" = let
+        Source = Csv.Document("active.csv")
+    in
+        Source;
+    shared HelperFn = (value as number) => value + 1;
+    """
+
+priv const GEN2_METADATA: str = """
+    {
+      "formatVersion": "202502",
+      "name": "ChurnIngestion",
+      "fastCombine": false,
+      "queriesMetadata": {
+        "New Users": {
+          "queryId": "20000000-0000-0000-0000-000000000001",
+          "queryName": "New Users",
+          "loadEnabled": true,
+          "queryGroupId": "g-1"
+        },
+        "HelperFn": {
+          "queryId": "20000000-0000-0000-0000-000000000002",
+          "loadEnabled": false
+        }
+      },
+      "queryGroups": [
+        { "id": "g-1", "name": "Curated" }
+      ]
+    }
+    """
+
+priv fn failure_of(text: str) -> Option<Error> {
+    (try parse_bytes(text)).err()
+}
+
+priv fn text_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+test "reads entities, attributes, partitions, relationships and mashup from model.json" {
+    let decoded = parse_bytes(MODEL_JSON)?
+    let .Some(model) = decoded.semantic_model else { return assert false }
+    let .Some(mashup) = decoded.mashup else { return assert false }
+
+    assert model.name == "RetailDataflow"
+    assert model.description == "Curated retail entities"
+    assert model.culture == "en-US"
+    assert model.default_mode is .Import
+    assert model.tables.len() == 3
+
+    let sales = model.tables[0].clone()
+    assert sales.name == "Sales"
+    assert sales.description == "Completed orders"
+    assert !sales.is_hidden
+    assert [column.data_type for column in sales.columns] == [
+        .Int64, .DateTime, .DateTime, .DateTime, .Decimal, .Decimal, .Double, .Double,
+        .Int64, .Int64, .Int64, .Boolean, .String, .String, .String, .String, .Binary, .Unknown, .Unknown,
+    ]
+    assert sales.columns[0].description == "Primary key"
+    assert sales.partitions == [
+        bloodpbi.model.Partition {
+            name: "Part2026"
+            kind: .Entity
+            mode: .Import
+            data_source: "https://storage.example.com/Sales/Part2026.csv"
+            entity_name: "Sales"
+        },
+        bloodpbi.model.Partition {
+            name: "Sales_1"
+            kind: .Entity
+            mode: .Import
+            data_source: "https://storage.example.com/Sales/Snapshot.csv"
+            entity_name: "Sales"
+        },
+    ]
+
+    let region_table = model.tables[1].clone()
+    assert region_table.partitions == [bloodpbi.model.Partition {
+        name: "Region"
+        kind: .Entity
+        mode: .Import
+        data_source: "upstream-model-guid"
+        entity_name: "DimRegion"
+    }]
+
+    let hidden_lookup = model.tables[2].clone()
+    assert hidden_lookup.is_hidden
+    assert hidden_lookup.partitions == [bloodpbi.model.Partition {
+        name: "HiddenLookup"
+        kind: .Entity
+        mode: .Import
+        data_source: "nested-model-guid"
+        entity_name: "SharedLookup"
+    }]
+
+    assert model.relationships == [
+        bloodpbi.model.Relationship {
+            name: "Sales_Region"
+            from_table: "Sales"
+            from_column: "OrderKey"
+            to_table: "Region"
+            to_column: "RegionKey"
+        },
+        bloodpbi.model.Relationship {
+            name: ""
+            from_table: "Sales"
+            from_column: "CustomerName"
+            to_table: "HiddenLookup"
+            to_column: "Key"
+        },
+    ]
+
+    assert !mashup.is_firewall_enabled
+    assert mashup.queries == [
+        bloodpbi.model.MashupQuery {
+            name: "Sales"
+            expression: "let Source = StagingRaw in Source"
+            description: "Section note"
+            query_group: "Transform\\Facts"
+            result_type: "Table"
+            is_load_enabled: true
+        },
+        bloodpbi.model.MashupQuery {
+            name: "StagingRaw"
+            expression: "[OrderKey = 1]"
+            description: "Unloaded staging step"
+            query_group: "99999999-9999-9999-9999-999999999999"
+            result_type: "Record"
+            is_load_enabled: false
+        },
+        bloodpbi.model.MashupQuery {
+            name: "HiddenLookup"
+            expression: "42"
+            is_load_enabled: true
+        },
+    ]
+}
+
+test "UTF-8 and UTF-16LE encodings with or without byte order marks read alike" {
+    let expected = parse_bytes(MODEL_JSON)?
+    assert parse_bytes("\u{FEFF}$MODEL_JSON")? == expected
+    assert parse_bytes(bloodpbi.model.encode_utf16le(MODEL_JSON))? == expected
+    assert parse_bytes(bloodpbi.model.encode_utf16le("\u{FEFF}$MODEL_JSON"))? == expected
+}
+
+test "mashup-only and schema-only model.json documents populate only the parts present" {
+    let mashup_only = parse_bytes(r#"{"name":"Staging","pbi:mashup":{"document":"section Section1; shared One = 1;"}}"#)?
+    assert mashup_only.semantic_model.is_none()
+    let .Some(package) = mashup_only.mashup else { return assert false }
+    assert package.is_firewall_enabled
+    assert package.queries.len() == 1
+
+    let blank_document = parse_bytes(r#"{"pbi:mashup":{"document":"   "}}"#)?
+    assert blank_document.semantic_model.is_none()
+    assert (blank_document.mashup ?? bloodpbi.model.MashupPackage {}).queries.is_empty()
+
+    let schema_only = parse_bytes(r#"{"version":"1.0","entities":[{"name":"Customer","isHidden":false,"attributes":[{"name":"Id","dataType":"int64"}]}]}"#)?
+    assert schema_only.mashup.is_none()
+    let .Some(model) = schema_only.semantic_model else { return assert false }
+    assert model.tables.len() == 1
+    assert model.tables[0].name == "Customer"
+}
+
+test "standalone M section documents decode with or without section attributes" {
+    let annotated = parse_bytes(GEN2_MASHUP)?
+    assert annotated.semantic_model.is_none()
+    let .Some(package) = annotated.mashup else { return assert false }
+    assert [query.name.clone() for query in package.queries] == ["New Users", "HelperFn"]
+
+    let commented = parse_bytes("// header\nsection Section1;\nshared Value = 7;")?
+    assert (commented.mashup ?? bloodpbi.model.MashupPackage {}).queries.len() == 1
+}
+
+test "Fabric Dataflow Gen2 folders combine mashup.pq, queryMetadata.json and .platform" {
+    let files = [
+        text_file("Churn.Dataflow/.platform", r#"{"metadata":{"type":"Dataflow","displayName":"Churn"}}"#),
+        text_file("Churn.Dataflow/mashup.pq", GEN2_MASHUP),
+        text_file("Churn.Dataflow/queryMetadata.json", GEN2_METADATA),
+    ]
+    let decoded = parse_files("Churn.Dataflow", files)?
+    assert decoded.semantic_model.is_none()
+    let .Some(package) = decoded.mashup else { return assert false }
+    assert package.is_firewall_enabled
+    assert package.queries.len() == 2
+    assert package.queries[0].name == "New Users"
+    assert package.queries[0].query_group == "Curated"
+    assert package.queries[0].is_load_enabled
+    assert package.queries[1].name == "HelperFn"
+    assert !package.queries[1].is_load_enabled
+
+    let custom_script = parse_files("", [text_file("queries.pq", "section Section1; shared One = 1;")])?
+    assert (custom_script.mashup ?? bloodpbi.model.MashupPackage {}).queries.len() == 1
+
+    let cdm_folder = parse_files("Retail", [text_file("Retail/model.json", MODEL_JSON)])?
+    assert cdm_folder == parse_bytes(MODEL_JSON)?
+}
+
+test "is_dataflow_json distinguishes dataflow roots from unrelated JSON" {
+    assert is_dataflow_json(std.json.Doc.parse(MODEL_JSON)?.root())
+    assert is_dataflow_json(std.json.Doc.parse(r#"{"version":"1.0","entities":[]}"#)?.root())
+    assert is_dataflow_json(std.json.Doc.parse(r#"{"entities":[{"name":"Sales","attributes":[]}]}"#)?.root())
+    assert !is_dataflow_json(std.json.Doc.parse("{}")?.root())
+    assert !is_dataflow_json(std.json.Doc.parse("[]")?.root())
+    assert !is_dataflow_json(std.json.Doc.parse(r#"{"entities":[1]}"#)?.root())
+    assert !is_dataflow_json(std.json.Doc.parse(r#"{"entities":[{}]}"#)?.root())
+    assert is_section_document(GEN2_MASHUP)
+    assert !is_section_document("hello")
+}
+
+test "invalid documents and missing parts fail with typed errors" {
+    assert (try parse_bytes(b"\xFF\xFE{")).err() == .Some(Error { kind: .InvalidText, at: 3 })
+    assert failure_of("{") is .Some(Error { kind: .InvalidJson, .. })
+    assert failure_of("123 x") is .Some(Error { kind: .InvalidJson, .. })
+    assert failure_of("{\"entities\": ${std.text.repeat("[", 5000)}") is .Some(Error { kind: .InvalidJson, .. })
+    assert failure_of("") == .Some(Error { kind: .MissingDataflow })
+    assert failure_of("   ") == .Some(Error { kind: .MissingDataflow })
+    assert failure_of("{}") == .Some(Error { kind: .MissingDataflow })
+    assert failure_of(r#"{"name":"OnlyName"}"#) == .Some(Error { kind: .MissingDataflow })
+    assert failure_of("[]") == .Some(Error { kind: .WrongType })
+    assert failure_of("123") == .Some(Error { kind: .WrongType })
+    assert failure_of("true") == .Some(Error { kind: .WrongType })
+    assert failure_of("section Section1; shared Broken =") is .Some(Error { kind: .InvalidSection, .. })
+    assert failure_of(r#"{"pbi:mashup":{"document":"section Section1; shared Broken ="}}"#)
+        is .Some(Error { kind: .InvalidSection, path: "pbi:mashup.document", .. })
+
+    let missing_script = try parse_files("Broken.Dataflow", [text_file("Broken.Dataflow/queryMetadata.json", "{}")])
+    assert missing_script.err() == .Some(Error { kind: .MissingPart, path: "Broken.Dataflow/mashup.pq" })
+
+    let bad_platform = try parse_files("Bad.Dataflow", [
+        text_file("Bad.Dataflow/mashup.pq", "section Section1;"),
+        text_file("Bad.Dataflow/.platform", "[]"),
+    ])
+    assert bad_platform.err() == .Some(Error { kind: .WrongType, path: "Bad.Dataflow/.platform#" })
+}
+
+test "wrong property types, missing values and unknown enumerations name their JSON path" {
+    assert failure_of(r#"{"pbi:mashup":[]}"#) == .Some(Error { kind: .WrongType, path: "pbi:mashup" })
+    assert failure_of(r#"{"pbi:mashup":{"fastCombine":"yes"}}"#)
+        == .Some(Error { kind: .WrongType, path: "pbi:mashup.fastCombine" })
+    assert failure_of(r#"{"pbi:mashup":{"queriesMetadata":{"Sales":1}}}"#)
+        == .Some(Error { kind: .WrongType, path: "pbi:mashup.queriesMetadata.Sales" })
+    assert failure_of(r#"{"pbi:mashup":{"queryGroups":[{}]}} "#)
+        == .Some(Error { kind: .MissingValue, path: "pbi:mashup.queryGroups[0].id" })
+    assert failure_of(r#"{"entities":{}}"#) == .Some(Error { kind: .WrongType, path: "entities" })
+    assert failure_of(r#"{"entities":[{}]}"#) == .Some(Error { kind: .MissingValue, path: "entities[0].name" })
+    assert failure_of(r#"{"entities":[{"name":""}]}"#) == .Some(Error { kind: .MissingValue, path: "entities[0].name" })
+    assert failure_of(r#"{"entities":[{"$type":"CustomEntity","name":"Sales"}]}"#)
+        == .Some(Error { kind: .UnknownValue, path: "entities[0].$$type" })
+    assert failure_of(r#"{"entities":[{"$type":"ReferenceEntity","name":"Sales","source":1}]}"#)
+        == .Some(Error { kind: .WrongType, path: "entities[0].source" })
+    assert failure_of(r#"{"entities":[{"name":"Sales","attributes":[{"name":"A","dataType":"bogus"}]}]}"#)
+        == .Some(Error { kind: .UnknownValue, path: "entities[0].attributes[0].dataType" })
+    assert failure_of(r#"{"entities":[],"relationships":[{"$type":"ManyKey","fromAttribute":{"entityName":"A","attributeName":"B"},"toAttribute":{"entityName":"C","attributeName":"D"}}]}"#)
+        == .Some(Error { kind: .UnknownValue, path: "relationships[0].$$type" })
+    assert failure_of(r#"{"entities":[],"relationships":[{"toAttribute":{"entityName":"C","attributeName":"D"}}]}"#)
+        == .Some(Error { kind: .MissingValue, path: "relationships[0].fromAttribute" })
+}
+
+test "truncated or altered dataflow inputs never trap" {
+    for sample in [MODEL_JSON, GEN2_MASHUP] {
+        let bytes = std.bytes.of_str(sample)
+        for length in 0..bytes.len() {
+            let _ = try parse_bytes(bytes[..length])
+        }
+        let refused: u64 = 0
+        for position in 0..bytes.len() {
+            let altered = bytes.clone()
+            altered[position] ^= 0x5A
+            if (try parse_bytes(altered)).is_err() { refused += 1 }
+        }
+        assert refused > 0
+    }
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64, limit: u64) -> u64 {
+    state = state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (state >> 32) % limit
+}
+
+test "arbitrary dataflow text parses or fails with a typed error" (seed: u64) {
+    let state = seed.wrapping_mul(104_729).wrapping_add(11)
+    let pieces = [
+        "{", "}", "[", "]", ":", ",", "=", ";", "\"", "\n", " ", "//", "/*", "*/",
+        "\"entities\"", "\"pbi:mashup\"", "\"document\"", "\"queriesMetadata\"", "\"queryGroups\"",
+        "\"$$type\"", "\"LocalEntity\"", "\"ReferenceEntity\"", "\"attributes\"", "\"dataType\"",
+        "\"int64\"", "\"string\"", "\"relationships\"", "\"fromAttribute\"", "\"toAttribute\"",
+        "section", "Section1", "shared", "Sales", "#\"New Users\"", "true", "false", "null", "1",
+    ]
+    let refused: u64 = 0
+    for _ in 0..250 {
+        let text = ""
+        for _ in 0..24 {
+            text.push(pieces[next_random(mut state, pieces.len())])
+        }
+        if failure_of(text) is .Some(_) { refused += 1 }
+    }
+    assert refused > 0
+}

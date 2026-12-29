@@ -1,0 +1,82 @@
+/// Opens a backup with only some of its entries in memory.
+namespace bloodpbi.abf
+
+/// Opens a DataModel part in memory and loads the entries that is_selected accepts. The whole
+/// compressed stream is checked, but the other entries are never held. Reading one of them fails
+/// with NotLoaded.
+pub fn open_selected(
+    bytes: [u8],
+    limits: Limits,
+    is_selected: (Entry) -> bool,
+) -> Backup fails { Error, bloodpbi.xpress9.Error } {
+    let opened = open_image(bytes.len(), limits, true, { at, count => bytes[at..at + count].to_vec() })?
+    let ranges = select_ranges(opened.catalog.entries, limits, is_selected)?
+    load_selected(move opened, ranges, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+/// Opens a DataModel part of part_bytes through read_at, which returns the count bytes at an offset
+/// of the part, and loads the entries that is_selected accepts. Only the sessions that hold the
+/// manifests and those entries are decoded, so damage elsewhere stays unseen.
+pub fn open_selected_at(
+    part_bytes: u64,
+    limits: Limits,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+    is_selected: (Entry) -> bool,
+) -> Backup fails { Error, bloodpbi.xpress9.Error, E } {
+    let opened = open_image(part_bytes, limits, false, read_at)?
+    let ranges = select_ranges(opened.catalog.entries, limits, is_selected)?
+    load_selected(move opened, ranges, read_at)?
+}
+
+/// The stored ranges of the selected entries in offset order. Entries can share a range, and the
+/// ranges of empty entries are left out.
+priv fn select_ranges(
+    entries: Vec<Entry>,
+    limits: Limits,
+    is_selected: (Entry) -> bool,
+) -> Vec<bloodpbi.xpress9.ByteRange> fails { Error } {
+    let ranges: Vec<bloodpbi.xpress9.ByteRange> = []
+    for entry in entries {
+        if !is_selected(entry) { continue }
+        require_entry_size(entry, limits.max_entry_bytes)?
+        if entry.stored_bytes > 0 { ranges.push(stored_range(entry)) }
+    }
+    ranges.sort_by { left, right => left.offset.cmp(right.offset) }
+    ranges.dedup()
+
+    let loaded_bytes: u64 = 0
+    for range in ranges {
+        if range.size > limits.max_loaded_bytes - loaded_bytes { fail Error { kind: .TooLarge, at: range.offset } }
+        loaded_bytes += range.size
+    }
+    ranges
+}
+
+/// Reads the ranges, from the tail where it holds them. The tail is dropped before the rest is read.
+priv fn load_selected(
+    move opened: OpenedImage,
+    ranges: Vec<bloodpbi.xpress9.ByteRange>,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Backup fails { Error, bloodpbi.xpress9.Error, E } {
+    let parts: Vec<LoadedPart> = Vec.with_capacity(ranges.len())
+    for range in ranges {
+        let is_held = holds_range(opened.tail, range)
+        let bytes = if is_held { view_part(opened.tail.bytes, opened.tail.offset, range).to_vec() } else { [] }
+        parts.push(LoadedPart { offset: range.offset, bytes })
+    }
+    opened.tail.bytes = []
+    for index in 0..ranges.len() {
+        if parts[index].bytes.is_empty() { parts[index].bytes = read_image(mut opened.image, ranges[index], read_at)? }
+    }
+
+    Backup {
+        compression: opened.catalog.compression
+        compressed_bytes: opened.catalog.compressed_bytes
+        object_name: std.mem.take(mut opened.catalog.object_name)
+        has_compressed_entries: opened.catalog.has_compressed_entries
+        entries: std.mem.take(mut opened.catalog.entries)
+        max_entry_bytes: opened.catalog.max_entry_bytes
+        image_bytes: opened.catalog.image_bytes
+        parts
+    }
+}

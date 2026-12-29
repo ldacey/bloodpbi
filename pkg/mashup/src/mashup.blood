@@ -1,0 +1,115 @@
+/// Decodes DataMashup packages in the [MS-QDEFF] format.
+namespace bloodpbi.mashup
+
+/// Decodes a DataMashup part: the binary stream, or the DataMashup XML element that holds the
+/// stream as base64 text.
+pub fn decode(bytes: [u8]) -> bloodpbi.model.MashupPackage fails { Error } {
+    if is_wrapper(bytes) {
+        let stream = unwrap_base64(bytes)?
+        return decode_stream(stream)?
+    }
+    decode_stream(bytes)?
+}
+
+priv fn decode_stream(bytes: [u8]) -> bloodpbi.model.MashupPackage fails { Error } {
+    let at: u64 = 0
+    let version = take_u32(bytes, mut at, .Stream)?
+    if version != 0 { fail Error { kind: .UnsupportedVersion, part: .Stream } }
+
+    let package_parts = take_block(bytes, mut at, .Stream)?
+    let permissions = take_block(bytes, mut at, .Stream)?
+    let metadata = take_block(bytes, mut at, .Stream)?
+    if at < bytes.len() { let _ = take_block(bytes, mut at, .Stream)? }
+    if at != bytes.len() { fail Error { kind: .TrailingData, part: .Stream, at } }
+
+    let section_document = read_section_document(package_parts)?
+    let queries = parse_section_m(section_document)?
+    let package = bloodpbi.model.MashupPackage { version, section_document, queries }
+    read_permissions(permissions, mut package)?
+    read_metadata(metadata, mut package)?
+    package
+}
+
+priv fn is_wrapper(bytes: [u8]) -> bool {
+    if bytes.starts_with(b"\xEF\xBB\xBF") || bytes.starts_with(b"\xFF\xFE") { return true }
+    for byte in bytes {
+        if !std.bytes.is_space(byte) { return byte == '<' }
+    }
+    false
+}
+
+priv fn unwrap_base64(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let text = decode_part_text(bytes, .Wrapper)?
+    let reader = open_xml(text, .Wrapper)
+    let encoded = std.bytes.Bytes.new()
+    let has_root = false
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if has_root || !token.named(buffer, "DataMashup") {
+                    fail Error { kind: .InvalidXml, part: .Wrapper, at: token.start }
+                }
+                has_root = true
+            }
+            .Text | .Cdata => {
+                for byte in token.content(buffer) {
+                    if !std.bytes.is_space(byte) { encoded.push_byte(byte) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_root { fail Error { kind: .InvalidXml, part: .Wrapper } }
+
+    std.enc.base64_decode_vec(encoded, .Standard) catch {
+        std.Malformed { at } => fail Error { kind: .InvalidBase64, part: .Wrapper, at }
+    }
+}
+
+priv fn read_section_document(package_parts: [u8]) -> str fails { Error } {
+    let archive = zip.Archive.from_bytes(package_parts) catch {
+        _ => fail Error { kind: .InvalidArchive, part: .PackageParts }
+    }
+    let .Some(index) = find_section_entry(archive) else {
+        fail Error { kind: .MissingSection, part: .PackageParts }
+    }
+    let bytes = archive.bytes_at(index, zip.Options.default()) catch {
+        _ => fail Error { kind: .InvalidArchive, part: .PackageParts }
+    }
+    decode_part_text(bytes, .Section)?
+}
+
+priv fn find_section_entry(archive: zip.Archive) -> Option<u64> {
+    archive.entries().find_index { entry =>
+        let path = bloodpbi.model.normalize_slash_path(entry.path)
+        bloodpbi.model.eq_ignore_ascii_case(path, "Formulas/Section1.m")
+            || bloodpbi.model.eq_ignore_ascii_case(path, "/Formulas/Section1.m")
+    }
+}
+
+/// Decodes the text of one part and names the part in the failure.
+priv fn decode_part_text(bytes: [u8], part: Error.Part) -> str fails { Error } {
+    bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail Error { kind: .InvalidText, part, at }
+    }
+}
+
+/// Reads a little-endian u32 and moves past it.
+priv fn take_u32(bytes: [u8], mut at: u64, part: Error.Part) -> u32 fails { Error } {
+    let value = bloodpbi.model.read_u32_le(bytes, at) catch {
+        bloodpbi.model.DecodeError { .. } => fail Error { kind: .Truncated, part, at }
+    }
+    at += 4
+    value
+}
+
+/// Reads a block that follows its own u32 length and moves past it.
+priv fn take_block(bytes: [u8], mut at: u64, part: Error.Part) -> [u8] from { bytes } fails { Error } {
+    let length = take_u32(bytes, mut at, part)?.to_u64()
+    if length > bytes.len() - at { fail Error { kind: .Truncated, part, at } }
+
+    let start = at
+    at += length
+    bytes[start..at]
+}

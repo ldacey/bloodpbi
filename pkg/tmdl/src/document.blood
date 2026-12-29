@@ -1,0 +1,394 @@
+/// Splits TMDL files into indented lines and reads entries, properties and expressions.
+namespace bloodpbi.tmdl
+
+/// The spaces that make one level when a file indents with spaces but no line shows the width.
+priv const DEFAULT_INDENT_WIDTH: u64 = 4
+
+/// One line without its line ending. The start is the offset of the text after the indentation. A
+/// comment line starts with exactly two slashes; inside an expression it is part of the text.
+priv struct Line {
+    text: str
+    level: u64
+    start: u64
+    is_aligned: bool
+    is_blank: bool
+    is_comment: bool
+}
+
+/// One file as lines. The indent width counts the spaces in one level; a tab is always one level.
+priv struct Document {
+    path: str
+    lines: Vec<Line>
+    indent_width: u64
+}
+
+/// One object header or property line, with the description lines above it. The key is lowercase.
+priv struct Entry {
+    key: str
+    rest: str
+    description: str
+}
+
+/// The name of an object header and the text after its equals sign.
+priv struct Header {
+    name: str
+    default_text: Option<str>
+}
+
+priv fn read_document(file: bloodpbi.model.VirtualFile) -> Document fails { Error } {
+    let text = bloodpbi.model.decode_text_auto(file.bytes) catch {
+        bloodpbi.model.DecodeError { .. } => fail Error { kind: .InvalidText, path: file.path.clone() }
+    }
+    let has_crlf = has_only_crlf(text)
+    let raw_lines = text.split("\n")
+    let indent_width = find_indent_width(raw_lines)
+    let lines: Vec<Line> = Vec.with_capacity(raw_lines.len())
+    for raw_line in raw_lines {
+        let end = if has_crlf && raw_line.ends_with("\r") { raw_line.len() - 1 } else { raw_line.len() }
+        let line_text = raw_line[..end].clone()
+        lines.push(measure_line(line_text, indent_width))
+    }
+    Document { path: file.path.clone(), lines, indent_width }
+}
+
+/// Whether every line feed follows a carriage return. A file with one bare line feed keeps its
+/// carriage returns as text.
+priv fn has_only_crlf(text: str) -> bool {
+    let has_line = false
+    for index in 0..text.len() {
+        if text.byte(index) == '\n' {
+            if index == 0 || text.byte(index - 1) != '\r' { return false }
+            has_line = true
+        }
+    }
+    has_line
+}
+
+priv fn find_indent_width(lines: [str]) -> u64 {
+    for line in lines {
+        let width = line.skip_bytes(0, { byte => byte == ' ' })
+        let is_text = width < line.len() && !is_blank_byte(line.byte(width))
+        if width > 0 && is_text && !starts_comment(line, width) { return width }
+    }
+    DEFAULT_INDENT_WIDTH
+}
+
+priv fn measure_line(text: str, indent_width: u64) -> Line {
+    let level: u64 = 0
+    let start: u64 = 0
+    let is_aligned = true
+    while start < text.len() && (text.byte(start) == ' ' || text.byte(start) == '\t') {
+        let width = level_width(text, start, indent_width)
+        if width == 0 {
+            is_aligned = false
+            start += 1
+        } else {
+            level += 1
+            start += width
+        }
+    }
+    Line {
+        text: text.clone()
+        level
+        start
+        is_aligned
+        is_blank: trim_blank(text[start..]).is_empty()
+        is_comment: starts_comment(text, start)
+    }
+}
+
+/// Whether a comment starts at an offset. Three slashes start a description.
+priv fn starts_comment(text: str, at: u64) -> bool {
+    text.matches_at(at, "//") && !text.matches_at(at, "///")
+}
+
+/// The bytes of the one indentation level at an offset, or 0 when no whole level starts there.
+priv fn level_width(text: str, at: u64, indent_width: u64) -> u64 {
+    if at < text.len() && text.byte(at) == '\t' { return 1 }
+    if indent_width > text.len() - at { return 0 }
+    for offset in at..at + indent_width {
+        if text.byte(offset) != ' ' { return 0 }
+    }
+    indent_width
+}
+
+/// A line without its first indentation levels.
+priv fn strip_levels(text: str, levels: u64, indent_width: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..levels {
+        let width = level_width(text, at, indent_width)
+        if width == 0 { break }
+        at += width
+    }
+    text[at..].clone()
+}
+
+priv fn line_error(document: Document, at: u64, kind: Error.Kind) -> Error {
+    Error { kind, path: document.path.clone(), line: at + 1 }
+}
+
+/// Moves past blank lines and comments to the next entry of a block at one level. The result is None
+/// at the end of the block, and at names the entry's line otherwise.
+priv fn next_entry(document: Document, mut at: u64, level: u64) -> Option<Entry> fails { Error } {
+    skip_filler_lines(document, mut at)
+    if at == document.lines.len() || document.lines[at].level < level { return .None }
+
+    let description = take_description(document, mut at, level)?
+    require_level(document, at, level)?
+    .Some(read_entry(document, at, description)?)
+}
+
+priv fn skip_blank_lines(document: Document, mut at: u64) {
+    while at < document.lines.len() && document.lines[at].is_blank {
+        at += 1
+    }
+}
+
+/// Moves past blank lines and comments, whatever their indentation.
+priv fn skip_filler_lines(document: Document, mut at: u64) {
+    while at < document.lines.len() && (document.lines[at].is_blank || document.lines[at].is_comment) {
+        at += 1
+    }
+}
+
+priv fn require_level(document: Document, at: u64, level: u64) fails { Error } {
+    if at == document.lines.len() || document.lines[at].is_blank {
+        fail line_error(document, at - 1, .InvalidSyntax)
+    }
+    let line: view Line = document.lines[at]
+    if line.level != level || !line.is_aligned { fail line_error(document, at, .InvalidIndent) }
+}
+
+/// Reads the /// lines above an object, which must follow without a blank line. Comments between
+/// these lines are left out.
+priv fn take_description(document: Document, mut at: u64, level: u64) -> str fails { Error } {
+    let description = ""
+    let is_first = true
+    while at < document.lines.len() {
+        let line: view Line = document.lines[at]
+        if line.is_comment {
+            at += 1
+            continue
+        }
+        if !line.text.matches_at(line.start, "///") { break }
+        require_level(document, at, level)?
+        let start = line.start + 3
+        if start < line.text.len() && line.text.byte(start) == ' ' { start += 1 }
+        if !is_first { description.push("\n") }
+        description.push(line.text[start..])
+        is_first = false
+        at += 1
+    }
+    description
+}
+
+priv fn read_entry(document: Document, at: u64, move description: str) -> Entry fails { Error } {
+    let line: view Line = document.lines[at]
+    let end = line.text.skip_bytes(line.start, { byte => std.text.is_ascii_alnum(byte) || byte == '_' })
+    let is_word = end > line.start && !std.text.is_ascii_digit(line.text.byte(line.start))
+    let is_delimited = end == line.text.len()
+        || is_blank_byte(line.text.byte(end))
+        || line.text.byte(end) == ':'
+        || line.text.byte(end) == '='
+    if !is_word || !is_delimited { fail line_error(document, at, .InvalidSyntax) }
+
+    let keyword = line.text[line.start..end].clone()
+    Entry { key: bloodpbi.model.to_ascii_lower(keyword), rest: trim_blank(line.text[end..]), description }
+}
+
+/// Moves past an entry with every line indented below it. A comment does not end the entry, and it
+/// opens no fence.
+priv fn skip_entry(document: Document, mut at: u64) fails { Error } {
+    let start = at
+    let level = document.lines[at].level
+    while at < document.lines.len() {
+        let line: view Line = document.lines[at]
+        if line.is_comment {
+            at += 1
+            continue
+        }
+        if at > start && !line.is_blank && line.level <= level { return }
+        if trailing_fence(line.text) is .Some(fence) {
+            at = find_closing_fence(document, at, fence)? + 1
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// The backtick fence that opens an expression at the end of a line.
+priv fn trailing_fence(text: str) -> Option<str> {
+    let trimmed = trim_blank(text)
+    let start = trimmed.rskip_bytes(trimmed.len(), { byte => byte == '`' })
+    let fence = trimmed[start..].clone()
+    if is_fence(fence) && trim_blank(trimmed[..start]).ends_with("=") { .Some(fence) } else { .None }
+}
+
+priv fn find_closing_fence(document: Document, opening: u64, fence: str) -> u64 fails { Error } {
+    for index in opening + 1..document.lines.len() {
+        let line: view Line = document.lines[index]
+        if trim_blank(line.text) == fence { return index }
+    }
+    fail line_error(document, opening, .UnterminatedExpression)
+}
+
+/// Reads the name of an object header and any text after its equals sign.
+priv fn read_header(document: Document, at: u64, entry: Entry) -> Header fails { Error } {
+    let offset: u64 = 0
+    let .Some(name) = take_name(entry.rest, mut offset, '=') else {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    let tail = trim_blank(entry.rest[offset..])
+    if tail.is_empty() { return Header { name, default_text: .None } }
+    if !tail.starts_with("=") { fail line_error(document, at, .InvalidSyntax) }
+    Header { name, default_text: .Some(trim_blank(tail[1..])) }
+}
+
+/// Reads an object header with its default expression and moves past both.
+priv fn take_expression_header(document: Document, mut at: u64, entry: Entry) -> (str, str) fails { Error } {
+    let header = read_header(document, at, entry)?
+    let .Some(head) = header.default_text else {
+        at += 1
+        return (header.name.clone(), "")
+    }
+    let expression = take_expression(document, mut at, head, false)?
+    (header.name.clone(), expression)
+}
+
+/// Reads the expression that follows an equals sign and moves past it. The head is the text on the
+/// line of the equals sign. Lines one level below an object are its properties, so only a property
+/// expression may start there.
+priv fn take_expression(document: Document, mut at: u64, head: str, is_property: bool) -> str fails { Error } {
+    if is_fence(head) { return take_fenced_expression(document, mut at, head)? }
+
+    let level = document.lines[at].level
+    at += 1
+    if !head.is_empty() { return head.clone() }
+
+    let lowest_level = if is_property { level + 1 } else { level + 2 }
+    let first = at
+    skip_blank_lines(document, mut first)
+    let end = first
+    let base = level + 2
+    for index in first..document.lines.len() {
+        let line: view Line = document.lines[index]
+        if !line.is_blank {
+            if line.level < lowest_level { break }
+            if line.level < base { base = line.level }
+            end = index + 1
+        }
+    }
+    if end == first { return "" }
+
+    let expression = ""
+    for index in first..end {
+        let line: view Line = document.lines[index]
+        if index > first { expression.push("\n") }
+        if !line.is_blank { expression.push(strip_levels(line.text, base, document.indent_width)) }
+    }
+    at = end
+    expression.trim_end()
+}
+
+/// Reads the lines between two backtick fences. The indentation of the closing fence is removed from
+/// every line.
+priv fn take_fenced_expression(document: Document, mut at: u64, fence: str) -> str fails { Error } {
+    let closing = find_closing_fence(document, at, fence)?
+    let closing_line: view Line = document.lines[closing]
+    let expression = ""
+    for index in at + 1..closing {
+        let line: view Line = document.lines[index]
+        let offset: u64 = 0
+        while offset < closing_line.start
+            && offset < line.text.len()
+            && line.text.byte(offset) == closing_line.text.byte(offset) {
+            offset += 1
+        }
+        if index > at + 1 { expression.push("\n") }
+        expression.push(line.text[offset..])
+    }
+    at = closing + 1
+    expression
+}
+
+/// Reads a text property and moves past it.
+priv fn take_text(document: Document, mut at: u64, entry: Entry) -> str fails { Error } {
+    if entry.rest.starts_with("=") { return take_property_expression(document, mut at, entry)? }
+    if !entry.rest.starts_with(":") { fail line_error(document, at, .InvalidSyntax) }
+    at += 1
+    unquote_text(trim_blank(entry.rest[1..]))
+}
+
+/// Reads a property whose value is an expression and moves past it.
+priv fn take_property_expression(document: Document, mut at: u64, entry: Entry) -> str fails { Error } {
+    if !entry.rest.starts_with("=") { fail line_error(document, at, .InvalidSyntax) }
+    take_expression(document, mut at, trim_blank(entry.rest[1..]), true)?
+}
+
+/// Reads a property that names another object and moves past it.
+priv fn take_reference(document: Document, mut at: u64, entry: Entry) -> str fails { Error } {
+    let value = take_plain_value(document, at, entry)?
+    if !value.starts_with("'") {
+        at += 1
+        return unquote_text(value)
+    }
+
+    let offset: u64 = 0
+    let name = take_quoted_name(value, mut offset) ?? ""
+    if offset != value.len() || value.len() < 2 || !value.ends_with("'") {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    at += 1
+    name
+}
+
+/// Reads a Table.Column property and moves past it.
+priv fn take_endpoint(document: Document, mut at: u64, entry: Entry) -> (str, str) fails { Error } {
+    let value = take_plain_value(document, at, entry)?
+    let offset: u64 = 0
+    let .Some(table) = take_name(value, mut offset, '.') else { fail line_error(document, at, .InvalidSyntax) }
+    if offset == value.len() || value.byte(offset) != '.' { fail line_error(document, at, .InvalidSyntax) }
+    offset += 1
+    let .Some(column) = take_name(value, mut offset, '=') else { fail line_error(document, at, .InvalidSyntax) }
+    if offset != value.len() { fail line_error(document, at, .InvalidSyntax) }
+    at += 1
+    (table, column)
+}
+
+/// Reads a boolean property and moves past it. A property without a value is true.
+priv fn take_flag(document: Document, mut at: u64, entry: Entry) -> bool fails { Error } {
+    if entry.rest.is_empty() {
+        at += 1
+        return true
+    }
+    let value = bloodpbi.model.to_ascii_lower(take_plain_value(document, at, entry)?)
+    if value != "true" && value != "false" { fail line_error(document, at, .UnknownValue) }
+    at += 1
+    value == "true"
+}
+
+priv fn take_u64(document: Document, mut at: u64, entry: Entry) -> u64 fails { Error } {
+    let value = std.num.parse_u64(take_plain_value(document, at, entry)?) catch {
+        std.Malformed { .. } => fail line_error(document, at, .UnknownValue)
+        std.Overflow { .. } => fail line_error(document, at, .UnknownValue)
+        _ => ?
+    }
+    at += 1
+    value
+}
+
+priv fn take_i64(document: Document, mut at: u64, entry: Entry) -> i64 fails { Error } {
+    let value = std.num.parse_i64(take_plain_value(document, at, entry)?) catch {
+        std.Malformed { .. } => fail line_error(document, at, .UnknownValue)
+        std.Overflow { .. } => fail line_error(document, at, .UnknownValue)
+        _ => ?
+    }
+    at += 1
+    value
+}
+
+/// The trimmed text after a colon.
+priv fn take_plain_value(document: Document, at: u64, entry: Entry) -> str fails { Error } {
+    if !entry.rest.starts_with(":") { fail line_error(document, at, .InvalidSyntax) }
+    trim_blank(entry.rest[1..])
+}

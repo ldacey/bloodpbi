@@ -1,0 +1,89 @@
+/// Quotes and unquotes TMDL names and text values.
+namespace bloodpbi.tmdl
+
+/// A name as TMDL writes it, in single quotes unless it is a plain word. A line break inside a name
+/// becomes a space, because TMDL cannot hold one.
+priv fn quote_name(name: str) -> str {
+    if is_plain_name(name) { return name.clone() }
+    let quoted = "'"
+    quoted.push(name.replace("'", "''").replace("\n", " "))
+    quoted.push("'")
+    quoted
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let bytes: [u8] = name
+    bytes.all { byte => std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-' }
+}
+
+/// Reads a quoted or bare name and moves past it. A bare name ends at whitespace, at an equals sign
+/// and at the stop byte. The result is None for an empty bare name or a missing closing quote.
+priv fn take_name(text: str, mut at: u64, stop: u8) -> Option<str> {
+    if at < text.len() && text.byte(at) == '\'' { return take_quoted_name(text, mut at) }
+
+    let start = at
+    while at < text.len() && !is_blank_byte(text.byte(at)) && text.byte(at) != '=' && text.byte(at) != stop {
+        at += 1
+    }
+    if at == start { .None } else { .Some(text[start..at].clone()) }
+}
+
+priv fn take_quoted_name(text: str, mut at: u64) -> Option<str> {
+    let name = ""
+    at += 1
+    while at < text.len() {
+        let quote = std.bytes.find_byte(text, at, text.len(), '\'')
+        if quote == text.len() { return .None }
+        name.push(text[at..quote])
+        at = quote + 1
+        if at == text.len() || text.byte(at) != '\'' { return .Some(name) }
+        name.push("'")
+        at += 1
+    }
+    .None
+}
+
+/// A text value as TMDL writes it, in double quotes when the bare text would not read back.
+priv fn quote_text(value: str) -> str {
+    if !value.starts_with("\"") && !has_blank_edge(value) { return value.clone() }
+    let quoted = "\""
+    quoted.push(value.replace("\"", "\"\""))
+    quoted.push("\"")
+    quoted
+}
+
+/// The text of a value, without the double quotes that may enclose it.
+priv fn unquote_text(value: str) -> str {
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return value.clone() }
+    let inner = value[1..value.len() - 1].clone()
+    inner.replace("\"\"", "\"")
+}
+
+/// Whether text starts or ends with whitespace.
+priv fn has_blank_edge(text: str) -> bool {
+    !text.is_empty() && (is_blank_byte(text.byte(0)) || is_blank_byte(text.byte(text.len() - 1)))
+}
+
+/// Text without leading or trailing whitespace.
+priv fn trim_blank(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && is_blank_byte(text.byte(start)) {
+        start += 1
+    }
+    while end > start && is_blank_byte(text.byte(end - 1)) {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn is_blank_byte(byte: u8) -> bool {
+    byte == ' ' || (byte >= 9 && byte <= 13)
+}
+
+/// Whether text is three or more backticks and nothing else.
+priv fn is_fence(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.len() >= 3 && bytes.all({ byte => byte == '`' })
+}

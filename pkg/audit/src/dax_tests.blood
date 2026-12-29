@@ -1,0 +1,81 @@
+/// Tests for the DAX reference scanner.
+namespace bloodpbi.audit
+
+/// Each reference as its kind initial and name, such as "q Sales[Amount]".
+priv fn scan_labels(expression: str) -> Vec<str> {
+    [
+        match reference.kind {
+            .QualifiedField => "q ${reference.table}[${reference.name}]",
+            .UnqualifiedField => "u [${reference.name}]",
+            .Table => "t ${reference.table}",
+        } for reference in scan_dax(expression)
+    ]
+}
+
+test "scan reads quoted, unquoted and unqualified fields" {
+    assert scan_labels("SUM('Net Sales'[Amount])") == ["q Net Sales[Amount]"]
+    assert scan_labels("SUM(Sales[Amount])") == ["q Sales[Amount]"]
+    assert scan_labels("DIVIDE([Total Sales], [Order Count])") == ["u [Total Sales]", "u [Order Count]"]
+    assert scan_labels("SUM ( 'Net Sales' [Amount] )") == ["q Net Sales[Amount]"]
+}
+
+test "scan undoubles quotes and brackets in names" {
+    assert scan_labels("SUM('Bob''s Sales'[Cost [USD]]])") == ["q Bob's Sales[Cost [USD]]"]
+}
+
+test "scan skips comments and string literals" {
+    let expression = """
+        // Sales[Slash]
+        -- Sales[Dash]
+        /* Sales[Block]
+           COUNTROWS(Hidden) */
+        "Sales[Text] ""quoted"" 'Other'[Text]" & Sales[Real]
+        """
+    assert scan_labels(expression) == ["q Sales[Real]"]
+}
+
+test "scan reads table arguments with their function" {
+    let functions = [
+        "COUNTROWS", "RELATEDTABLE", "ALL", "ALLEXCEPT", "REMOVEFILTERS", "VALUES", "DISTINCT", "SUMX", "FILTER",
+    ]
+    for function in functions {
+        let bare = scan_dax("$function(Sales)")
+        assert bare.len() == 1
+        assert bare[0].kind is .Table
+        assert bare[0].table == "Sales"
+        assert bare[0].function == function
+        assert scan_labels("$function('Net Sales')") == ["t Net Sales"]
+    }
+    assert scan_labels("sumx(filter(Sales, Sales[Qty] > 0), [Amount])") == ["t Sales", "q Sales[Qty]", "u [Amount]"]
+    assert scan_labels("ALLEXCEPT(Sales, Sales[Region])") == ["t Sales", "q Sales[Region]"]
+}
+
+test "scan leaves variables, keywords and other words alone" {
+    assert scan_labels("VAR Rows = FILTER(Sales, TRUE) RETURN COUNTROWS(Rows)") == ["t Sales"]
+    assert scan_labels("VAR x = 1 RETURN [Total]") == ["u [Total]"]
+    assert scan_labels("IF(NOT [Flag], BLANK(), x + 1.5e3)") == ["u [Flag]"]
+    assert scan_labels("DIVIDE(Numerator, Denominator)") == []
+}
+
+test "scan reads the base column of a date variation only" {
+    assert scan_labels("MAX('Sales'[Order Date].[Year])") == ["q Sales[Order Date]"]
+}
+
+test "scan reads a calculated table that copies another" {
+    assert scan_labels("Sales") == ["t Sales"]
+    assert scan_labels("'Net Sales'") == ["t Net Sales"]
+}
+
+test "scan accepts names and spaces outside ASCII" {
+    assert scan_labels("SUM(Umsätze[Größe])") == ["q Umsätze[Größe]"]
+    assert scan_labels("COUNTROWS(\u{A0}Sales\u{A0})") == ["t Sales"]
+}
+
+test "scan stops at text that never closes" {
+    assert scan_labels("Sales[Amount") == []
+    assert scan_labels("[A] + 'Sales") == ["u [A]"]
+    assert scan_labels("[A] /* open") == ["u [A]"]
+    assert scan_labels("[A] + \"open [B]") == ["u [A]"]
+    assert scan_labels(")))") == []
+    assert scan_labels("") == []
+}

@@ -1,0 +1,309 @@
+/// Tests for streaming the rows of a DataModel table.
+namespace bloodpbi.export
+
+/// Every column of the model but the one without values, in storage order.
+priv const ROW_COLUMNS: [str; 8] = ["Key", "Big", "Amount", "Sold On", "Founded", "Is Open", "Score", "Label"]
+
+/// Why a stream could not be read in a test.
+@derive(Eq, Show)
+priv enum StreamFailure {
+    Export { cause: Error }
+    Table { cause: bloodpbi.vertipaq.Error }
+    Backup { cause: bloodpbi.abf.Error }
+    Compression { cause: bloodpbi.xpress9.Error }
+    Load
+}
+
+priv fn load_model() -> Vec<u8> fails { StreamFailure } {
+    bloodpbi.testfixtures.build_rows_model() catch { _ => fail .Load }
+}
+
+priv fn open_rows(
+    model: [u8],
+    table: str,
+    columns: [str],
+    format: StreamFormat,
+    batch_rows: u64,
+) -> TableStream fails { StreamFailure } {
+    TableStream.open_at(model.len(), table, columns, format, batch_rows, { at, count => model[at..at + count].to_vec() }) catch {
+        bloodpbi.vertipaq.Error { kind, at } => fail .Table { cause: bloodpbi.vertipaq.Error { kind, at } },
+        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+        bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
+        cause => fail .Export { cause },
+    }
+}
+
+priv fn next_rows(mut stream: TableStream, model: [u8]) -> Vec<u8> fails { StreamFailure } {
+    stream.next_chunk({ at, count => model[at..at + count].to_vec() }) catch {
+        bloodpbi.vertipaq.Error { kind, at } => fail .Table { cause: bloodpbi.vertipaq.Error { kind, at } },
+        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+        bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
+        cause => fail .Export { cause },
+    }
+}
+
+/// Every chunk of a stream. The end is asked for twice.
+priv fn read_chunks(move stream: TableStream, model: [u8]) -> Vec<Vec<u8>> fails { StreamFailure } {
+    let chunks: Vec<Vec<u8>> = []
+    while true {
+        let chunk = next_rows(mut stream, model)?
+        if chunk.is_empty() { break }
+        chunks.push(chunk)
+    }
+    assert next_rows(mut stream, model)?.is_empty()
+    chunks
+}
+
+priv fn join_chunks(chunks: Vec<Vec<u8>>) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for chunk in chunks {
+        bytes.push_bytes(chunk)
+    }
+    bytes
+}
+
+/// The values of a column in an Arrow stream as text, with NULL for a missing one.
+priv fn show_column(stream: [u8], position: u64) -> Vec<str> fails { arrow.Error } {
+    let shown: Vec<str> = []
+    let (_, batches) = arrow.read_stream(stream)?
+    for batch in batches {
+        let array = batch.column(position)
+        for row in 0..batch.num_rows() {
+            if array.is_null(row) {
+                shown.push("NULL")
+                continue
+            }
+            shown.push(match array {
+                .Binary(texts) => texts.get_str(row)? ?? "",
+                .Boolean(flags) => "${flags.value(row)}",
+                .Primitive(numbers) => show_number(numbers, row),
+                _ => "unexpected type",
+            })
+        }
+    }
+    shown
+}
+
+priv fn show_number(numbers: arrow.PrimitiveArray, row: u64) -> str {
+    if numbers.byte_width() == 16 { return "${numbers.decimal128_at(row).0.to_i64()}" }
+    if numbers.data_type() == arrow.DataType.Float64 { return "${numbers.f64_at(row)}" }
+    "${numbers.i64_at(row)}"
+}
+
+test "format names stay fixed" {
+    assert StreamFormat.from_name("ipc") == .Some(.Ipc)
+    assert StreamFormat.from_name("parquet") == .Some(.Parquet)
+    assert StreamFormat.from_name("ipc_batches") == .Some(.IpcBatches)
+    assert StreamFormat.from_name("parquet_batches") == .Some(.ParquetBatches)
+    assert StreamFormat.from_name("IPC").is_none() && StreamFormat.from_name("").is_none()
+}
+
+test "an Arrow stream holds the rows of the table" {
+    let model = load_model()?
+    let stream = open_rows(model, "readings", ROW_COLUMNS, .Ipc, 5)?
+    assert stream.row_count() == bloodpbi.testfixtures.ROWS_MODEL_ROWS
+    let chunks = read_chunks(move stream, model)?
+    assert chunks.len() == 5
+    let bytes = join_chunks(chunks)
+    assert show_column(bytes, 0)? == ["${row.to_i64() - 5}" for row in 0..bloodpbi.testfixtures.ROWS_MODEL_ROWS]
+    assert show_column(bytes, 1)?.all({ value => value == "-4611686018427387904" })
+    assert show_column(bytes, 2)?.slice(0, 5) == ["-123456789", "0", "1", "NULL", "-123456789"]
+    assert show_column(bytes, 3)?.slice(0, 5) == ["0", "1709229600000000000", "-64800000000000", "0", "NULL"]
+    assert show_column(bytes, 4)?.slice(0, 4) == ["NULL", "1589673600000000", "253402214400000000", "-11644473600000000"]
+    assert show_column(bytes, 5)?.slice(0, 6) == ["false", "false", "true", "true", "false", "NULL"]
+    assert show_column(bytes, 6)?.slice(0, 2) == ["0.1", "-2.5"]
+    assert show_column(bytes, 7)?.slice(6, 10) == ["🚲 bike", "", "NULL", "Café"]
+}
+
+test "batches of any size and format hold the same rows" {
+    let model = load_model()?
+    let whole = join_chunks(read_chunks(open_rows(model, "Readings", [], .Ipc, 0)?, model)?)
+    for batch_rows in [1u64, 5, 7, 12, std.u64.MAX] {
+        let streamed = join_chunks(read_chunks(open_rows(model, "Readings", [], .Ipc, batch_rows)?, model)?)
+        let batches = read_chunks(open_rows(model, "Readings", [], .IpcBatches, batch_rows)?, model)?
+        assert batches.len() == (bloodpbi.testfixtures.ROWS_MODEL_ROWS - 1) / batch_rows + 1
+        for position in 0..9 {
+            assert show_column(streamed, position)? == show_column(whole, position)?
+            let joined: Vec<str> = []
+            for batch in batches {
+                joined.append_move(show_column(batch, position)?)
+            }
+            assert joined == show_column(whole, position)?
+        }
+    }
+}
+
+test "a Parquet stream is one file with a row group for each batch" {
+    let model = load_model()?
+    let stream = open_rows(model, "Readings", [], .Parquet, 5)?
+    let file = join_chunks(read_chunks(move stream, model)?)
+    let metadata = parquet.read_metadata_slice(file)?
+    assert [group.num_rows for group in metadata.row_groups] == [5, 5, 2]
+    assert metadata.num_rows == 12
+    let keys = parquet.stats_column_slice(file, metadata, 0)?
+    assert keys.count == 12 && keys.min_int == -5 && keys.max_int == 6
+    let blanks = parquet.stats_column_slice(file, metadata, 8)?
+    assert blanks.count == 0 && blanks.nulls == 12
+
+    let batches = read_chunks(open_rows(model, "Readings", [], .ParquetBatches, 5)?, model)?
+    assert [parquet.read_metadata_slice(batch)?.num_rows for batch in batches] == [5, 5, 2]
+}
+
+test "a table without rows keeps its columns" {
+    let model = load_model()?
+    let ipc = open_rows(model, "Pending", [], .Ipc, 0)?
+    let columns = ipc.schema()
+    let (schema, batches) = arrow.read_stream(join_chunks(read_chunks(move ipc, model)?))?
+    assert batches.is_empty()
+    assert schema == columns && schema.num_fields() == 9
+
+    let file = join_chunks(read_chunks(open_rows(model, "Pending", [], .Parquet, 0)?, model)?)
+    let metadata = parquet.read_metadata_slice(file)?
+    assert metadata.leaves.len() == 9 && metadata.row_groups.is_empty()
+    assert read_chunks(open_rows(model, "Pending", [], .IpcBatches, 0)?, model)?.is_empty()
+    assert read_chunks(open_rows(model, "Pending", [], .ParquetBatches, 0)?, model)?.is_empty()
+}
+
+test "a table without columns opens as Arrow only" {
+    let model = load_model()?
+    for format in [StreamFormat.Parquet, .ParquetBatches] {
+        assert (try open_rows(model, "Totals", [], format, 0)).err() == .Some(.Export { cause: .EmptySchema })
+    }
+    let (schema, batches) = arrow.read_stream(join_chunks(read_chunks(open_rows(model, "Totals", [], .Ipc, 0)?, model)?))?
+    assert schema.num_fields() == 0 && batches.is_empty()
+    assert read_chunks(open_rows(model, "Totals", [], .IpcBatches, 0)?, model)?.is_empty()
+}
+
+test "unknown tables and columns are refused" {
+    let model = load_model()?
+    let missing_table = (try open_rows(model, "Nowhere", [], .Ipc, 0)).err()
+    assert missing_table == .Some(.Table { cause: bloodpbi.vertipaq.Error { kind: .MissingTable, at: 0 } })
+    let missing_column = (try open_rows(model, "Readings", ["Key", "Gone"], .Ipc, 0)).err()
+    assert missing_column == .Some(.Table { cause: bloodpbi.vertipaq.Error { kind: .MissingColumn, at: 1 } })
+}
+
+test "compressed models are decoded once from front to back" {
+    let model = load_model()?
+    let expected = join_chunks(read_chunks(open_rows(model, "Readings", [], .Ipc, 5)?, model)?)
+    for kind in [bloodpbi.testfixtures.StreamKind.SingleThreaded, .MultiThreaded] {
+        let packed = bloodpbi.testfixtures.build_literal_stream(model, 8_192, kind)
+        let stream = open_rows(packed, "Readings", [], .Ipc, 5)?
+        assert join_chunks(read_chunks(move stream, packed)?) == expected
+    }
+}
+
+test "the files of a partition are read in the order of their offsets" {
+    let model = load_model()?
+    let stream = open_rows(model, "Readings", ["Label", "Score", "Key", "Label"], .IpcBatches, 5)?
+    let offsets: Vec<u64> = []
+    let _ = stream.next_chunk({ at, count =>
+        offsets.push(at)
+        model[at..at + count].to_vec()
+    }) catch { _ => return assert false }
+    assert offsets.len() == 3
+    assert offsets[0] < offsets[1] && offsets[1] < offsets[2]
+    assert stream.active.loaded.is_empty()
+}
+
+test "a failed read can be tried again without losing rows" {
+    let model = load_model()?
+    for format in [StreamFormat.Ipc, .Parquet, .IpcBatches, .ParquetBatches] {
+        let expected = join_chunks(read_chunks(open_rows(model, "Readings", [], format, 5)?, model)?)
+        let stream = open_rows(model, "Readings", [], format, 5)?
+        let head = if format is .Ipc || format is .Parquet { next_rows(mut stream, model)? } else { [] }
+        let refused: Option<Vec<u8>> = try stream.next_chunk({ _, _ => [] })
+        assert refused.is_none()
+        head.push_bytes(join_chunks(read_chunks(move stream, model)?))
+        assert head == expected
+    }
+}
+
+priv fn read_model_table_bytes(
+    mut session: ModelTables,
+    bytes: [u8],
+    table: str,
+    columns: [str],
+    format: StreamFormat,
+    batch_rows: u64,
+) -> Vec<u8> fails { StreamFailure } {
+    let _ = session.open_table_at(table, columns, format, batch_rows, { at, count =>
+        bytes[at..at + count].to_vec()
+    }) catch {
+        bloodpbi.vertipaq.Error { kind, at } => fail .Table { cause: bloodpbi.vertipaq.Error { kind, at } },
+        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+        bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
+        cause => fail .Export { cause },
+    }
+    let out: Vec<u8> = []
+    while true {
+        let chunk = session.next_chunk_at({ at, count => bytes[at..at + count].to_vec() }) catch {
+            bloodpbi.vertipaq.Error { kind, at } => fail .Table { cause: bloodpbi.vertipaq.Error { kind, at } },
+            bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+            bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
+            cause => fail .Export { cause },
+        }
+        if chunk.is_empty() { break }
+        out.push_bytes(chunk)
+    }
+    out
+}
+
+test "ModelTables streams every data table identically across storage formats" {
+    let raw = load_model()?
+    let expected_readings = join_chunks(read_chunks(open_rows(raw, "Readings", [], .Ipc, 5)?, raw)?)
+    let expected_pending = join_chunks(read_chunks(open_rows(raw, "Pending", [], .Parquet, 5)?, raw)?)
+
+    let single = bloodpbi.testfixtures.build_literal_stream(raw, 4_096, .SingleThreaded)
+    let multi = bloodpbi.testfixtures.build_literal_stream(raw, 4_096, .MultiThreaded)
+    for bytes in [raw, single, multi] {
+        let session = ModelTables.open_at(bytes.len(), { at, count => bytes[at..at + count].to_vec() }) catch {
+            _ => return assert false
+        }
+        assert session.schema().is_none() && session.row_count().is_none()
+        assert session.table_names() == ["Readings", "Pending"]
+        assert session.order_tables(["Pending", "readings"])? == ["Readings", "Pending"]
+
+        let readings = read_model_table_bytes(mut session, bytes, "Readings", [], .Ipc, 5)?
+        assert session.row_count() == .Some(bloodpbi.testfixtures.ROWS_MODEL_ROWS)
+        assert session.schema().is_some()
+        assert readings == expected_readings
+
+        let pending = read_model_table_bytes(mut session, bytes, "Pending", [], .Parquet, 5)?
+        assert session.row_count() == .Some(0)
+        assert pending == expected_pending
+    }
+}
+
+test "ModelTables serves tail-covered tables with zero reads and sweeps cleanly with zero tail" {
+    let raw = load_model()?
+    let expected_readings = join_chunks(read_chunks(open_rows(raw, "Readings", [], .Ipc, 5)?, raw)?)
+    let expected_pending = join_chunks(read_chunks(open_rows(raw, "Pending", [], .Ipc, 5)?, raw)?)
+    let packed = bloodpbi.testfixtures.build_literal_stream(raw, 4_096, .SingleThreaded)
+
+    let cached = ModelTables.open_at(packed.len(), { at, count => packed[at..at + count].to_vec() }) catch {
+        _ => return assert false
+    }
+    let cached_reads: u64 = 0
+    let _ = cached.open_table_at("Readings", [], .Ipc, 5, { at, count =>
+        cached_reads += 1
+        packed[at..at + count].to_vec()
+    }) catch { _ => return assert false }
+    let cached_readings: Vec<u8> = []
+    while true {
+        let chunk = cached.next_chunk_at({ at, count =>
+            cached_reads += 1
+            packed[at..at + count].to_vec()
+        }) catch { _ => return assert false }
+        if chunk.is_empty() { break }
+        cached_readings.push_bytes(chunk)
+    }
+    assert cached_readings == expected_readings
+    assert cached_reads == 0
+
+    let streamed = open_model_tables_with_limits(packed.len(), bloodpbi.abf.Limits { tail_bytes: 0 }, { at, count =>
+        packed[at..at + count].to_vec()
+    }) catch { _ => return assert false }
+    assert streamed.table_names() == ["Readings", "Pending"]
+    assert read_model_table_bytes(mut streamed, packed, "Readings", [], .Ipc, 5)? == expected_readings
+    assert read_model_table_bytes(mut streamed, packed, "Pending", [], .Ipc, 5)? == expected_pending
+}

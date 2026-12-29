@@ -1,0 +1,148 @@
+/// Case-insensitive name lookups that stay logarithmic for hostile names.
+namespace bloodpbi.audit
+
+@derive(Eq, Show)
+priv struct NameEntry {
+    key: str
+    position: u64
+}
+
+/// The positions of a list of names, matched without ASCII case.
+pub struct NameIndex {
+    priv entries: Vec<NameEntry>
+}
+
+/// Indexes names by their position in the list.
+pub fn NameIndex.from_names(names: Vec<str>) -> NameIndex {
+    let entries = [
+        NameEntry { key: bloodpbi.model.to_ascii_lower(names[position]), position } for position in 0..names.len()
+    ]
+    entries.sort_by { left, right => left.key.cmp(right.key) }
+    NameIndex { entries }
+}
+
+/// Every position of a name, from first to last.
+pub fn NameIndex.positions(index: NameIndex, name: str) -> Vec<u64> {
+    let key = bloodpbi.model.to_ascii_lower(name)
+    let start = index.entries.view_of().partition_point { entry => entry.key < key }
+    let positions: Vec<u64> = []
+    for at in start..index.entries.len() {
+        if index.entries[at].key != key { break }
+        positions.push(index.entries[at].position)
+    }
+    positions
+}
+
+/// The first position of a name.
+pub fn NameIndex.find(index: NameIndex, name: str) -> Option<u64> {
+    let key = bloodpbi.model.to_ascii_lower(name)
+    let at = index.entries.view_of().partition_point { entry => entry.key < key }
+    if at < index.entries.len() && index.entries[at].key == key { .Some(index.entries[at].position) } else { .None }
+}
+
+/// Whether the list holds a name.
+pub fn NameIndex.contains(index: NameIndex, name: str) -> bool {
+    index.find(name) is .Some(_)
+}
+
+/// Names with a separator and a counter added to the second and later uses of each.
+pub fn number_repeats(names: Vec<str>, separator: str) -> Vec<str> {
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let numbered: Vec<str> = Vec.with_capacity(names.len())
+    for name in names {
+        let count = (counts.get_cloned(name) ?? 0) + 1
+        numbered.push(if count > 1 { "$name$separator$count" } else { name.clone() })
+        counts.insert(name.clone(), count)
+    }
+    numbered
+}
+
+/// Where a column sits in a semantic model.
+@derive(Copy, Eq, Show)
+priv struct ColumnLocation {
+    table_index: u64
+    column_index: u64
+}
+
+/// The names of a semantic model. A column number counts the columns of every table in order.
+priv struct ModelIndex {
+    tables: NameIndex
+    table_columns: Vec<NameIndex>
+    table_measures: Vec<NameIndex>
+    first_columns: Vec<u64>
+    locations: Vec<ColumnLocation>
+    every_column: NameIndex
+    every_measure: NameIndex
+}
+
+priv fn index_model(model: bloodpbi.model.SemanticModel) -> ModelIndex {
+    let table_columns: Vec<NameIndex> = []
+    let table_measures: Vec<NameIndex> = []
+    let first_columns: Vec<u64> = []
+    let locations: Vec<ColumnLocation> = []
+    let column_names: Vec<str> = []
+    let measure_names: Vec<str> = []
+
+    for table_index in 0..model.tables.len() {
+        let columns = [column.name.clone() for column in model.tables[table_index].columns]
+        let measures = [measure.name.clone() for measure in model.tables[table_index].measures]
+        first_columns.push(locations.len())
+        for column_index in 0..columns.len() {
+            locations.push(ColumnLocation { table_index, column_index })
+        }
+        table_columns.push(NameIndex.from_names(columns))
+        table_measures.push(NameIndex.from_names(measures))
+        column_names.append_move(move columns)
+        measure_names.append_move(move measures)
+    }
+
+    ModelIndex {
+        tables: NameIndex.from_names([table.name.clone() for table in model.tables])
+        table_columns
+        table_measures
+        first_columns
+        locations
+        every_column: NameIndex.from_names(column_names)
+        every_measure: NameIndex.from_names(measure_names)
+    }
+}
+
+/// The number of the column a table and column name point at.
+priv fn find_column_number(index: ModelIndex, table: str, column: str) -> Option<u64> {
+    let .Some(table_index) = index.tables.find(table) else { return .None }
+    let .Some(column_index) = index.table_columns[table_index].find(column) else { return .None }
+    .Some(index.first_columns[table_index] + column_index)
+}
+
+/// The names of a storage summary.
+priv struct StorageIndex {
+    tables: NameIndex
+    table_columns: Vec<NameIndex>
+}
+
+priv fn index_storage(storage: bloodpbi.model.StorageSummary) -> StorageIndex {
+    StorageIndex {
+        tables: NameIndex.from_names([footprint.table.clone() for footprint in storage.tables])
+        table_columns: [
+            NameIndex.from_names([column.column.clone() for column in footprint.columns]) for footprint in storage.tables
+        ]
+    }
+}
+
+/// The bytes a column stores, or zero when the summary does not list it.
+priv fn stored_column_bytes(storage: bloodpbi.model.StorageSummary, index: StorageIndex, table: str, column: str) -> u64 {
+    let .Some(table_index) = index.tables.find(table) else { return 0 }
+    let .Some(column_index) = index.table_columns[table_index].find(column) else { return 0 }
+    storage.tables[table_index].columns[column_index].total_bytes()
+}
+
+/// A field name as DAX writes it, without quotes around the table.
+priv fn field_label(table: str, field: str) -> str {
+    "$table[$field]"
+}
+
+/// Whether Power BI generated the table for its auto date/time feature.
+pub fn is_auto_date_table(name: str) -> bool {
+    let lower = bloodpbi.model.to_ascii_lower(name)
+    lower.starts_with("localdatetable_") || lower.starts_with("datetabletemplate_")
+}

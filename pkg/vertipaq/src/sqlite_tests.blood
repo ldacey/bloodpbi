@@ -1,0 +1,271 @@
+/// Tests for the SQLite reader.
+namespace bloodpbi.vertipaq
+
+priv fn basic_database() -> Vec<u8> fails { std.Malformed, std.compress.deflate.Error } {
+    unpack(BASIC_DATABASE, BASIC_DATABASE_BYTES)?
+}
+
+priv fn open_failure(bytes: [u8]) -> Option<Error> {
+    (try open_database(bytes)).err()
+}
+
+priv fn columns_of(sql: str) -> Vec<str> fails { Error } {
+    parse_create_table("t", 2, sql)?.columns
+}
+
+/// Reads every table, and answers whether the reader accepted the file.
+priv fn reads_whole(bytes: [u8]) -> bool {
+    try {
+        let database = open_database(bytes)?
+        for table in database.tables {
+            if table.is_readable { let _ = database.read_table(bytes, table.name)? }
+        }
+        true
+    } catch {
+        Error { .. } => false
+    }
+}
+
+priv fn show_value(row: Row, column: u64) -> str {
+    if column < row.values.len() { std.text.show(row.values[column]) } else { "absent" }
+}
+
+test "the schema lists every table" {
+    let database = open_database(basic_database()?)?
+    assert [table.name.clone() for table in database.tables] == ["Values", "Many", "Keyed"]
+    assert database.tables[0].columns == ["ID", "Small", "Big Number", "Ratio", "Label", "Data", "Late"]
+    assert database.tables[0].is_readable
+    assert !database.tables[2].is_readable
+    assert database.find_table("MANY") == .Some(1)
+    assert database.find_table("Shown") is .None
+}
+
+test "rows keep every integer width" {
+    let bytes = basic_database()?
+    let table = open_database(bytes)?.read_table(bytes, "values")?
+    assert [row.rowid for row in table.rows] == [-6, 1, 2, 3, 4, 5, 7, 8]
+
+    let id = table.find_column("id")
+    assert [id_at(row, id) for row in table.rows] == [-6, 1, 2, 3, 4, 5, 7, 8]
+
+    let small = table.find_column("Small")
+    assert [id_at(row, small) for row in table.rows] == [2_147_483_647, 0, 1, -1, -129, 8_388_607, 140_737_488_355_327, 2]
+
+    let big = table.find_column("Big Number")
+    let want: Vec<i64> = [-2_147_483_649, 4_611_686_018_427_387_904, std.i64.MIN, 255, 65_535, -8_388_609, -140_737_488_355_329, 3]
+    assert [id_at(row, big) for row in table.rows] == want
+    assert count_at(table.rows[0], big) == 0
+    assert count_at(table.rows[3], big) == 255
+}
+
+test "rows keep text, blobs, reals and nulls" {
+    let bytes = basic_database()?
+    let table = open_database(bytes)?.read_table(bytes, "Values")?
+    let label = table.find_column("Label")
+    assert text_at(table.rows[1], label) == "zero"
+    assert text_at(table.rows[3], label) == ""
+    assert text_at(table.rows[4], label) == ""
+    assert text_at(table.rows[5], label) == "é中😀"
+    assert text_at(table.rows[1], .None) == ""
+    assert text_at(table.rows[1], table.find_column("Small")) == "0"
+    assert integer_at(table.rows[1], label) is .None
+
+    let .Real(half) = table.rows[1].values[3] else { fail NotFound {} }
+    let .Real(negative) = table.rows[2].values[3] else { fail NotFound {} }
+    assert half == 0.5 && negative == -1.25
+    assert table.rows[0].values[3] is .Null
+    assert table.rows[2].values[5] is .Blob(_)
+    assert text_at(table.rows[3], table.find_column("Data")) == "a"
+    assert table.rows[4].values[4] is .Null
+}
+
+test "a payload continues on overflow pages" {
+    let bytes = basic_database()?
+    let table = open_database(bytes)?.read_table(bytes, "Values")?
+    assert text_at(table.rows[0], table.find_column("Label")) == std.text.join(["long " for _ in 0..400], "")
+    let .Blob(blob) = table.rows[0].values[5] else { fail NotFound {} }
+    assert blob.len() == 700
+    assert std.bytes.count_byte(blob, 7) == 700
+}
+
+test "a column added later reads as absent in older rows" {
+    let bytes = basic_database()?
+    let table = open_database(bytes)?.read_table(bytes, "Values")?
+    let late = table.find_column("Late")
+    assert text_at(table.rows[1], late) == ""
+    assert integer_at(table.rows[1], late) is .None
+    assert text_at(table.rows[7], late) == "here"
+    assert show_value(table.rows[1], 99) == "absent"
+}
+
+test "a tree with interior pages reads in rowid order" {
+    let bytes = basic_database()?
+    let table = open_database(bytes)?.read_table(bytes, "Many")?
+    assert table.rows.len() == 300
+    for index in 0..300 {
+        assert table.rows[index].rowid == index.to_i64() + 1
+        assert id_at(table.rows[index], .Some(0)) == index.to_i64() * 3
+    }
+}
+
+test "both UTF-16 encodings decode" {
+    let small = unpack(UTF16LE_DATABASE, UTF16LE_DATABASE_BYTES)?
+    let large = unpack(UTF16BE_DATABASE, UTF16BE_DATABASE_BYTES)?
+    for bytes in [small, large] {
+        let table = open_database(bytes)?.read_table(bytes, "T")?
+        assert [text_at(row, table.find_column("a")) for row in table.rows] == ["Größe", "中😀", ""]
+        assert [id_at(row, table.find_column("b")) for row in table.rows] == [1, 2, 3]
+    }
+}
+
+test "missing and unsupported tables are refused" {
+    let bytes = basic_database()?
+    let database = open_database(bytes)?
+    assert (try database.read_table(bytes, "Nope")).err() == .Some(Error { kind: .MissingTable, at: 0 })
+    assert (try database.read_table(bytes, "Keyed")).err() == .Some(Error { kind: .UnsupportedTable, at: 0 })
+    assert read_optional(bytes, database, "Nope")?.rows.is_empty()
+}
+
+test "damaged headers are refused" {
+    let bytes = basic_database()?
+    assert open_failure(b"") == .Some(Error { kind: .NotSqlite, at: 0 })
+    assert open_failure(b"SQLite format 3\x00") == .Some(Error { kind: .Truncated, at: 16 })
+    assert open_failure(bytes[..511]) == .Some(Error { kind: .Truncated, at: 511 })
+
+    for change in [(16u64, 3u8, Error.Kind.BadPageSize), (17, 1, .BadPageSize), (20, 40, .BadPageSize), (59, 4, .UnsupportedEncoding), (100, 2, .BadPage)] {
+        let damaged = bytes.clone()
+        damaged[change.0] = change.1
+        let .Some(error) = open_failure(damaged) else { fail NotFound {} }
+        assert error.kind == change.2
+    }
+}
+
+test "a tree that visits a page twice is refused" {
+    let bytes = basic_database()?
+    let database = open_database(bytes)?
+    let root = database.tables[1].root_page
+    let start = (root - 1) * 512
+    assert bytes[start] == INTERIOR_TABLE_PAGE
+    bytes.put_u32_be(start + 8, root.to_u32())
+    assert (try database.read_table(bytes, "Many")).err() == .Some(Error { kind: .RepeatedPage, at: start })
+
+    bytes.put_u32_be(start + 8, 0)
+    assert (try database.read_table(bytes, "Many")).err() == .Some(Error { kind: .BadPage, at: 0 })
+    bytes.put_u32_be(start + 8, 1_000_000)
+    assert (try database.read_table(bytes, "Many")).err() == .Some(Error { kind: .BadPage, at: 0 })
+}
+
+/// Four pages of 512 bytes. The cell at offset 612 on page 2 holds a 1000-byte record that
+/// continues on two overflow pages.
+priv fn overflow_image(first: u32, second: u32) -> Vec<u8> {
+    let bytes = Vec.zeroed_u8(2048)
+    bytes.copy_from_slice(612, b"\x87\x68\x01\x03\x8F\x56", 0, 6)
+    bytes.put_u32_be(612 + 3 + 39, first)
+    bytes.put_u32_be(1024, second)
+    bytes
+}
+
+/// Reads the overflowing cell as if the walk had already read these pages.
+priv fn overflow_failure(bytes: [u8], mut seen: Vec<u8>) -> Option<Error> {
+    let layout = Layout { page_bytes: 512, usable_bytes: 512, page_count: 4, encoding: .Utf8 }
+    let budget: u64 = 2048
+    (try read_cell(bytes, layout, 1024, 612, 1, mut budget, mut seen)).err()
+}
+
+test "an overflow chain reads each page once" {
+    let seen: Vec<u8> = [0, 0, 1, 0, 0]
+    assert overflow_failure(overflow_image(3, 4), mut seen) is .None
+    assert seen == [0, 0, 1, 1, 1]
+    assert overflow_failure(overflow_image(3, 4), mut seen) == .Some(Error { kind: .RepeatedPage, at: 612 })
+}
+
+test "an overflow chain cannot reuse a page" {
+    for chain in [(2u32, 0u32), (3, 3), (3, 2)] {
+        let seen: Vec<u8> = [0, 0, 1, 0, 0]
+        assert overflow_failure(overflow_image(chain.0, chain.1), mut seen) == .Some(Error { kind: .RepeatedPage, at: 612 })
+    }
+    for chain in [(0u32, 0u32), (1, 0), (5, 0), (3, 0), (3, 1), (3, 5)] {
+        let seen: Vec<u8> = [0, 0, 1, 0, 0]
+        assert overflow_failure(overflow_image(chain.0, chain.1), mut seen) == .Some(Error { kind: .BadPayload, at: 612 })
+    }
+}
+
+test "a looping overflow page in a real file is refused" {
+    let bytes = basic_database()?
+    let looped: u64 = 0
+    for page in 2..=bytes.len() / 512 {
+        let start = (page - 1) * 512
+        let holds_label = std.bytes.find(bytes, start + 4, start + 512, b"long long ") < start + 512
+        if looped == 0 && bytes[start] == 0 && holds_label {
+            bytes.put_u32_be(start, page.to_u32())
+            looped = page
+        }
+    }
+    assert looped > 0
+    let .Some(error) = (try open_database(bytes)?.read_table(bytes, "Values")).err() else { fail NotFound {} }
+    assert error.kind is .RepeatedPage
+}
+
+test "damaged files fail or read without a trap" (seed: u64) {
+    let source = basic_database()?
+    let state = seed * 7919 + 17
+    let refused: u64 = 0
+    for step in 0..60 {
+        let bytes = source.clone()
+        for _ in 0..4 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[state / 7 % bytes.len()] = (state >> 9).to_u8()
+        }
+        let length = if step % 3 == 0 { state % bytes.len() } else { bytes.len() }
+        if !reads_whole(bytes[..length]) { refused += 1 }
+    }
+    assert refused > 0
+}
+
+test "varints hold one to nine bytes" {
+    for sample in [(b"\x00".to_vec(), 0u64), (b"\x7F".to_vec(), 127), (b"\x81\x00".to_vec(), 128), (b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF".to_vec(), std.u64.MAX)] {
+        let at: u64 = 0
+        assert take_varint(sample.0, mut at)? == sample.1
+        assert at == sample.0.len()
+    }
+
+    let at: u64 = 0
+    assert (try take_varint(b"\x81", mut at)).err() == .Some(Error { kind: .Truncated, at: 1 })
+}
+
+test "records with reserved or oversized values are refused" {
+    assert decode_record(b"\x03\x08\x09", .Utf8, 5, 0)?.len() == 2
+    assert decode_record(b"\x03\x08\x09", .Utf8, 1, 0)?.len() == 1
+    for record in [b"\x02\x0A".to_vec(), b"\x02\x0B".to_vec(), b"\x02\x01".to_vec(), b"\x05\x01".to_vec(), b"\x00".to_vec(), b"\x02\x81".to_vec()] {
+        assert (try decode_record(record, .Utf8, 5, 9)).err() == .Some(Error { kind: .BadRecord, at: 9 })
+    }
+    assert (try decode_record(b"\x02\x0F\xFF", .Utf8, 5, 9)).err() == .Some(Error { kind: .BadText, at: 9 })
+    assert (try decode_record(b"\x02\x0FA", .Utf16Be, 5, 9)).err() == .Some(Error { kind: .BadText, at: 9 })
+}
+
+test "create table statements give their column names" {
+    assert columns_of("CREATE TABLE t(a, b INTEGER, c TEXT)")? == ["a", "b", "c"]
+    assert columns_of("CREATE TABLE [t x]([a b] INTEGER , \"c\"\"d\" TEXT, `e` REAL, 'f' BLOB)")? == ["a b", "c\"d", "e", "f"]
+    assert columns_of("create table t(a DECIMAL(10,2) DEFAULT (1+(2)), b CHECK (b IN (1,2)))")? == ["a", "b"]
+    assert columns_of("CREATE TABLE t(a -- one, two\n, b /* c, d) */, e DEFAULT 'x,)')")? == ["a", "b", "e"]
+    assert columns_of("CREATE TABLE t(a, b, CONSTRAINT k UNIQUE (a, b), FOREIGN KEY(a) REFERENCES u(x))")? == ["a", "b"]
+    assert columns_of("CREATE TABLE t([primary] TEXT, \"check\" TEXT)")? == ["primary", "check"]
+}
+
+test "only one integer primary key names the rowid" {
+    for sql in ["t(a INTEGER PRIMARY KEY, b)", "t(b, a integer, PRIMARY KEY(\"A\" ASC))", "t(a INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT)"] {
+        assert parse_create_table("t", 2, "CREATE TABLE $sql")?.rowid_column.is_some()
+    }
+    for sql in ["t(a INT PRIMARY KEY)", "t(a INTEGER PRIMARY KEY DESC)", "t(a INTEGER, b, PRIMARY KEY(a, b))", "t(a TEXT, PRIMARY KEY(a))", "t(a INTEGER UNSIGNED PRIMARY KEY)", "t(a INTEGER)"] {
+        assert parse_create_table("t", 2, "CREATE TABLE $sql")?.rowid_column is .None
+    }
+}
+
+test "tables without plain rows are not readable" {
+    for sql in ["CREATE TABLE t(a PRIMARY KEY) WITHOUT ROWID", "CREATE TABLE t(a, b AS (a + 1))", "CREATE VIRTUAL TABLE t USING fts5(a)"] {
+        assert !parse_create_table("t", 2, sql)?.is_readable
+    }
+    for sql in ["", "CREATE TABLE t", "CREATE TABLE t(a", "CREATE TABLE t(a,)", "CREATE TABLE t([a)", "CREATE TABLE t('a)"] {
+        assert (try parse_create_table("t", 2, sql)).err() == .Some(Error { kind: .BadSchema, at: 0 })
+    }
+}

@@ -1,0 +1,12 @@
+/// Analysis Services backup (ABF) container reader. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.abf"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "bloodpbi.xpress9" }
+        Dep { name: "xml", source: .Blood }
+    ]
+    test_deps: [Dep { name: "bloodpbi.testfixtures" }]
+}

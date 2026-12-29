@@ -1,0 +1,19 @@
+/// Format detection and dispatch to the decoders. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.frontend"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "bloodpbi.mashup" }
+        Dep { name: "bloodpbi.dataflow" }
+        Dep { name: "bloodpbi.tmsl" }
+        Dep { name: "bloodpbi.tmdl" }
+        Dep { name: "bloodpbi.pbir" }
+        Dep { name: "bloodpbi.xpress9" }
+        Dep { name: "bloodpbi.abf" }
+        Dep { name: "bloodpbi.vertipaq" }
+        Dep { name: "zip", source: .Blood }
+    ]
+    test_deps: [Dep { name: "bloodpbi.testfixtures" }]
+}

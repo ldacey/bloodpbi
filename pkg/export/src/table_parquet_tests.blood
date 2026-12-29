@@ -1,0 +1,406 @@
+/// Tests that record batches with NULLs read back from Parquet and Arrow IPC.
+namespace bloodpbi.export
+
+priv const DECIMAL_TYPE: arrow.DataType = .Decimal128 { precision: 38, scale: 4 }
+
+priv fn nanoseconds() -> arrow.DataType {
+    .Timestamp { unit: .Nanosecond, timezone: .None }
+}
+
+priv fn microseconds() -> arrow.DataType {
+    .Timestamp { unit: .Microsecond, timezone: .None }
+}
+
+/// An array of 8-byte integers with the given type.
+priv fn integer_array(values: [Option<i64>], data_type: arrow.DataType) -> arrow.Array fails { arrow.Error } {
+    let builder = arrow.PrimitiveBuilder.new<i64>()
+    for value in values {
+        builder.append_option(value)
+    }
+    builder.finish_as(data_type.clone())?
+}
+
+priv fn decimal_array(values: [Option<i64>]) -> arrow.Array fails { arrow.Error } {
+    let bytes = std.bytes.Bytes.new()
+    let nulls = arrow.NullBuilder.new()
+    for value in values {
+        let number = value ?? 0
+        bytes.push_u64_le(number.to_u64())
+        bytes.push_u64_le(if number < 0 { std.u64.MAX } else { 0 })
+        if value.is_some() { nulls.append_valid() } else { nulls.append_null() }
+    }
+    let data = arrow.Buffer.from_bytes(move bytes)
+    .Primitive(arrow.PrimitiveArray.from_parts(DECIMAL_TYPE.clone(), move data, arrow.NullBuilder.finish(move nulls), 0, values.len())?)
+}
+
+priv fn flag_array(values: [Option<bool>]) -> arrow.Array {
+    let builder = arrow.BooleanBuilder.new()
+    for value in values {
+        builder.append_option(value)
+    }
+    arrow.BooleanBuilder.finish(move builder)
+}
+
+priv fn text_array(values: [Option<str>]) -> arrow.Array {
+    let builder = arrow.LargeStringBuilder.with_capacity(0, 0)
+    for value in values {
+        if value is .Some(text) { builder.append(text) } else { builder.append_null() }
+    }
+    arrow.LargeStringBuilder.finish(move builder)
+}
+
+/// A batch whose columns can hold NULLs and are named by their position.
+priv fn build_batch(move arrays: Vec<arrow.Array>) -> arrow.RecordBatch fails { arrow.Error } {
+    let fields = [arrow.Field.new("c$index", arrays[index].data_type(), true) for index in 0..arrays.len()]
+    arrow.RecordBatch.new(arrow.Schema.new(move fields), move arrays)?
+}
+
+/// One column of every type. The rows repeat, and is_null picks the ones that are NULL.
+priv fn build_rows(row_count: u64, is_null: (u64) -> bool) -> arrow.RecordBatch fails { arrow.Error } {
+    let integers: Vec<Option<i64>> = []
+    let reals: Vec<Option<f64>> = []
+    let flags: Vec<Option<bool>> = []
+    let texts: Vec<Option<str>> = []
+    for row in 0..row_count {
+        if is_null(row) {
+            integers.push(.None)
+            reals.push(.None)
+            flags.push(.None)
+            texts.push(.None)
+            continue
+        }
+        integers.push(.Some(row.to_i64() * 1_000 - 2_500))
+        reals.push(.Some(row.to_f64() - 1.5))
+        flags.push(.Some(row % 3 == 0))
+        texts.push(.Some("Größe $row"))
+    }
+    build_batch([
+        integer_array(integers, .Int64)?,
+        arrow.Array.from_f64_options(reals),
+        flag_array(flags),
+        decimal_array(integers)?,
+        integer_array(integers, nanoseconds())?,
+        integer_array(integers, microseconds())?,
+        text_array(texts),
+    ])?
+}
+
+/// Encodes a batch as a whole file.
+priv fn encode_rows(rows: arrow.RecordBatch) -> Vec<u8> fails { Error } {
+    encode_batch_parquet(rows.schema(), .Some(rows.clone()))?
+}
+
+/// Joins the pieces of a file with one row group for each batch.
+priv fn write_groups(schema: arrow.Schema, batches: [arrow.RecordBatch]) -> Vec<u8> fails { Error } {
+    let writer = ParquetTableWriter.new(schema)?
+    let file = ParquetTableWriter.header_bytes().to_vec()
+    for batch in batches {
+        let group = writer.encode_row_group(batch)?
+        assert group.is_empty() == (batch.num_rows() == 0)
+        file.push_bytes(group)
+        assert writer.offset == file.len()
+    }
+    file.push_bytes(ParquetTableWriter.finish(move writer)?)
+    file
+}
+
+/// Extracts the raw definition levels and Zstd-decompressed values of a single-page DATA_PAGE_V2 chunk.
+priv fn single_v2_page_parts(
+    file: [u8],
+    metadata: parquet.FileMetaData,
+    group: u64,
+    column: u64,
+    def_len: u64,
+) -> (Vec<u8>, Vec<u8>) fails { std.compress.zstd.Error } {
+    let .Some(chunk) = metadata.row_groups[group].columns[column].meta_data else { return ([], []) }
+    let start = chunk.data_page_offset.to_u64()
+    let end = start + chunk.total_compressed_size.to_u64()
+    let page = file[start..end]
+    let body_start = find_v2_header_end(page)
+    let def_levels = page[body_start..body_start + def_len].to_vec()
+    let compressed = page[body_start + def_len..page.len()]
+    let values = if compressed.is_empty() {
+        []
+    } else {
+        std.compress.zstd.decompress(compressed, 1_048_576)?
+    }
+    (def_levels, values)
+}
+
+test "every type reads back with its NULL count" {
+    for case in 0u64..5 {
+        let rows = build_rows(100, { row =>
+            match case {
+                0 => false,
+                1 => true,
+                2 => row % 2 == 0,
+                3 => row < 50,
+                _ => row % 17 > 11,
+            }
+        })?
+        let file = encode_rows(rows)?
+        let metadata = parquet.read_metadata_slice(file)?
+        assert metadata.num_rows == 100 && metadata.row_groups.len() == 1
+        let nulls = rows.column(0).null_count()
+        for position in [0u64, 1, 4, 5, 6] {
+            let stats = parquet.stats_column_slice(file, metadata, position)?
+            assert stats.nulls == nulls && stats.count == 100 - nulls
+        }
+        if nulls == 100 { continue }
+
+        let numbers = parquet.stats_column_slice(file, metadata, 4)?
+        let first: u64 = if case == 2 { 1 } else if case == 3 { 50 } else { 0 }
+        assert numbers.min_int == first.to_i64() * 1_000 - 2_500
+        assert parquet.stats_column_slice(file, metadata, 1)?.min_float == first.to_f64() - 1.5
+    }
+}
+
+test "columns are optional and carry their logical types" {
+    let rows = build_rows(1, { _ => false })?
+    let file = encode_rows(rows)?
+    let metadata = parquet.read_metadata_slice(file)?
+    assert metadata.version == 2
+    let types = [leaf.phys_type for leaf in metadata.leaves]
+    assert types == [.Int64, .Double, .Boolean, .FixedLenByteArray, .Int64, .Int64, .ByteArray]
+    for index in 0..metadata.leaves.len() {
+        assert metadata.leaves[index].repetition == .Optional
+        let .Some(chunk) = metadata.row_groups[0].columns[index].meta_data else { return assert false }
+        assert chunk.codec == .Zstd
+        assert chunk.encodings == [.Plain, .Rle]
+    }
+    let decimal = metadata.schema[4]
+    assert decimal.type_length == .Some(16) && decimal.converted_type == .Some(5)
+    assert decimal.scale == .Some(4) && decimal.precision == .Some(38)
+    assert metadata.schema[7].converted_type == .Some(0)
+    for unit_field in [b"\x3C", b"\x2C"] {
+        let logical_type: Vec<u8> = b"\x8C\x12\x1C"
+        logical_type.push_bytes(unit_field)
+        logical_type.push_bytes([0u8; 5])
+        assert std.bytes.find(file, 0, file.len(), logical_type) < file.len()
+    }
+}
+
+test "decimals are stored with their highest byte first" {
+    let rows = build_batch([decimal_array([.Some(1), .None, .Some(-2), .Some(258)])?])?
+    let file = encode_rows(rows)?
+    let metadata = parquet.read_metadata_slice(file)?
+    let expected: Vec<u8> = []
+    expected.push_bytes([0u8; 15])
+    expected.push(1)
+    expected.resize_u8(expected.len() + 15, 0xFF)
+    expected.push(0xFE)
+    expected.push_bytes([0u8; 14])
+    expected.push_bytes(b"\x01\x02")
+    let (def_levels, values) = single_v2_page_parts(file, metadata, 0, 0, 2)?
+    assert def_levels == b"\x03\x0D"
+    assert values == expected
+}
+
+test "flags leave out NULLs before they are packed" {
+    let flags: Vec<Option<bool>> = [.Some(true), .None, .Some(false), .Some(true), .None, .Some(true)]
+    let rows = build_batch([flag_array(flags)])?
+    let file = encode_rows(rows)?
+    let metadata = parquet.read_metadata_slice(file)?
+    let (def_levels, values) = single_v2_page_parts(file, metadata, 0, 0, 2)?
+    assert def_levels == b"\x03\x2D"
+    assert values == b"\x0D"
+}
+
+test "definition levels mix runs and packed bits" {
+    let values: Vec<Option<i64>> = []
+    for row in 0u64..40 {
+        values.push(if row >= 3 && row < 20 || row == 39 { .None } else { .Some(1) })
+    }
+    let array = integer_array(values, .Int64)?
+    let body = encode_definition_levels_v2(array, 0, 40)
+    assert body.view_of() == b"\x03\x07\x18\x00\x26\x01\x02\x00"
+
+    let full = encode_definition_levels_v2(integer_array([.Some(1), .Some(2)], .Int64)?, 0, 2)
+    assert full.view_of() == b"\x04\x01"
+}
+
+test "row groups keep their offsets and an empty batch adds none" {
+    let first = build_rows(9, { row => row == 4 })?
+    let empty = arrow.RecordBatch.new_empty(first.schema().to_owned())?
+    let second = build_rows(20, { row => row >= 10 })?
+    let schema = first.schema().to_owned()
+    let file = write_groups(schema, [first, empty, second])?
+    let metadata = parquet.read_metadata_slice(file)?
+    assert [group.num_rows for group in metadata.row_groups] == [9, 20]
+    assert metadata.num_rows == 29
+    let texts = parquet.stats_column_slice(file, metadata, 6)?
+    assert texts.count == 18 && texts.nulls == 11
+    assert parquet.sum_column_slice(file, metadata, 0)?.sum.lo.to_i64() == 32_000 - 20_000 + 45_000 - 25_000
+}
+
+test "a file without rows keeps its columns" {
+    let schema = build_rows(1, { _ => false })?.schema().to_owned()
+    let empty = arrow.RecordBatch.new_empty(schema.clone())?
+    let file = encode_batch_parquet(schema, .None)?
+    assert file == encode_batch_parquet(schema, .Some(empty))?
+    let metadata = parquet.read_metadata_slice(file)?
+    assert metadata.leaves.len() == 7 && metadata.num_rows == 0 && metadata.row_groups.is_empty()
+}
+
+test "a column larger than a page is split" {
+    let filler = "x".repeat(1_000)
+    let texts: Vec<Option<str>> = []
+    for row in 0u64..3_001 {
+        texts.push(if row % 5 == 0 { .None } else { .Some("$row-$filler") })
+    }
+    let rows = build_batch([text_array(texts)])?
+    let values = std.bytes.Bytes.new()
+    let tracker = StatTracker {}
+    let end = push_array_values(mut values, rows.column(0), 0, 3_001, mut tracker)?
+    assert end < 3_001 && values.len() >= PAGE_TARGET_BYTES
+
+    let file = encode_rows(rows)?
+    let stats = parquet.stats_column_slice(file, parquet.read_metadata_slice(file)?, 0)?
+    assert stats.count == 2_400 && stats.nulls == 601
+}
+
+test "a page of NULLs ends at its row limit" {
+    let rows = build_batch([arrow.Array.Binary(
+        arrow.BinaryArray.from_parts(
+            .LargeUtf8,
+            arrow.Buffer.zeroed((PAGE_MAX_ROWS + 4) * 8),
+            arrow.Buffer.empty(),
+            arrow.NullBuffer.new_null(PAGE_MAX_ROWS + 3),
+            0,
+            PAGE_MAX_ROWS + 3,
+        )?,
+    )])?
+    let file = encode_rows(rows)?
+    assert file.len() < 1_000
+    let stats = parquet.stats_column_slice(file, parquet.read_metadata_slice(file)?, 0)?
+    assert stats.count == 0 && stats.nulls == PAGE_MAX_ROWS + 3
+}
+
+test "a file without columns is refused" {
+    let schema = arrow.Schema.new([])
+    assert (try ParquetTableWriter.new(schema)).err() == .Some(.EmptySchema)
+    assert (try encode_batch_parquet(schema, .None)).err() == .Some(.EmptySchema)
+}
+
+test "other types and other columns are refused" {
+    let narrow = build_batch([arrow.Array.from_i32s([1])])?
+    assert (try ParquetTableWriter.new(narrow.schema())).err() == .Some(.UnsupportedColumn { name: "c0" })
+
+    let writer = ParquetTableWriter.new(build_rows(1, { _ => false })?.schema())?
+    assert (try writer.encode_row_group(narrow)).err() == .Some(.SchemaMismatch)
+    assert writer.offset == 4 && writer.row_groups.is_empty()
+}
+
+test "an Arrow stream of single messages reads back" {
+    let first = build_rows(10, { row => row % 4 == 1 })?
+    let second = build_rows(3, { _ => true })?
+    let stream = encode_ipc_schema(first.schema())?
+    stream.push_bytes(encode_ipc_batch(first)?)
+    stream.push_bytes(encode_ipc_batch(second)?)
+    stream.push_bytes(encode_ipc_end())
+
+    let (schema, batches) = arrow.read_stream(stream)?
+    assert schema == first.schema()
+    assert schema.fields.all({ field => field.nullable })
+    assert [batch.num_rows() for batch in batches] == [10, 3]
+    for position in 0..7 {
+        assert batches[0].column(position).null_count() == 3 && batches[1].column(position).null_count() == 3
+    }
+    let arrow.Array.Primitive(decimals) = batches[0].column(3) else { return assert false }
+    let negative: i64 = -2_500
+    assert decimals.decimal128_at(0) == (negative.to_u64(), -1)
+    assert decimals.decimal128_at(4) == (1_500, 0)
+    assert stream == arrow.write_stream(schema, [first, second])?.into_vec()
+}
+
+test "a one-batch Arrow stream can be empty" {
+    let rows = build_rows(2, { _ => false })?
+    let (_, batches) = arrow.read_stream(encode_batch_ipc_stream(rows.schema(), .Some(rows.clone()))?)?
+    assert batches.len() == 1 && batches[0].num_rows() == 2
+
+    let (schema, none) = arrow.read_stream(encode_batch_ipc_stream(rows.schema(), .None)?)?
+    assert schema == rows.schema() && none.is_empty()
+    let other = build_batch([arrow.Array.from_i32s([1])])?
+    assert (try encode_batch_ipc_stream(rows.schema(), .Some(other))).err() == .Some(.SchemaMismatch)
+}
+
+test "dictionary encoding activates on low cardinality and falls back on high cardinality" {
+    let low_ints: Vec<Option<i64>> = []
+    let high_ints: Vec<Option<i64>> = []
+    let low_texts: Vec<Option<str>> = []
+    for row in 0u64..120 {
+        low_ints.push(if row % 11 == 0 { .None } else { .Some((row % 5).to_i64() - 2) })
+        high_ints.push(.Some(row.to_i64()))
+        low_texts.push(.Some("cat-${row % 3}"))
+    }
+    let rows = build_batch([
+        integer_array(low_ints, .Int64)?,
+        integer_array(high_ints, .Int64)?,
+        text_array(low_texts),
+    ])?
+    let file = encode_rows(rows)?
+    let metadata = parquet.read_metadata_slice(file)?
+
+    let .Some(low_meta) = metadata.row_groups[0].columns[0].meta_data else { return assert false }
+    let .Some(high_meta) = metadata.row_groups[0].columns[1].meta_data else { return assert false }
+    let .Some(text_meta) = metadata.row_groups[0].columns[2].meta_data else { return assert false }
+    assert low_meta.dictionary_page_offset.is_some()
+    assert low_meta.encodings == [.Plain, .Rle, .RleDictionary]
+    assert high_meta.dictionary_page_offset.is_none()
+    assert high_meta.encodings == [.Plain, .Rle]
+    assert text_meta.dictionary_page_offset.is_some()
+
+    let low_stats = parquet.stats_column_slice(file, metadata, 0)?
+    assert low_stats.min_int == -2 && low_stats.max_int == 2 && low_stats.nulls == 11
+    let text_stats = parquet.stats_column_slice(file, metadata, 2)?
+    assert text_stats.min_bytes == b"cat-0" && text_stats.max_bytes == b"cat-2"
+    let .Some(chunk_stat) = low_meta.statistics else { return assert false }
+    assert chunk_stat.null_count == .Some(11) && chunk_stat.distinct_count == .Some(5)
+}
+
+test "dictionary RLE handles bit widths 0 through 15" {
+    for distinct in [1u64, 2, 4, 8, 25, 200, 400, 20_000] {
+        let count = std.num.max(distinct * 2, 24)
+        let values: Vec<Option<i64>> = []
+        for row in 0..count {
+            values.push(.Some((row % distinct).to_i64()))
+        }
+        let rows = build_batch([integer_array(values, .Int64)?])?
+        let file = encode_rows(rows)?
+        let metadata = parquet.read_metadata_slice(file)?
+        let stats = parquet.stats_column_slice(file, metadata, 0)?
+        assert stats.count == count && stats.min_int == 0 && stats.max_int == (distinct - 1).to_i64()
+    }
+}
+
+test "utf8 statistic truncation preserves ordering and valid utf8 boundaries" {
+    let long_ascii = "a".repeat(80)
+    let (min_a, min_exact) = truncate_utf8_min(std.bytes.of_str(long_ascii))
+    assert !min_exact && min_a.len() == 64 && min_a == std.bytes.of_str("a".repeat(64))
+    let .Some((max_a, max_exact)) = truncate_utf8_max(std.bytes.of_str(long_ascii)) else { return assert false }
+    assert !max_exact && max_a.len() == 64 && max_a[63] == 98u8
+
+    let multi = "${"a".repeat(63)}ötail"
+    let (min_m, _) = truncate_utf8_min(std.bytes.of_str(multi))
+    assert min_m.len() == 63 && (try std.text.from_utf8_slice(min_m)).is_ok()
+    let .Some((max_m, _)) = truncate_utf8_max(std.bytes.of_str(multi)) else { return assert false }
+    assert max_m.len() == 63 && max_m[62] == 98u8
+
+    let max_scalars = "\u{10FFFF}".repeat(20)
+    assert truncate_utf8_max(std.bytes.of_str(max_scalars)).is_none()
+}
+
+test "float statistics omit bounds on NaN and normalize signed zero" {
+    let with_nan = build_batch([arrow.Array.from_f64_options([.Some(1.0), .Some(std.f64.NAN), .Some(2.0)])])?
+    let nan_meta = parquet.read_metadata_slice(encode_rows(with_nan)?)?
+    let .Some(nan_chunk) = nan_meta.row_groups[0].columns[0].meta_data else { return assert false }
+    let .Some(nan_stat) = nan_chunk.statistics else { return assert false }
+    assert !nan_stat.has_min_value && !nan_stat.has_max_value
+
+    let zeroes = build_batch([arrow.Array.from_f64_options([.Some(0.0), .Some(std.f64.from_bits(NEG_ZERO_BITS))])])?
+    let zero_meta = parquet.read_metadata_slice(encode_rows(zeroes)?)?
+    let .Some(zero_chunk) = zero_meta.row_groups[0].columns[0].meta_data else { return assert false }
+    let .Some(zero_stat) = zero_chunk.statistics else { return assert false }
+    assert std.bytes.load_u64_le(zero_stat.min_value, 0) == NEG_ZERO_BITS
+    assert std.bytes.load_u64_le(zero_stat.max_value, 0) == POS_ZERO_BITS
+}

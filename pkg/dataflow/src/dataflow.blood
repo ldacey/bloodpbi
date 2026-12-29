@@ -1,0 +1,420 @@
+/// Reads Power BI Dataflow model.json documents, Fabric Dataflow Gen2 folders and M section files.
+namespace bloodpbi.dataflow
+
+/// The semantic model and Power Query package read from a dataflow.
+@derive(Eq, Show)
+pub struct Decoded {
+    pub semantic_model: Option<bloodpbi.model.SemanticModel> = .None
+    pub mashup: Option<bloodpbi.model.MashupPackage> = .None
+}
+
+/// Whether a parsed JSON root describes a Common Data Model or Power BI Dataflow document.
+pub fn is_dataflow_json(root: std.json.DocNode) -> bool {
+    if !root.is_object() { return false }
+    if property(root, "pbi:mashup").is_some() { return true }
+
+    let .Some(entities) = property(root, "entities") else { return false }
+    if !entities.is_array() { return false }
+    if property(root, "version").is_some()
+        || property(root, "relationships").is_some()
+        || property(root, "referenceModels").is_some()
+        || property(root, "annotations").is_some() {
+        return true
+    }
+
+    let nodes = entities.elems()
+    while nodes.next(entities) is .Some(entity) {
+        if !entity.is_object() { return false }
+        if property(entity, "$$type").is_some()
+            || property(entity, "attributes").is_some()
+            || property(entity, "partitions").is_some()
+            || property(entity, "source").is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether text is a valid Power Query M section document.
+pub fn is_section_document(text: str) -> bool {
+    (try bloodpbi.mashup.parse_section_m(text)).is_ok()
+}
+
+/// Parses UTF-8 or UTF-16LE bytes of a model.json document or a standalone M section file.
+pub fn parse_bytes(bytes: [u8]) -> Decoded fails { Error } {
+    parse_single_file("", bytes)?
+}
+
+/// Parses the files of a dataflow folder: a model.json folder or a Fabric Dataflow Gen2 folder.
+pub fn parse_files(root: str, files: [bloodpbi.model.VirtualFile]) -> Decoded fails { Error } {
+    let prefix = if root.is_empty() { "" } else { "$root/" }
+    if find_exact_file(files, "${prefix}model.json") is .Some(index) {
+        return parse_single_file("${files[index].path}#", files[index].bytes)?
+    }
+
+    let .Some(script_index) = find_script_file(files, root, prefix) else {
+        fail Error { kind: .MissingPart, path: "${prefix}mashup.pq" }
+    }
+    let script_path = files[script_index].path.clone()
+    let script_text = decode_encoded_text(files[script_index].bytes, script_path)?
+    let queries = parse_m_queries(script_text, script_path)?
+    let package = bloodpbi.model.MashupPackage {
+        section_document: script_text
+        queries
+    }
+
+    if find_exact_file(files, "${prefix}.platform") is .Some(platform_index) {
+        let platform_path = "${files[platform_index].path}#"
+        let document = std.json.Doc.new()
+        load_json_object(files[platform_index].bytes, platform_path, mut document)?
+    }
+    if find_exact_file(files, "${prefix}queryMetadata.json") is .Some(metadata_index) {
+        let metadata_path = "${files[metadata_index].path}#"
+        let document = std.json.Doc.new()
+        load_json_object(files[metadata_index].bytes, metadata_path, mut document)?
+        let hidden_queries = std.BTreeSet.new<str>()
+        apply_mashup_metadata(document.root(), metadata_path, mut package, mut hidden_queries)?
+    }
+    Decoded { mashup: .Some(package) }
+}
+
+priv fn parse_single_file(path: str, bytes: [u8]) -> Decoded fails { Error } {
+    let text = decode_encoded_text(bytes, path)?
+    let raw: [u8] = text
+    let start: u64 = if raw.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let body = text[start..]
+    let trimmed = body.trim_view()
+    if trimmed.is_empty() { fail Error { kind: .MissingDataflow, path: path.clone() } }
+    if trimmed.starts_with("{") { return parse_model_json(raw[start..], start, path)? }
+    if trimmed.starts_with("[") {
+        if (try std.json.Doc.parse_bytes(raw[start..])).is_ok() {
+            fail Error { kind: .WrongType, path: path.clone() }
+        }
+        return parse_section_only(text, path)?
+    }
+    if trimmed.starts_with("section") || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return parse_section_only(text, path)?
+    }
+
+    let _ = std.json.Doc.parse_bytes(raw[start..]) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: path.clone(), at: start + at }
+    }
+    fail Error { kind: .WrongType, path: path.clone() }
+}
+
+priv fn parse_section_only(text: str, path: str) -> Decoded fails { Error } {
+    let queries = parse_m_queries(text, path)?
+    Decoded {
+        mashup: .Some(bloodpbi.model.MashupPackage {
+            section_document: text.clone()
+            queries
+        })
+    }
+}
+
+priv fn parse_model_json(bytes: [u8], base_offset: u64, path: str) -> Decoded fails { Error } {
+    let document = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: path.clone(), at: base_offset + at }
+    }
+    let root = document.root()
+    if !root.is_object() { fail Error { kind: .WrongType, path: path.clone() } }
+
+    let has_mashup = property(root, "pbi:mashup").is_some()
+    let has_entities = property(root, "entities").is_some()
+    let has_relationships = property(root, "relationships").is_some()
+    if !has_mashup && !has_entities { fail Error { kind: .MissingDataflow, path: path.clone() } }
+
+    let hidden_queries = std.BTreeSet.new<str>()
+    let mashup: Option<bloodpbi.model.MashupPackage> = if object_of(root, "pbi:mashup", path)? is .Some(mashup_node) {
+        .Some(read_mashup(mashup_node, join_path(path, "pbi:mashup"), mut hidden_queries)?)
+    } else {
+        .None
+    }
+
+    let tables = read_list(root, "entities", path, { node, item_path, _ =>
+        read_entity(node, item_path, hidden_queries)?
+    })?
+    let relationships = read_list(root, "relationships", path, read_relationship)?
+    let name = text_of(root, "name", path)?
+    let description = text_of(root, "description", path)?
+    let culture = text_of(root, "culture", path)?
+    let _ = text_of(root, "version", path)?
+
+    let semantic_model: Option<bloodpbi.model.SemanticModel> = if has_entities || has_relationships {
+        .Some(bloodpbi.model.SemanticModel {
+            name
+            description
+            culture
+            default_mode: .Import
+            tables
+            relationships
+        })
+    } else {
+        .None
+    }
+    Decoded { semantic_model, mashup }
+}
+
+priv fn load_json_object(bytes: [u8], path: str, mut document: std.json.Doc) fails { Error } {
+    let text = decode_encoded_text(bytes, path)?
+    let raw: [u8] = text
+    let start: u64 = if raw.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    document.parse_into(text[start..].clone()) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: path.clone(), at: start + at }
+    }
+    if !document.root().is_object() { fail Error { kind: .WrongType, path: path.clone() } }
+}
+
+priv fn decode_encoded_text(bytes: [u8], path: str) -> str fails { Error } {
+    bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail Error { kind: .InvalidText, path: path.clone(), at }
+    }
+}
+
+priv fn parse_m_queries(text: str, path: str) -> Vec<bloodpbi.model.MashupQuery> fails { Error } {
+    bloodpbi.mashup.parse_section_m(text) catch {
+        bloodpbi.mashup.Error { at, .. } => fail Error { kind: .InvalidSection, path: path.clone(), at }
+    }
+}
+
+priv fn read_mashup(
+    node: std.json.DocNode,
+    path: str,
+    mut hidden_queries: std.BTreeSet<str>,
+) -> bloodpbi.model.MashupPackage fails { Error } {
+    let document_text = text_of(node, "document", path)?
+    let queries = if document_text.trim_view().is_empty() {
+        []
+    } else {
+        parse_m_queries(document_text, join_path(path, "document"))?
+    }
+    let package = bloodpbi.model.MashupPackage {
+        section_document: document_text
+        queries
+    }
+    apply_mashup_metadata(node, path, mut package, mut hidden_queries)?
+    package
+}
+
+priv fn apply_mashup_metadata(
+    node: std.json.DocNode,
+    path: str,
+    mut package: bloodpbi.model.MashupPackage,
+    mut hidden_queries: std.BTreeSet<str>,
+) fails { Error } {
+    let fast_combine = bool_or(node, "fastCombine", false, path)?
+    let _ = bool_or(node, "allowNativeQueries", false, path)?
+    package.is_firewall_enabled = !fast_combine
+
+    let groups = read_list(node, "queryGroups", path, read_query_group)?
+    let resolved_groups = bloodpbi.mashup.group_paths(groups)
+    let .Some(entries) = object_of(node, "queriesMetadata", path)? else { return }
+
+    let metadata_path = join_path(path, "queriesMetadata")
+    let fields = entries.fields()
+    while fields.next(entries) is .Some(field) {
+        if field.value.is_null() { continue }
+        let key = field.key_str()
+        let entry_path = join_path(metadata_path, key)
+        if !field.value.is_object() { fail Error { kind: .WrongType, path: entry_path } }
+
+        let explicit_name = text_of(field.value, "queryName", entry_path)?
+        let target_name = if explicit_name.is_empty() { key } else { explicit_name }
+        if bool_or(field.value, "isHidden", false, entry_path)? {
+            let _ = hidden_queries.insert(bloodpbi.model.to_ascii_lower(target_name))
+        }
+        let is_load_enabled = bool_or(field.value, "loadEnabled", true, entry_path)?
+        let description = text_of(field.value, "description", entry_path)?
+        let group_id = text_of(field.value, "queryGroupId", entry_path)?
+        let result_type_name = text_of(field.value, "resultTypeName", entry_path)?
+        let result_type = if result_type_name.is_empty() {
+            text_of(field.value, "resultType", entry_path)?
+        } else {
+            result_type_name
+        }
+
+        let .Some(index) = find_query_index(package.queries, target_name) else { continue }
+        package.queries[index].is_load_enabled = is_load_enabled
+        if !description.is_empty() { package.queries[index].description = description }
+        if !result_type.is_empty() { package.queries[index].result_type = result_type }
+        if !group_id.is_empty() {
+            let group_key = bloodpbi.model.to_ascii_lower(group_id)
+            package.queries[index].query_group = resolved_groups.get_cloned(group_key) ?? group_id
+        }
+    }
+}
+
+priv fn read_query_group(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.mashup.QueryGroup fails { Error } {
+    bloodpbi.mashup.QueryGroup {
+        id: required_non_empty(node, "id", path)?
+        name: required_non_empty(node, "name", path)?
+        parent_id: text_of(node, "parentId", path)?
+    }
+}
+
+priv fn find_query_index(queries: [bloodpbi.model.MashupQuery], name: str) -> Option<u64> {
+    if queries.find_index({ query => query.name == name }) is .Some(index) { return .Some(index) }
+    queries.find_index { query => bloodpbi.model.eq_ignore_ascii_case(query.name, name) }
+}
+
+priv fn read_entity(
+    node: std.json.DocNode,
+    path: str,
+    hidden_queries: std.BTreeSet<str>,
+) -> bloodpbi.model.Table fails { Error } {
+    let entity_kind = text_of(node, "$$type", path)?
+    let is_reference = is_reference_entity(entity_kind, path)?
+    let name = required_non_empty(node, "name", path)?
+    let default_hidden = hidden_queries.contains(bloodpbi.model.to_ascii_lower(name))
+    let columns = read_list(node, "attributes", path, read_attribute)?
+    let partitions = read_entity_partitions(node, path, name, is_reference)?
+    bloodpbi.model.Table {
+        name
+        columns
+        partitions
+        description: text_of(node, "description", path)?
+        is_hidden: bool_or(node, "isHidden", default_hidden, path)?
+    }
+}
+
+priv fn is_reference_entity(entity_kind: str, path: str) -> bool fails { Error } {
+    if entity_kind.is_empty()
+        || bloodpbi.model.eq_ignore_ascii_case(entity_kind, "LocalEntity")
+        || bloodpbi.model.eq_ignore_ascii_case(entity_kind, "cdm:LocalEntity") {
+        return false
+    }
+    if bloodpbi.model.eq_ignore_ascii_case(entity_kind, "ReferenceEntity")
+        || bloodpbi.model.eq_ignore_ascii_case(entity_kind, "cdm:ReferenceEntity") {
+        return true
+    }
+    fail property_error(.UnknownValue, "$$type", path)
+}
+
+priv fn read_entity_partitions(
+    node: std.json.DocNode,
+    path: str,
+    entity_name: str,
+    is_reference: bool,
+) -> Vec<bloodpbi.model.Partition> fails { Error } {
+    let partitions = read_list(node, "partitions", path, { part_node, part_path, part_index =>
+        read_cdm_partition(part_node, part_path, part_index, entity_name)?
+    })?
+    if !is_reference || !partitions.is_empty() { return partitions }
+
+    let top_model_id = text_of(node, "modelId", path)?
+    let source_entity = ""
+    let nested_model_id = ""
+    if property(node, "source") is .Some(source_node) {
+        if source_node.as_str() is .Some(source_text) {
+            source_entity = source_text
+        } else if source_node.is_object() {
+            let source_path = join_path(path, "source")
+            source_entity = text_of(source_node, "entityName", source_path)?
+            nested_model_id = text_of(source_node, "modelId", source_path)?
+        } else {
+            fail property_error(.WrongType, "source", path)
+        }
+    }
+    partitions.push(bloodpbi.model.Partition {
+        name: entity_name.clone()
+        kind: .Entity
+        mode: .Import
+        data_source: if top_model_id.is_empty() { nested_model_id } else { top_model_id }
+        entity_name: if source_entity.is_empty() { entity_name.clone() } else { source_entity }
+    })
+    partitions
+}
+
+priv fn read_cdm_partition(
+    node: std.json.DocNode,
+    path: str,
+    index: u64,
+    entity_name: str,
+) -> bloodpbi.model.Partition fails { Error } {
+    let partition_name = text_of(node, "name", path)?
+    bloodpbi.model.Partition {
+        name: if partition_name.is_empty() { "${entity_name}_$index" } else { partition_name }
+        kind: .Entity
+        mode: .Import
+        data_source: text_of(node, "location", path)?
+        entity_name: entity_name.clone()
+    }
+}
+
+priv fn read_attribute(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.Column fails { Error } {
+    let raw_type = text_of(node, "dataType", path)?
+    bloodpbi.model.Column {
+        name: required_non_empty(node, "name", path)?
+        kind: .Data
+        data_type: known(cdm_data_type(raw_type), raw_type, .Unknown, "dataType", path)?
+        description: text_of(node, "description", path)?
+    }
+}
+
+priv fn cdm_data_type(name: str) -> Option<bloodpbi.model.DataType> {
+    if bloodpbi.model.DataType.from_name(name) is .Some(kind) { return .Some(kind) }
+    match bloodpbi.model.to_ascii_lower(name) {
+        "unclassified" => .Some(.Unknown),
+        "guid" | "json" | "char" => .Some(.String),
+        "int32" | "int16" | "byte" => .Some(.Int64),
+        "float" => .Some(.Double),
+        "currency" => .Some(.Decimal),
+        "datetimeoffset" | "date" | "time" => .Some(.DateTime),
+        _ => .None,
+    }
+}
+
+priv fn read_relationship(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.Relationship fails { Error } {
+    let relationship_kind = text_of(node, "$$type", path)?
+    if !relationship_kind.is_empty()
+        && !bloodpbi.model.eq_ignore_ascii_case(relationship_kind, "SingleKeyRelationship")
+        && !bloodpbi.model.eq_ignore_ascii_case(relationship_kind, "cdm:SingleKeyRelationship") {
+        fail property_error(.UnknownValue, "$$type", path)
+    }
+
+    let from_node = required_object(node, "fromAttribute", path)?
+    let from_path = join_path(path, "fromAttribute")
+    let to_node = required_object(node, "toAttribute", path)?
+    let to_path = join_path(path, "toAttribute")
+    bloodpbi.model.Relationship {
+        name: text_of(node, "name", path)?
+        from_table: required_non_empty(from_node, "entityName", from_path)?
+        from_column: required_non_empty(from_node, "attributeName", from_path)?
+        to_table: required_non_empty(to_node, "entityName", to_path)?
+        to_column: required_non_empty(to_node, "attributeName", to_path)?
+    }
+}
+
+priv fn find_exact_file(files: [bloodpbi.model.VirtualFile], path: str) -> Option<u64> {
+    files.find_index { file => bloodpbi.model.eq_ignore_ascii_case(file.path, path) }
+}
+
+priv fn find_script_file(
+    files: [bloodpbi.model.VirtualFile],
+    root: str,
+    prefix: str,
+) -> Option<u64> {
+    if find_exact_file(files, "${prefix}mashup.pq") is .Some(index) { return .Some(index) }
+    files.find_index { file =>
+        bloodpbi.model.to_ascii_lower(file.path).ends_with(".pq")
+            && bloodpbi.model.eq_ignore_ascii_case(parent_folder(file.path), root)
+    }
+}
+
+priv fn parent_folder(path: str) -> str {
+    let name = bloodpbi.model.path_basename(path)
+    if name.len() == path.len() { return "" }
+    path[..path.len() - name.len() - 1].clone()
+}

@@ -1,0 +1,211 @@
+/// Reads .pbix and .pbit archives without holding the DataModel part.
+namespace bloodpbi.frontend
+
+/// The largest archive that is read: 64 GiB.
+priv const MAX_ARCHIVE_BYTES: u64 = 68_719_476_736
+
+/// How much of a part is checked at a time.
+priv const CHECK_BYTES: u64 = 1_048_576
+
+/// How many bytes the parts of an archive may take once they are unpacked.
+@derive(Copy)
+priv struct PartLimits {
+    /// The size of a DataModel part stored without compression, which is never held: 64 GiB.
+    max_data_model_bytes: u64 = 68_719_476_736
+    /// The size of a compressed DataModel part, which has to be unpacked in memory: 1 GiB.
+    max_unpacked_model_bytes: u64 = 1_073_741_824
+    /// The size of all other parts together: 1 GiB.
+    max_other_bytes: u64 = 1_073_741_824
+}
+
+/// One part of an archive. The offset is where its stored bytes start in the archive, and the
+/// checksum is the CRC-32 of the unpacked bytes.
+@derive(Eq, Show)
+pub struct ArchivePart {
+    pub path: str
+    pub method: zip.Method
+    pub offset: u64
+    pub stored_bytes: u64
+    pub size: u64
+    pub crc32: u32
+}
+
+/// The parts of an archive. The DataModel is only located, because it can be larger than memory.
+pub struct Archive {
+    pub data_model: Option<ArchivePart>
+    pub files: Vec<bloodpbi.model.VirtualFile>
+}
+
+/// Opens an archive in memory, unpacks its small parts and checks every checksum. The DataModel is
+/// not copied unless it is compressed.
+pub fn open_archive(bytes: [u8]) -> Archive fails { Error } {
+    let archive = read_archive(bytes.len(), PartLimits {}, { at, count => bytes[at..at + count].to_vec() })?
+    if archive.data_model is .Some(part) && part.method is .Stored { require_checksum(part, std.hash.crc32(part.view_stored(bytes)?))? }
+    archive
+}
+
+/// Opens an archive of total_bytes through read_at, which returns the count bytes at an offset of
+/// the archive, and unpacks its small parts. No byte of the DataModel is read, and
+/// ArchivePart.check_at checks it.
+pub fn open_archive_at(total_bytes: u64, read_at: (u64, u64) -> Vec<u8> fails E) -> Archive fails { Error, E } {
+    read_archive(total_bytes, PartLimits {}, read_at)?
+}
+
+/// The stored bytes of a part inside the archive it came from.
+pub fn ArchivePart.view_stored(part: ArchivePart, bytes: [u8]) -> [u8] fails { Error } {
+    if part.offset > bytes.len() || bytes.len() - part.offset < part.stored_bytes {
+        fail .Archive { path: part.path.clone(), cause: .Truncated }
+    }
+    bytes[part.offset..part.offset + part.stored_bytes]
+}
+
+/// Checks the size and the checksum of a part through read_at. A part stored without compression
+/// is read in pieces of 1 MiB.
+pub fn ArchivePart.check_at(part: ArchivePart, read_at: (u64, u64) -> Vec<u8> fails E) fails { Error, E } {
+    if part.method is .Deflated {
+        part.unpack_at(read_at)?
+        return
+    }
+
+    let checksum: u32 = 0
+    let done: u64 = 0
+    while done < part.stored_bytes {
+        let count = std.num.min(CHECK_BYTES, part.stored_bytes - done)
+        checksum = std.hash.crc32_from(checksum, read_part_bytes(part, done, count, read_at)?)
+        done += count
+    }
+    require_checksum(part, checksum)?
+}
+
+/// Reads a whole part through read_at, unpacks it and checks its checksum. The caller has to bound
+/// its size first.
+pub fn ArchivePart.unpack_at(part: ArchivePart, read_at: (u64, u64) -> Vec<u8> fails E) -> Vec<u8> fails { Error, E } {
+    let bytes = read_part_bytes(part, 0, part.stored_bytes, read_at)?
+    if part.method is .Deflated {
+        bytes = std.compress.deflate.inflate_raw(bytes, part.size) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail .Archive { path: part.path.clone(), cause: .SizeMismatch },
+            _ => fail .Archive { path: part.path.clone(), cause: .Malformed },
+        }
+    }
+    if bytes.len() != part.size { fail .Archive { path: part.path.clone(), cause: .SizeMismatch } }
+    require_checksum(part, std.hash.crc32(bytes))?
+    bytes
+}
+
+priv fn read_part_bytes(
+    part: ArchivePart,
+    start: u64,
+    count: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    read_exactly(part.offset + start, count, read_at) catch {
+        Error.Archive { cause, .. } => fail .Archive { path: part.path.clone(), cause },
+        _ => ?
+    }
+}
+
+priv fn require_checksum(part: ArchivePart, checksum: u32) fails { Error } {
+    if checksum != part.crc32 { fail .Archive { path: part.path.clone(), cause: .CrcMismatch } }
+}
+
+/// Locates every part and unpacks all of them but the DataModel.
+priv fn read_archive(
+    total_bytes: u64,
+    limits: PartLimits,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Archive fails { Error, E } {
+    if total_bytes > MAX_ARCHIVE_BYTES {
+        fail .Archive { path: "", cause: .ArchiveTooLarge { size: total_bytes, limit: MAX_ARCHIVE_BYTES } }
+    }
+    let entries = read_directory_entries(total_bytes, read_at)?
+
+    let archive = Archive { data_model: .None, files: [] }
+    let other_bytes: u64 = 0
+    for entry in entries {
+        let path = part_path(entry.name)
+        if entry.name.ends_with("/") {
+            locate_part(entry, path, read_at)?
+            continue
+        }
+
+        let is_data_model = bloodpbi.model.eq_ignore_ascii_case(path, DATA_MODEL_NAME)
+        if is_data_model && archive.data_model.is_some() { fail .DuplicatePath { path } }
+        if is_data_model { require_model_size(entry, path, limits)? } else {
+            require_other_size(entry, path, limits, other_bytes)?
+            other_bytes += entry.size
+        }
+
+        let part = locate_part(entry, path, read_at)?
+        if is_data_model {
+            archive.data_model = .Some(part)
+        } else {
+            archive.files.push(bloodpbi.model.VirtualFile { path: part.path.clone(), bytes: part.unpack_at(read_at)? })
+        }
+    }
+    archive
+}
+
+priv fn require_model_size(entry: DirectoryEntry, path: str, limits: PartLimits) fails { Error } {
+    let limit = if entry.method is .Stored { limits.max_data_model_bytes } else { limits.max_unpacked_model_bytes }
+    let size = std.num.max(entry.size, entry.stored_bytes)
+    if size > limit { fail .Archive { path: path.clone(), cause: .EntryTooLarge { size, limit } } }
+}
+
+/// Checks one part against the bytes that the parts before it left. The compressed bytes of a part
+/// are held only while it is unpacked, so they have the whole limit.
+priv fn require_other_size(entry: DirectoryEntry, path: str, limits: PartLimits, used: u64) fails { Error } {
+    let limit = limits.max_other_bytes
+    if entry.size > limit - used {
+        fail .Archive { path: path.clone(), cause: .AggregateTooLarge { used, size: entry.size, limit } }
+    }
+    if entry.stored_bytes > limit {
+        fail .Archive { path: path.clone(), cause: .EntryTooLarge { size: entry.stored_bytes, limit } }
+    }
+}
+
+priv fn locate_part(
+    entry: DirectoryEntry,
+    path: str,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> ArchivePart fails { Error, E } {
+    let offset = locate_stored_bytes(entry, read_at) catch {
+        Error.Archive { cause, .. } => fail .Archive { path: path.clone(), cause },
+        _ => ?
+    }
+    ArchivePart {
+        path: path.clone()
+        method: entry.method
+        offset
+        stored_bytes: entry.stored_bytes
+        size: entry.size
+        crc32: entry.crc32
+    }
+}
+
+/// Decodes the parts of an archive. They decide between the two kinds, and the given kind holds for
+/// an archive without a model. The files of the artifact leave out the DataModel part.
+priv fn decode_parts(
+    path: str,
+    kind: bloodpbi.model.ArtifactKind,
+    move archive: Archive,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> bloodpbi.model.Artifact fails { Error, E } {
+    let parts = locate_parts(archive.files)?
+    if archive.data_model.is_none() && !has_any_part(parts) { fail .UnknownFormat { path: path.clone() } }
+
+    let artifact = bloodpbi.model.Artifact { kind, name: artifact_name(path) }
+    if archive.data_model is .Some(data_model) {
+        if parts.model is .Some(other) { fail .Ambiguous { first: DATA_MODEL_NAME, second: other.path.clone() } }
+        artifact.kind = .Pbix
+        if data_model.method is .Stored {
+            add_data_model_at(mut artifact, data_model.size, { at, count => read_at(data_model.offset + at, count)? })?
+        } else {
+            add_data_model(mut artifact, data_model.unpack_at(read_at)?)?
+        }
+    } else if parts.model.is_some() {
+        artifact.kind = .Pbit
+    }
+    add_parts(mut artifact, parts, archive.files)?
+    artifact.files = std.mem.take(mut archive.files)
+    artifact
+}

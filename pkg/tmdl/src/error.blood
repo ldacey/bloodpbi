@@ -1,0 +1,24 @@
+/// Typed failures of the TMDL reader.
+namespace bloodpbi.tmdl
+
+/// Input the reader refused. The path names the file, and the line counts from 1. A failure that
+/// belongs to no single line has line 0.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub path: str = ""
+    pub line: u64 = 0
+}
+
+/// Why the reader refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidText
+    InvalidIndent
+    InvalidSyntax
+    UnterminatedExpression
+    UnknownValue
+    MissingValue
+    DuplicateObject
+    MissingModel
+}

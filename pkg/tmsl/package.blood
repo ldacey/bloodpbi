@@ -1,0 +1,9 @@
+/// TMSL (model.bim and DataModelSchema) reader. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.tmsl"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+    ]
+}

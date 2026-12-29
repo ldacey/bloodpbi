@@ -1,0 +1,137 @@
+# bloodpbi
+
+`bloodpbi` reads Power BI files, project folders, and Dataflows on Linux and macOS without Windows or Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, and SQL formulas, convert models to TMDL, and diff two versions of a report.
+
+## Install
+
+Download a prebuilt archive from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases) and extract `bloodpbi` onto `PATH` (no Blood or Python toolchain required):
+
+| Platform | Archive | CLI install command |
+|---|---|---|
+| Linux x86_64 | `bloodpbi-linux-x86_64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-linux-x86_64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
+| Linux arm64 | `bloodpbi-linux-arm64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-linux-arm64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
+| macOS Apple Silicon | `bloodpbi-macos-arm64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-macos-arm64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
+
+Make sure `~/.local/bin` exists and is on `PATH` (`mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"`), or [build from source](#build-from-source) with `just install`.
+
+## CLI Usage
+
+The repository includes twelve MIT-licensed `.pbix` sample files under `fixtures/mit-samples/` that work with every command below.
+
+```bash
+bloodpbi inspect Sales.pbix
+bloodpbi audit --fail-on-error Sales.pbix
+bloodpbi audit --jsonl Sales.pbip
+bloodpbi export-table --table FactSales --out fact_sales.parquet Sales.pbix
+bloodpbi export-table --table FactSales --column OrderDate --column Amount --out - Sales.pbix > fact_sales.ipc
+bloodpbi export-tables --out-dir tables/ --format parquet Sales.pbix
+bloodpbi export-catalog --out-dir catalog/ --format parquet Sales.pbix
+bloodpbi expressions Sales.pbix | bloodglot batch --to duckdb > compiled.jsonl
+bloodpbi convert-tmdl --out-dir Sales.SemanticModel/ Sales.pbix
+bloodpbi diff Before.pbix After.pbip
+```
+
+- `inspect` prints the semantic model, report pages and visuals, Power Query definitions, and table storage sizes as JSON.
+- `audit` checks 11 model, visual, relationship, row-level security, and storage rules (`--fail-on-error` exits with status `1` when any broken reference or error-level finding is found).
+- `export-table` and `export-tables` write embedded table rows to Parquet or Arrow IPC files, or stream Arrow IPC to standard output when `--out -` is passed.
+- `export-catalog` writes 12 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
+- `expressions` extracts every Power Query M, DAX, and native SQL formula as JSON Lines ready to pipe into `bloodglot batch`.
+- `convert-tmdl` writes a Git-friendly `definition/*.tmdl` folder tree, and `diff` compares models, visuals, and storage sizes across any two supported formats.
+
+## DuckDB and Polars
+
+Export any table from a `.pbix` file to Parquet and query it directly in DuckDB or Polars, or pass `--column` to decode only the columns your query needs:
+
+```bash
+bloodpbi export-table \
+  --table Sales \
+  --column OrderDateKey \
+  --column SalesTerritoryKey \
+  --column "Sales Amount" \
+  --out sales.parquet \
+  fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+
+duckdb -c "SELECT SalesTerritoryKey, SUM(\"Sales Amount\") AS total_sales FROM read_parquet('sales.parquet') GROUP BY 1 ORDER BY 2 DESC;"
+```
+
+To skip writing files on disk in Python, stream `--out -` straight into `polars.read_ipc_stream`:
+
+```python
+import subprocess
+from pathlib import Path
+
+import polars
+
+
+def read_pbix_table(pbix_path: Path, table_name: str) -> polars.DataFrame:
+    """Streams one table from a .pbix file directly into a Polars DataFrame.
+
+    Args:
+        pbix_path: Path to the .pbix file.
+        table_name: Name of the table to read.
+    """
+    completed = subprocess.run(
+        ["bloodpbi", "export-table", "--table", table_name, "--out", "-", str(pbix_path)],
+        capture_output=True,
+        check=True,
+    )
+
+    return polars.read_ipc_stream(completed.stdout)
+```
+
+See [docs/duckdb-and-polars.md](docs/duckdb-and-polars.md) for multi-report Parquet catalog queries covering unused column bytes, measure-to-visual lineage, and row-level security filters.
+
+## Supported Formats
+
+`bloodpbi` detects the input format automatically from the file or folder:
+
+- **Power BI Desktop reports (`.pbix`)**: embedded data tables, semantic model, report visuals (legacy `Report/Layout` and PBIR), and Power Query M definitions, including multi-gigabyte ZIP64 files up to 64 GiB.
+- **Power BI templates (`.pbit`)**: `DataModelSchema` JSON, report visuals, and Power Query M queries.
+- **Power BI Projects (`.pbip`)**: Git-tracked `definition/*.tmdl` or `model.bim` semantic models paired with PBIR `visual.json` or `report.json` report folders.
+- **Power BI and Fabric Dataflows**: Gen1 `model.json` schemas and queries, Gen2 `*.Dataflow` folders (`mashup.pq` and `queryMetadata.json`), and standalone `.pq` files.
+- **Standalone tabular files**: `model.bim`, `definition/*.tmdl` folders, `DataMashup` packages, Analysis Services `.abf` backups, and `metadata.sqlitedb` catalogs.
+
+## Benchmarks vs `pbixray`
+
+Measured across the 11 model-bearing sample `.pbix` files (`91` tables, `891,795` rows, `26.61` MB on disk) and a 10 GiB `.pbix` archive on an AMD Ryzen 7 9800X3D Linux machine (`just bench`):
+
+| Workload | `bloodpbi` | `pbixray` `0.15.6` |
+|---|---|---|
+| Read metadata across 11 `.pbix` files | `116.8 ms` (12-table Arrow catalog) / `138.0 ms` (CLI `inspect`) | `174.1 ms` (9 metadata properties) |
+| Read all 91 tables (`891,795` rows) into Arrow / Polars | `143.7 ms` to PyArrow / `151.6 ms` to Polars | `1,303.1 ms` to PyArrow (`892.8 ms` to pandas) |
+| Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `38.8 ms` to Polars (`34.1 ms` reading 1 column) | `337.2 ms` to pandas |
+| Peak memory across all 91 sample tables | `93.3 MiB` to `112.4 MiB` | `299.5 MiB` |
+| Stream a 10 GiB `.pbix` archive under a 512 MiB memory limit | `22.0` to `22.7 MiB` CLI peak memory (`1.1` to `29.7 ms`) | `MemoryError` (unless `on_disk=True` writes a 10 GiB temp file) |
+
+Full methodology, column-projection timings, and trade-offs (including when `pip install pbixray` is simpler) are in [docs/benchmarks-and-pbixray.md](docs/benchmarks-and-pbixray.md).
+
+## Build from Source
+
+Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+just install
+just check
+```
+
+`just install` builds release targets and copies `bloodpbi` into `~/.local/bin` (override with `PREFIX=/custom/dir just install`). Each release archive and `just release` build also produces `libbloodpbi.so` (or `.dylib`), `bloodpbi.h`, and `bloodpbi.wasm` for embedding in C, Rust, Node.js, or browsers (see [docs/cabi-and-wasm.md](docs/cabi-and-wasm.md)).
+
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [Getting Started](docs/getting-started.md) | Install options, runnable CLI walkthroughs on `fixtures/mit-samples/`, flags, exit codes, and supported file types |
+| [DuckDB and Polars](docs/duckdb-and-polars.md) | Exporting Parquet and Arrow IPC streams, `--out -` Python pipes, and SQL/Polars queries for storage bloat, visual lineage, and RLS |
+| [Catalog and Audit Reference](docs/catalog-and-audit-reference.md) | Column schemas for all 12 catalog tables, data type mappings, the 11 audit rules, expression IDs, and diff rules |
+| [Benchmarks vs `pbixray`](docs/benchmarks-and-pbixray.md) | Row-by-row parity checks, speed, column projection, memory usage, and feature comparison with `pbixray` |
+| [C Library and WebAssembly](docs/cabi-and-wasm.md) | Embedding `libbloodpbi` (`ctypes`, `ArrowArrayStream`, C11) and `bloodpbi.wasm` (Node.js and browsers) |
+| [Architecture](docs/architecture.md) | Internal package layout, Blood capability boundaries, streaming decoders, and clean-room license notes |
+| [Agent Skill](skills/bloodpbi/SKILL.md) | Step-by-step workflow guide for coding agents inspecting, auditing, and querying Power BI estates |
+| [Contributing](CONTRIBUTING.md) | Test gate, licensing rules, branch workflow, and commit conventions |
+
+## License
+
+`bloodpbi` is released under the MIT License (`LICENSE`). External specifications and clean-room boundaries are recorded in `docs/license_audit.json`.

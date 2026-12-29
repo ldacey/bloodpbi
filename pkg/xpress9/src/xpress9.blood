@@ -1,0 +1,42 @@
+/// Decompresses XPress9 blocks and the Power BI DataModel streams built from them. The layout follows
+/// the MIT-licensed Extensible Storage Engine sources in dev/ese/src/_xpress9.
+namespace bloodpbi.xpress9
+
+/// Input that the decoder refused. The offset at counts bytes from the start of the input.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub at: u64
+}
+
+/// Why the decoder refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Truncated
+    UnknownBanner
+    BadMagic
+    BadHeaderChecksum
+    BadHeader
+    BadSequence
+    BadHuffmanTable
+    BadMatch
+    SizeMismatch
+    OutputTooLarge
+    /// The stream declares more chunks than an index holds.
+    TooManyChunks
+    /// A requested range is out of order, overlaps the one before it or passes the end of the
+    /// output. The offset at is then the start of the range in the output.
+    BadRange
+}
+
+/// Decompresses the raw blocks of one session. The output never passes max_output_bytes.
+pub fn decompress(bytes: [u8], max_output_bytes: u64) -> Vec<u8> fails { Error } {
+    let output: Vec<u8> = []
+    let session = new_session(0)
+
+    let at: u64 = 0
+    while at < bytes.len() {
+        at = decode_block(bytes, at, max_output_bytes, mut session, mut output)?
+    }
+    output
+}

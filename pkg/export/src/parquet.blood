@@ -1,0 +1,283 @@
+/// Writes analytical Parquet V2 files with Zstd compression, dictionary encoding, statistics and
+/// page indexes for both catalog tables and streaming Arrow record batches.
+namespace bloodpbi.export
+
+/// Encodes a catalog table as a complete Parquet V2 file with Zstd and page indexes.
+priv fn encode_parquet(table: CatalogTable) -> Vec<u8> fails { Error } {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(PARQUET_MAGIC)
+
+    let row_groups: Vec<RowGroupSpan> = []
+    if table.row_count > 0 {
+        let scratch = std.compress.zstd.CompressScratch.new()
+        let chunks: Vec<ColumnChunkMeta> = Vec.with_capacity(table.columns.len())
+        for column in table.columns {
+            chunks.push(encode_catalog_column(mut file, 0, column.values, table.row_count, mut scratch)?)
+        }
+        row_groups.push(RowGroupSpan { row_count: table.row_count, chunks })
+        write_page_indexes(mut file, 0, mut row_groups)?
+    }
+
+    let footer = encode_file_metadata(table, row_groups)
+    if footer.len() > std.u32.MAX.to_u64() { fail .SizeLimit }
+    file.push_bytes(footer)
+    file.push_u32_le(footer.len().to_u32())
+    file.push_bytes(PARQUET_MAGIC)
+    file.into_vec()
+}
+
+/// Encodes the Parquet V2 FileMetaData footer for a catalog table.
+priv fn encode_file_metadata(table: CatalogTable, row_groups: [RowGroupSpan]) -> std.bytes.Bytes {
+    let footer = new_thrift_writer()
+    thrift_push_integer(mut footer, 1, THRIFT_I32, 2)
+    thrift_open_list(mut footer, 2, THRIFT_STRUCT, table.columns.len() + 1)
+    thrift_open_item(mut footer)
+    thrift_push_text(mut footer, 4, "schema")
+    thrift_push_integer(mut footer, 5, THRIFT_I32, table.columns.len().to_i64())
+    thrift_close_struct(mut footer)
+    for column in table.columns { push_schema_element(mut footer, column) }
+
+    thrift_push_integer(mut footer, 3, THRIFT_I64, table.row_count.to_i64())
+    thrift_open_list(mut footer, 4, THRIFT_STRUCT, row_groups.len())
+    for group in row_groups { push_catalog_row_group(mut footer, table.columns, group) }
+
+    thrift_push_text(mut footer, 6, "bloodpbi")
+    push_column_orders(mut footer, table.columns.len())
+    thrift_close_struct(mut footer)
+    footer.out.clone()
+}
+
+/// Writes the SchemaElement for one required catalog column.
+priv fn push_schema_element(mut footer: ThriftWriter, column: CatalogColumn) {
+    thrift_open_item(mut footer)
+    thrift_push_integer(mut footer, 1, THRIFT_I32, physical_type(column.values))
+    thrift_push_integer(mut footer, 3, THRIFT_I32, REPETITION_REQUIRED)
+    thrift_push_text(mut footer, 4, column.name)
+    if column.values is .Text(_) {
+        thrift_push_integer(mut footer, 6, THRIFT_I32, CONVERTED_UTF8)
+        thrift_open_struct(mut footer, 10)
+        thrift_push_empty_struct(mut footer, LOGICAL_STRING)
+        thrift_close_struct(mut footer)
+    }
+    thrift_close_struct(mut footer)
+}
+
+/// Writes one RowGroup for a catalog table.
+priv fn push_catalog_row_group(mut footer: ThriftWriter, columns: [CatalogColumn], group: RowGroupSpan) {
+    thrift_open_item(mut footer)
+    thrift_open_list(mut footer, 1, THRIFT_STRUCT, columns.len())
+    let total_uncompressed: u64 = 0
+    let total_compressed: u64 = 0
+    for position in 0..columns.len() {
+        let column = columns[position]
+        let chunk = group.chunks[position]
+        push_column_chunk(mut footer, column.name, physical_type(column.values), chunk, group.row_count)
+        total_uncompressed += chunk.total_uncompressed_size
+        total_compressed += chunk.total_compressed_size
+    }
+    thrift_push_integer(mut footer, 2, THRIFT_I64, total_uncompressed.to_i64())
+    thrift_push_integer(mut footer, 3, THRIFT_I64, group.row_count.to_i64())
+    thrift_push_integer(mut footer, 6, THRIFT_I64, total_compressed.to_i64())
+    thrift_close_struct(mut footer)
+}
+
+/// Returns the Parquet PhysicalType code for a catalog column.
+priv fn physical_type(values: ColumnValues) -> i64 {
+    match values {
+        .Flag(_) => PHYSICAL_BOOLEAN,
+        .Integer(_) => PHYSICAL_INT64,
+        .Real(_) => PHYSICAL_DOUBLE,
+        .Text(_) => PHYSICAL_BYTE_ARRAY,
+    }
+}
+
+/// Writes one Parquet V2 file in streaming row-group pieces without retaining row-group bytes.
+pub struct ParquetTableWriter {
+    priv schema: arrow.Schema
+    /// The byte offset in the output file after the last emitted row group.
+    priv offset: u64
+    priv row_groups: Vec<RowGroupSpan>
+    priv zstd_scratch: std.compress.zstd.CompressScratch
+}
+
+/// The magic bytes that start a Parquet file.
+pub fn ParquetTableWriter.header_bytes() -> [u8] {
+    b"PAR1"
+}
+
+/// Starts a Parquet V2 file with at least one supported column.
+pub fn ParquetTableWriter.new(schema: arrow.Schema) -> ParquetTableWriter fails { Error } {
+    if schema.fields.is_empty() { fail .EmptySchema }
+    for field in schema.fields {
+        if !is_supported_type(field.data_type) { fail .UnsupportedColumn { name: field.name.clone() } }
+    }
+    ParquetTableWriter {
+        schema: schema.clone(),
+        offset: PARQUET_MAGIC.len(),
+        row_groups: [],
+        zstd_scratch: std.compress.zstd.CompressScratch.new(),
+    }
+}
+
+/// Encodes a batch as the next row group of the file.
+pub fn ParquetTableWriter.encode_row_group(
+    mut writer: ParquetTableWriter,
+    batch: arrow.RecordBatch,
+) -> Vec<u8> fails { Error } {
+    if batch.schema() != writer.schema { fail .SchemaMismatch }
+    if batch.num_rows() == 0 { return [] }
+
+    let bytes = std.bytes.Bytes.new()
+    let chunks: Vec<ColumnChunkMeta> = Vec.with_capacity(batch.num_columns())
+    for index in 0..batch.num_columns() {
+        chunks.push(encode_array_column(
+            mut bytes,
+            writer.offset,
+            batch.column(index),
+            batch.num_rows(),
+            mut writer.zstd_scratch,
+        )?)
+    }
+
+    writer.offset += bytes.len()
+    writer.row_groups.push(RowGroupSpan { row_count: batch.num_rows(), chunks })
+    bytes.into_vec()
+}
+
+/// Encodes the page index section and FileMetaData footer that terminate the file.
+pub fn ParquetTableWriter.finish(move writer: ParquetTableWriter) -> Vec<u8> fails { Error } {
+    let tail = std.bytes.Bytes.new()
+    let row_groups = writer.row_groups
+    if !row_groups.is_empty() {
+        write_page_indexes(mut tail, writer.offset, mut row_groups)?
+    }
+
+    let footer = encode_table_metadata(writer.schema.fields, row_groups)
+    if footer.len() > std.u32.MAX.to_u64() { fail .SizeLimit }
+    tail.push_bytes(footer)
+    tail.push_u32_le(footer.len().to_u32())
+    tail.push_bytes(PARQUET_MAGIC)
+    tail.into_vec()
+}
+
+/// Encodes a whole Parquet V2 file with the rows of one batch, or with none.
+pub fn encode_batch_parquet(
+    schema: arrow.Schema,
+    batch: Option<arrow.RecordBatch>,
+) -> Vec<u8> fails { Error } {
+    let writer = ParquetTableWriter.new(schema)?
+    let file = ParquetTableWriter.header_bytes().to_vec()
+    if batch is .Some(rows) { file.push_bytes(writer.encode_row_group(rows)?) }
+    file.push_bytes(ParquetTableWriter.finish(move writer)?)
+    file
+}
+
+/// Reports whether an Arrow data type is supported by the Parquet writer.
+priv fn is_supported_type(data_type: arrow.DataType) -> bool {
+    match data_type {
+        .Int64 | .Float64 | .Boolean | .LargeUtf8 => true,
+        .Decimal128 { precision, scale } => {
+            precision > 0 && precision <= DECIMAL_MAX_PRECISION && scale >= 0 && scale.to_i64() <= precision.to_i64()
+        }
+        .Timestamp { unit, timezone } => timezone.is_none() && (unit is .Nanosecond || unit is .Microsecond),
+        _ => false,
+    }
+}
+
+/// Encodes the Parquet V2 FileMetaData footer for all written row groups.
+priv fn encode_table_metadata(fields: [arrow.Field], row_groups: [RowGroupSpan]) -> std.bytes.Bytes {
+    let footer = new_thrift_writer()
+    thrift_push_integer(mut footer, 1, THRIFT_I32, 2)
+    thrift_open_list(mut footer, 2, THRIFT_STRUCT, fields.len() + 1)
+    thrift_open_item(mut footer)
+    thrift_push_text(mut footer, 4, "schema")
+    thrift_push_integer(mut footer, 5, THRIFT_I32, fields.len().to_i64())
+    thrift_close_struct(mut footer)
+    for field in fields {
+        push_optional_element(mut footer, field)
+    }
+
+    let row_count: u64 = 0
+    for group in row_groups {
+        row_count += group.row_count
+    }
+    thrift_push_integer(mut footer, 3, THRIFT_I64, row_count.to_i64())
+    thrift_open_list(mut footer, 4, THRIFT_STRUCT, row_groups.len())
+    for group in row_groups {
+        push_table_row_group(mut footer, fields, group)
+    }
+    thrift_push_text(mut footer, 6, "bloodpbi")
+    push_column_orders(mut footer, fields.len())
+    thrift_close_struct(mut footer)
+    footer.out.clone()
+}
+
+/// Writes the SchemaElement of one optional Arrow column.
+priv fn push_optional_element(mut footer: ThriftWriter, field: arrow.Field) {
+    thrift_open_item(mut footer)
+    thrift_push_integer(mut footer, 1, THRIFT_I32, stored_type(field.data_type))
+    if field.data_type is .Decimal128 { .. } { thrift_push_integer(mut footer, 2, THRIFT_I32, DECIMAL_BYTES) }
+    thrift_push_integer(mut footer, 3, THRIFT_I32, REPETITION_OPTIONAL)
+    thrift_push_text(mut footer, 4, field.name)
+    match field.data_type {
+        .LargeUtf8 => {
+            thrift_push_integer(mut footer, 6, THRIFT_I32, CONVERTED_UTF8)
+            thrift_open_struct(mut footer, 10)
+            thrift_push_empty_struct(mut footer, LOGICAL_STRING)
+            thrift_close_struct(mut footer)
+        }
+        .Decimal128 { precision, scale } => {
+            thrift_push_integer(mut footer, 6, THRIFT_I32, CONVERTED_DECIMAL)
+            thrift_push_integer(mut footer, 7, THRIFT_I32, scale.to_i64())
+            thrift_push_integer(mut footer, 8, THRIFT_I32, precision.to_i64())
+            thrift_open_struct(mut footer, 10)
+            thrift_open_struct(mut footer, LOGICAL_DECIMAL)
+            thrift_push_integer(mut footer, 1, THRIFT_I32, scale.to_i64())
+            thrift_push_integer(mut footer, 2, THRIFT_I32, precision.to_i64())
+            thrift_close_struct(mut footer)
+            thrift_close_struct(mut footer)
+        }
+        .Timestamp { unit, .. } => {
+            thrift_open_struct(mut footer, 10)
+            thrift_open_struct(mut footer, LOGICAL_TIMESTAMP)
+            thrift_push_field(mut footer, 1, THRIFT_FALSE)
+            thrift_open_struct(mut footer, 2)
+            thrift_push_empty_struct(mut footer, if unit is .Nanosecond { TIME_NANOS } else { TIME_MICROS })
+            thrift_close_struct(mut footer)
+            thrift_close_struct(mut footer)
+            thrift_close_struct(mut footer)
+        }
+        _ => {}
+    }
+    thrift_close_struct(mut footer)
+}
+
+/// Writes one RowGroup for an Arrow table writer.
+priv fn push_table_row_group(mut footer: ThriftWriter, fields: [arrow.Field], group: RowGroupSpan) {
+    thrift_open_item(mut footer)
+    thrift_open_list(mut footer, 1, THRIFT_STRUCT, fields.len())
+    let total_uncompressed: u64 = 0
+    let total_compressed: u64 = 0
+    for position in 0..fields.len() {
+        let field = fields[position]
+        let chunk = group.chunks[position]
+        push_column_chunk(mut footer, field.name, stored_type(field.data_type), chunk, group.row_count)
+        total_uncompressed += chunk.total_uncompressed_size
+        total_compressed += chunk.total_compressed_size
+    }
+    thrift_push_integer(mut footer, 2, THRIFT_I64, total_uncompressed.to_i64())
+    thrift_push_integer(mut footer, 3, THRIFT_I64, group.row_count.to_i64())
+    thrift_push_integer(mut footer, 6, THRIFT_I64, total_compressed.to_i64())
+    thrift_close_struct(mut footer)
+}
+
+/// Returns the Parquet PhysicalType code for a supported Arrow data type.
+priv fn stored_type(data_type: arrow.DataType) -> i64 {
+    match data_type {
+        .Boolean => PHYSICAL_BOOLEAN,
+        .Float64 => PHYSICAL_DOUBLE,
+        .LargeUtf8 => PHYSICAL_BYTE_ARRAY,
+        .Decimal128 { .. } => PHYSICAL_FIXED_BYTES,
+        _ => PHYSICAL_INT64,
+    }
+}

@@ -1,0 +1,129 @@
+/// Tests for the zero-copy Apache Arrow C Stream Interface entry points.
+namespace bloodpbi.cabi
+
+priv const STREAM_STORAGE_BYTES: u64 = 64
+priv const SCHEMA_STORAGE_BYTES: u64 = 96
+priv const ARRAY_STORAGE_BYTES: u64 = 96
+
+extern service TestArrowCAbi {
+    fn slice_mut_ptr(@ptr mut bytes: [u8]) -> std.ffi.MutPtr<u8> = "bloodpbi_c_slice_addr"
+    fn stream_get_schema(@ptr mut stream: [u8], @ptr mut out_schema: [u8]) -> i32 = "bloodpbi_c_test_stream_get_schema"
+    fn stream_get_next(@ptr mut stream: [u8], @ptr mut out_array: [u8]) -> i32 = "bloodpbi_c_test_stream_get_next"
+    fn stream_has_release(@ptr stream: [u8]) -> u64 = "bloodpbi_c_test_stream_has_release"
+    fn stream_release(@ptr mut stream: [u8]) = "bloodpbi_c_test_stream_release"
+    fn schema_num_children(@ptr schema: [u8]) -> i64 = "bloodpbi_c_test_schema_num_children"
+    fn schema_release(@ptr mut schema: [u8]) = "bloodpbi_c_test_schema_release"
+    fn array_length(@ptr array: [u8]) -> i64 = "bloodpbi_c_test_array_length"
+    fn array_num_children(@ptr array: [u8]) -> i64 = "bloodpbi_c_test_array_num_children"
+    fn array_release(@ptr mut array: [u8]) = "bloodpbi_c_test_array_release"
+    fn steal_child_array(@ptr mut parent: [u8], index: i64, @ptr mut dst: [u8]) = "bloodpbi_c_test_steal_child_array"
+}
+
+test "catalog ArrowArrayStream exports schema, one batch, and zero-row tables cleanly" {
+    provide { TestArrowCAbi } {
+        let stream: Vec<u8> = Vec.filled(STREAM_STORAGE_BYTES, 0)
+        let stream_ptr = TestArrowCAbi.slice_mut_ptr(mut stream)
+        assert catalog_arrow_stream_open("model.bim", "", MODEL, "tables", stream_ptr) == 0
+        assert TestArrowCAbi.stream_has_release(stream) == 1
+
+        let schema: Vec<u8> = Vec.filled(SCHEMA_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_schema(mut stream, mut schema) == 0
+        assert TestArrowCAbi.schema_num_children(schema) == 13
+        TestArrowCAbi.schema_release(mut schema)
+
+        let batch: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut stream, mut batch) == 0
+        assert TestArrowCAbi.array_length(batch) == 1
+        assert TestArrowCAbi.array_num_children(batch) == 13
+        TestArrowCAbi.array_release(mut batch)
+
+        let end_batch: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut stream, mut end_batch) == 0
+        assert TestArrowCAbi.array_length(end_batch) == -1
+        TestArrowCAbi.stream_release(mut stream)
+
+        let empty_stream: Vec<u8> = Vec.filled(STREAM_STORAGE_BYTES, 0)
+        let empty_ptr = TestArrowCAbi.slice_mut_ptr(mut empty_stream)
+        assert catalog_arrow_stream_open("model.bim", "", MODEL, "visuals", empty_ptr) == 0
+        let empty_schema: Vec<u8> = Vec.filled(SCHEMA_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_schema(mut empty_stream, mut empty_schema) == 0
+        assert TestArrowCAbi.schema_num_children(empty_schema) > 0
+        TestArrowCAbi.schema_release(mut empty_schema)
+        let no_rows: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut empty_stream, mut no_rows) == 0
+        assert TestArrowCAbi.array_length(no_rows) == -1
+        TestArrowCAbi.stream_release(mut empty_stream)
+    }
+}
+
+test "table ArrowArrayStream supports chunked streaming, child stealing, and error codes" {
+    let model = load_model()?
+    provide { TestArrowCAbi } {
+        let stream: Vec<u8> = Vec.filled(STREAM_STORAGE_BYTES, 0)
+        let stream_ptr = TestArrowCAbi.slice_mut_ptr(mut stream)
+        assert table_arrow_stream_open("Rows.abf", "", model, "Readings", "", 5, stream_ptr) == 0
+
+        let schema: Vec<u8> = Vec.filled(SCHEMA_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_schema(mut stream, mut schema) == 0
+        assert TestArrowCAbi.schema_num_children(schema) == 9
+        TestArrowCAbi.schema_release(mut schema)
+
+        let batch: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut stream, mut batch) == 0
+        assert TestArrowCAbi.array_length(batch) == 5
+
+        let stolen: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        TestArrowCAbi.steal_child_array(mut batch, 0, mut stolen)
+        TestArrowCAbi.array_release(mut batch)
+        assert TestArrowCAbi.array_length(stolen) == 5
+        TestArrowCAbi.array_release(mut stolen)
+
+        let total: i64 = 5
+        while true {
+            let next: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+            assert TestArrowCAbi.stream_get_next(mut stream, mut next) == 0
+            let rows = TestArrowCAbi.array_length(next)
+            if rows < 0 { break }
+            total += rows
+            TestArrowCAbi.array_release(mut next)
+        }
+        assert total == 12
+        TestArrowCAbi.stream_release(mut stream)
+
+        let bad_stream: Vec<u8> = Vec.filled(STREAM_STORAGE_BYTES, 0)
+        let bad_ptr = TestArrowCAbi.slice_mut_ptr(mut bad_stream)
+        assert table_arrow_stream_open("Rows.abf", "", model, "Nowhere", "", 0, bad_ptr) == -3
+        assert TestArrowCAbi.stream_has_release(bad_stream) == 0
+        assert table_arrow_stream_open("Rows.abf", "", model, "Readings", r#"["Gone"]"#, 0, bad_ptr) == -6
+        assert TestArrowCAbi.stream_has_release(bad_stream) == 0
+    }
+}
+
+test "model ArrowArrayStream streams tables and detects stale sessions cleanly" {
+    let model = load_model()?
+    let handle = open_model_handle("", model).unwrap_or(0)
+    provide { TestArrowCAbi } {
+        let first: Vec<u8> = Vec.filled(STREAM_STORAGE_BYTES, 0)
+        let first_ptr = TestArrowCAbi.slice_mut_ptr(mut first)
+        assert model_arrow_stream_open(handle, model, "Readings", "", 5, first_ptr) == 0
+
+        let batch: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut first, mut batch) == 0
+        assert TestArrowCAbi.array_length(batch) == 5
+        TestArrowCAbi.array_release(mut batch)
+
+        let second: Vec<u8> = Vec.filled(STREAM_STORAGE_BYTES, 0)
+        let second_ptr = TestArrowCAbi.slice_mut_ptr(mut second)
+        assert model_arrow_stream_open(handle, model, "Pending", "", 0, second_ptr) == 0
+
+        let stale: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut first, mut stale) == ARROW_EINVAL
+        TestArrowCAbi.stream_release(mut first)
+
+        let empty_next: Vec<u8> = Vec.filled(ARRAY_STORAGE_BYTES, 0)
+        assert TestArrowCAbi.stream_get_next(mut second, mut empty_next) == 0
+        assert TestArrowCAbi.array_length(empty_next) == -1
+        TestArrowCAbi.stream_release(mut second)
+    }
+    assert model_close(handle) == 0
+}

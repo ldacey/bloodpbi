@@ -1,0 +1,201 @@
+/// The header page, the virtual directory and the backup log of a decompressed backup.
+namespace bloodpbi.abf
+
+const STREAM_SIGNATURE: str = "\u{FEFF}STREAM_STORAGE_SIGNATURE_)!@#$%^&*("
+const HEADER_OFFSET: u64 = 72
+const PAGE_BYTES: u64 = 4096
+const HEADER_END: u64 = HEADER_OFFSET + PAGE_BYTES
+const CHECKSUM_BYTES: u64 = 4
+const LOG_NAME: str = "LOG"
+
+/// The fields of the header page that locate and describe the entries.
+@derive(Copy)
+priv struct Header {
+    directory: bloodpbi.xpress9.ByteRange
+    has_checksums: bool
+    has_compressed_entries: bool
+}
+
+/// One stored range from the virtual directory.
+priv struct StoredFile {
+    name: str
+    offset: u64
+    size: u64
+}
+
+/// One file named by the backup log.
+priv struct LoggedFile {
+    path: str
+    storage_path: str
+    size: u64
+}
+
+priv struct Log {
+    object_name: str
+    files: Vec<LoggedFile>
+}
+
+priv fn stream_signature() -> Vec<u8> {
+    bloodpbi.model.encode_utf16le(STREAM_SIGNATURE)
+}
+
+/// Reads the header from the first HEADER_END bytes of a backup, or from all of a smaller one. Its
+/// XML starts after the signature and ends at the first NUL.
+priv fn read_header(page: [u8], image_bytes: u64) -> Header fails { Error } {
+    if image_bytes < PAGE_BYTES { fail Error { kind: .Truncated, at: image_bytes } }
+    if !page.starts_with(stream_signature()) { fail Error { kind: .UnknownFormat, at: 0 } }
+
+    let end = HEADER_OFFSET
+    while end + 2 <= page.len() && (page[end] != 0 || page[end + 1] != 0) {
+        end += 2
+    }
+
+    let elements = read_elements(page[HEADER_OFFSET..end], HEADER_OFFSET)?
+    if flag_field(elements, "EncryptionFlag") { fail Error { kind: .Encrypted, at: HEADER_OFFSET } }
+
+    let header = Header {
+        directory: bloodpbi.xpress9.ByteRange {
+            offset: number_field(elements, "m_cbOffsetHeader")?
+            size: number_field(elements, "DataSize")?
+        }
+        has_checksums: flag_field(elements, "ErrorCode")
+        has_compressed_entries: flag_field(elements, "ApplyCompression")
+    }
+    require_range(header.directory.offset, header.directory.size, image_bytes)?
+    header
+}
+
+/// Reads the stored ranges in name order. The ranges lie after the header page, inside the backup,
+/// and share no byte with each other or with the directory.
+priv fn read_directory(document: [u8], header: Header, image_bytes: u64) -> Vec<StoredFile> fails { Error } {
+    let at = header.directory.offset
+    let files: Vec<StoredFile> = []
+    let name = ""
+    let offset: Option<u64> = .None
+    let size: Option<u64> = .None
+    for element in read_elements(document, at)? {
+        if element.depth == 3 && element.name == "Path" { name = element.text.clone() }
+        if element.depth == 3 && element.name == "m_cbOffsetHeader" { offset = .Some(parse_number(element.text, at)?) }
+        if element.depth == 3 && element.name == "Size" { size = .Some(parse_number(element.text, at)?) }
+        if element.depth != 2 || element.name != "BackupFile" { continue }
+
+        let .Some(file_offset) = offset else { fail Error { kind: .MissingField, at } }
+        let .Some(file_size) = size else { fail Error { kind: .MissingField, at } }
+        if name.is_empty() { fail Error { kind: .MissingField, at } }
+        require_range(file_offset, file_size, image_bytes)?
+        files.push(StoredFile { name, offset: file_offset, size: file_size })
+        name = ""
+        offset = .None
+        size = .None
+    }
+
+    require_disjoint(files, header)?
+    files.sort_by { left, right => left.name.cmp(right.name) }
+    for index in 1..std.num.max(files.len(), 1) {
+        if files[index].name == files[index - 1].name { fail Error { kind: .DuplicateEntry, at: files[index].offset } }
+    }
+    files
+}
+
+priv fn require_range(offset: u64, size: u64, image_bytes: u64) fails { Error } {
+    if offset < PAGE_BYTES || offset > image_bytes || image_bytes - offset < size { fail Error { kind: .BadRange, at: offset } }
+}
+
+priv fn require_disjoint(files: Vec<StoredFile>, header: Header) fails { Error } {
+    let ranges = [(file.offset, file.size) for file in files if file.size > 0]
+    ranges.push((header.directory.offset, header.directory.size))
+    ranges.sort_by { left, right => left.0.cmp(right.0) }
+    for index in 1..ranges.len() {
+        let before = ranges[index - 1]
+        if before.0 + before.1 > ranges[index].0 { fail Error { kind: .OverlappingEntries, at: ranges[index].0 } }
+    }
+}
+
+/// The stored range with this name, by binary search.
+priv fn find_stored(directory: Vec<StoredFile>, name: str) -> Option<u64> {
+    let low: u64 = 0
+    let high = directory.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match directory[middle].name.cmp(name) {
+            .Equal => { return .Some(middle) }
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+        }
+    }
+    .None
+}
+
+/// Where the backup log lies, without its checksum.
+priv fn locate_log(header: Header, directory: Vec<StoredFile>) -> bloodpbi.xpress9.ByteRange fails { Error } {
+    let .Some(index) = find_stored(directory, LOG_NAME) else { fail Error { kind: .MissingEntry, at: header.directory.offset } }
+    bloodpbi.xpress9.ByteRange { offset: directory[index].offset, size: content_bytes(directory[index], header)? }
+}
+
+/// Reads the backup log, which names every file and the folder it was backed up from.
+priv fn read_log(document: [u8], at: u64) -> Log fails { Error } {
+    let log = Log { object_name: "", files: [] }
+    let server_root = ""
+    let group_root = ""
+    let path = ""
+    let storage_path = ""
+    let file_size: Option<u64> = .None
+    for element in read_elements(document, at)? {
+        match (element.depth, element.name) {
+            (2, "ObjectName") => { log.object_name = element.text.clone() }
+            (2, "ServerRoot") => { server_root = element.text.clone() }
+            (4, "PersistLocationPath") => { group_root = element.text.clone() }
+            (3, "FileGroup") => { group_root = "" }
+            (6, "Path") => { path = element.text.clone() }
+            (6, "StoragePath") => { storage_path = element.text.clone() }
+            (6, "Size") => { file_size = .Some(parse_number(element.text, at)?) }
+            (5, "BackupFile") => {
+                let .Some(size) = file_size else { fail Error { kind: .MissingField, at } }
+                if path.is_empty() || storage_path.is_empty() { fail Error { kind: .MissingField, at } }
+                log.files.push(LoggedFile { path: relative_path(path, group_root, server_root), storage_path, size })
+                path = ""
+                storage_path = ""
+                file_size = .None
+            }
+            _ => {}
+        }
+    }
+    log
+}
+
+/// The path below the group folder, or below the server folder, with forward slashes.
+priv fn relative_path(path: str, group_root: str, server_root: str) -> str {
+    let start: u64 = 0
+    if is_below(path, group_root) {
+        start = group_root.len() + 1
+    } else if is_below(path, server_root) {
+        start = server_root.len() + 1
+    }
+    bloodpbi.model.normalize_slash_path(path[start..].clone())
+}
+
+priv fn is_below(path: str, root: str) -> bool {
+    !root.is_empty() && path.starts_with("$root\\")
+}
+
+/// Joins the log with the directory. A plain entry has to store the size its log names.
+priv fn match_entries(header: Header, directory: Vec<StoredFile>, log: Log) -> Vec<Entry> fails { Error } {
+    let entries: Vec<Entry> = Vec.with_capacity(log.files.len())
+    for file in log.files {
+        let .Some(index) = find_stored(directory, file.storage_path) else {
+            fail Error { kind: .MissingEntry, at: header.directory.offset }
+        }
+        let offset = directory[index].offset
+        let stored_bytes = content_bytes(directory[index], header)?
+        if !header.has_compressed_entries && stored_bytes != file.size { fail Error { kind: .SizeMismatch, at: offset } }
+        entries.push(Entry { path: file.path.clone(), storage_path: file.storage_path.clone(), offset, stored_bytes, size: file.size })
+    }
+    entries
+}
+
+/// The bytes of a stored range without its trailing checksum.
+priv fn content_bytes(file: StoredFile, header: Header) -> u64 fails { Error } {
+    if !header.has_checksums { return file.size }
+    if file.size < CHECKSUM_BYTES { fail Error { kind: .BadRange, at: file.offset } }
+    file.size - CHECKSUM_BYTES
+}

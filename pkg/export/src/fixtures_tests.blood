@@ -1,0 +1,138 @@
+/// An artifact with every part filled, shared by the export tests.
+namespace bloodpbi.export
+
+priv fn sales_table() -> bloodpbi.model.Table {
+    bloodpbi.model.Table {
+        name: "Sales"
+        description: "Orders, one row each"
+        columns: [
+            bloodpbi.model.Column { name: "OrderKey", data_type: .Int64, is_key: true, source_column: "order_key" },
+            bloodpbi.model.Column { name: "Amount", data_type: .Decimal, format_string: "#,0.00" },
+            bloodpbi.model.Column { name: "Margin", kind: .Calculated, expression: "[Amount] * 0.2", is_hidden: true },
+        ]
+        measures: [bloodpbi.model.Measure {
+            name: "Total \"Net\" Umsätze"
+            expression: "SUM(\r\n\tSales[Amount]\r\n)"
+            data_type: .Double
+        }]
+        partitions: [
+            bloodpbi.model.Partition { name: "Sales-1", mode: .Import, expression: "let Source = 1 in Source" },
+            bloodpbi.model.Partition { name: "Sales-2", kind: .Query, expression: "select 1 as OrderKey" },
+        ]
+        calculation_items: [bloodpbi.model.CalculationItem { name: "YTD", expression: "SELECTEDMEASURE()", ordinal: -1 }]
+    }
+}
+
+priv fn date_table() -> bloodpbi.model.Table {
+    bloodpbi.model.Table {
+        name: "Date"
+        data_category: "Time"
+        is_hidden: true
+        columns: [bloodpbi.model.Column { name: "DateKey", data_type: .DateTime }]
+        hierarchies: [bloodpbi.model.Hierarchy {
+            name: "Calendar"
+            levels: [bloodpbi.model.HierarchyLevel { name: "Day", column: "DateKey" }]
+        }]
+    }
+}
+
+priv fn full_report() -> bloodpbi.model.Report {
+    let refs: Vec<bloodpbi.model.FieldRef> = [
+        bloodpbi.model.FieldRef { kind: .Column, origin: .Projection, table: "Sales", name: "Amount", role: "Values" },
+        bloodpbi.model.FieldRef { kind: .Column, origin: .Sort, table: "Sales", name: "Gone" },
+    ]
+    bloodpbi.model.Report {
+        name: "Retail"
+        custom_visuals: ["Chart1"]
+        field_refs: [bloodpbi.model.FieldRef { kind: .Column, origin: .ReportFilter, table: "Date", name: "DateKey" }]
+        pages: [bloodpbi.model.ReportPage {
+            id: "p1"
+            display_name: "Overview"
+            width: 1280.0
+            height: 720.0
+            visuals: [
+                bloodpbi.model.Visual {
+                    id: "v1"
+                    visual_type: "tableEx"
+                    x: 10.5
+                    y: -4.0
+                    width: 300.0
+                    height: 0.1
+                    field_refs: refs
+                },
+                bloodpbi.model.Visual { id: "v2", visual_type: "card", is_hidden: true },
+            ]
+        }]
+    }
+}
+
+priv fn full_storage() -> bloodpbi.model.StorageSummary {
+    bloodpbi.model.StorageSummary {
+        compression: "xpress9"
+        compressed_bytes: 900
+        tables: [bloodpbi.model.TableFootprint {
+            table: "Sales"
+            row_count: 1_000
+            relationship_bytes: 7
+            user_hierarchy_bytes: 5
+            columns: [
+                bloodpbi.model.ColumnFootprint {
+                    column: "Amount"
+                    distinct_count: 10
+                    data_bytes: 100
+                    dictionary_bytes: 20
+                },
+                bloodpbi.model.ColumnFootprint {
+                    column: "OrderKey"
+                    encoding_hint: "Value"
+                    data_bytes: 400
+                    hierarchy_bytes: 30
+                },
+            ]
+        }]
+    }
+}
+
+priv fn full_artifact() -> bloodpbi.model.Artifact {
+    bloodpbi.model.Artifact {
+        kind: .Pbix
+        name: "retail.pbix"
+        semantic_model: .Some(bloodpbi.model.SemanticModel {
+            name: "Retail"
+            compatibility_level: 1567
+            tables: [sales_table(), date_table()]
+            relationships: [bloodpbi.model.Relationship {
+                name: "r1"
+                from_table: "Sales"
+                from_column: "OrderKey"
+                to_table: "Date"
+                to_column: "DateKey"
+                cross_filter: .BothDirections
+            }]
+            roles: [
+                bloodpbi.model.Role { name: "Empty" },
+                bloodpbi.model.Role {
+                    name: "Region"
+                    members: ["a@example.com", "b@example.com"]
+                    table_permissions: [bloodpbi.model.TablePermission {
+                        table: "Sales"
+                        filter_expression: "[Amount] > 0"
+                    }]
+                },
+            ]
+            expressions: [bloodpbi.model.SharedExpression { name: "Server", expression: "\"db\"" }]
+        })
+        report: .Some(full_report())
+        mashup: .Some(bloodpbi.model.MashupPackage {
+            version: 1
+            queries: [bloodpbi.model.MashupQuery {
+                name: "Sales"
+                expression: "let Source = 2 in Source"
+                is_load_enabled: false
+            }]
+        })
+        storage: .Some(full_storage())
+        files: [bloodpbi.model.VirtualFile { path: "Version", bytes: b"1.0" }]
+        diagnostics: [bloodpbi.model.Diagnostic { severity: .Warning, code: "skipped", message: "Skipped one part.", path: "X" }]
+    }
+}

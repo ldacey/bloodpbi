@@ -1,0 +1,269 @@
+/// Parses Power Query M section documents.
+namespace bloodpbi.mashup
+
+/// Parses every member of an M section document in source order. Each expression keeps its own
+/// comments and layout. A member the document does not mark as shared is included.
+pub fn parse_section_m(text: str) -> Vec<bloodpbi.model.MashupQuery> fails { Error } {
+    let bytes: [u8] = text
+    let at: u64 = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    skip_trivia(text, mut at)?
+    if peek(text, at) == '[' {
+        let _ = read_description(text, mut at)?
+        skip_trivia(text, mut at)?
+    }
+
+    if !take_keyword(text, mut at, "section") { fail section_error(at) }
+    skip_trivia(text, mut at)?
+    if peek(text, at) != ';' {
+        let _ = read_name(text, mut at)?
+        skip_trivia(text, mut at)?
+    }
+    take_byte(text, mut at, ';')?
+
+    let queries: Vec<bloodpbi.model.MashupQuery> = []
+    while next_member(text, mut at)? is .Some(query) {
+        queries.push(query)
+    }
+    queries
+}
+
+priv fn next_member(text: str, mut at: u64) -> Option<bloodpbi.model.MashupQuery> fails { Error } {
+    skip_trivia(text, mut at)?
+    if at == text.len() { return .None }
+
+    let description = ""
+    if peek(text, at) == '[' {
+        description = read_description(text, mut at)?
+        skip_trivia(text, mut at)?
+    }
+    if take_keyword(text, mut at, "shared") { skip_trivia(text, mut at)? }
+
+    let name = read_name(text, mut at)?
+    skip_trivia(text, mut at)?
+    take_byte(text, mut at, '=')?
+    let start = at
+    skip_expression(text, mut at, ';', ';')?
+    let expression = text[start..at].trim()
+    if expression.is_empty() { fail section_error(start) }
+    take_byte(text, mut at, ';')?
+    .Some(bloodpbi.model.MashupQuery { name, expression, description })
+}
+
+/// Reads a metadata record and returns the text of its Description field.
+priv fn read_description(text: str, mut at: u64) -> str fails { Error } {
+    take_byte(text, mut at, '[')?
+    let description = ""
+    while true {
+        skip_trivia(text, mut at)?
+        if peek(text, at) == ']' { break }
+
+        let name = read_field_name(text, mut at)?
+        take_byte(text, mut at, '=')?
+        skip_trivia(text, mut at)?
+        if peek(text, at) == '"' {
+            let value = read_text_literal(text, mut at)?
+            skip_trivia(text, mut at)?
+            let is_whole_value = peek(text, at) == ',' || peek(text, at) == ']'
+            if is_whole_value && name == "Description" { description = value }
+        }
+        skip_expression(text, mut at, ',', ']')?
+        if peek(text, at) == ',' { at += 1 }
+    }
+    take_byte(text, mut at, ']')?
+    description
+}
+
+priv fn read_field_name(text: str, mut at: u64) -> str fails { Error } {
+    if peek(text, at) == '#' {
+        let name = read_name(text, mut at)?
+        skip_trivia(text, mut at)?
+        return name
+    }
+
+    let start = at
+    while is_name_byte(peek(text, at)) || peek(text, at) == ' ' {
+        at += 1
+    }
+    let name = text[start..at].trim()
+    if name.is_empty() { fail section_error(start) }
+    skip_trivia(text, mut at)?
+    name
+}
+
+/// Reads a bare identifier or a #"quoted" identifier.
+priv fn read_name(text: str, mut at: u64) -> str fails { Error } {
+    let start = at
+    if peek(text, at) == '#' && peek(text, at + 1) == '"' {
+        at += 1
+        let name = read_text_literal(text, mut at)?
+        if name.is_empty() { fail section_error(start) }
+        return name
+    }
+
+    if std.text.is_ascii_digit(peek(text, at)) { fail section_error(at) }
+    while is_name_byte(peek(text, at)) {
+        at += 1
+    }
+    if at == start { fail section_error(at) }
+    text[start..at].clone()
+}
+
+/// Reads a text literal at its opening quote and decodes its escapes.
+priv fn read_text_literal(text: str, mut at: u64) -> str fails { Error } {
+    let start = at
+    let decoded = std.bytes.Bytes.new()
+    at += 1
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '"' {
+            at += 1
+            if peek(text, at) != '"' { return std.bytes.Bytes.into_str_lossy(move decoded) }
+        }
+        if byte == '#' && peek(text, at + 1) == '(' {
+            push_escape(text, mut at, mut decoded)?
+        } else {
+            decoded.push_byte(byte)
+            at += 1
+        }
+    }
+    fail section_error(start)
+}
+
+/// Decodes one #(...) escape, which may list several characters.
+priv fn push_escape(text: str, mut at: u64, mut decoded: std.bytes.Bytes) fails { Error } {
+    let start = at
+    let from = at + 2
+    let end = std.bytes.find_byte(text, from, text.len(), ')')
+    if end == text.len() { fail section_error(start) }
+
+    let names = text[from..end].clone()
+    for part in names.split(",") {
+        let name = part.trim()
+        match name {
+            "cr" => decoded.push_byte('\r'),
+            "lf" => decoded.push_byte('\n'),
+            "tab" => decoded.push_byte('\t'),
+            "#" => decoded.push_byte('#'),
+            _ => {
+                let .Some(scalar) = parse_hex_scalar(name) else { fail section_error(start) }
+                let _ = decoded.push_scalar(scalar)
+            }
+        }
+    }
+    at = end + 1
+}
+
+priv fn parse_hex_scalar(digits: str) -> Option<u32> {
+    if digits.len() != 4 && digits.len() != 8 { return .None }
+
+    let scalar: u32 = 0
+    for index in 0..digits.len() {
+        let .Some(nibble) = std.enc.hex_nibble(digits.byte(index)) else { return .None }
+        scalar = (scalar << 4) | nibble.to_u32()
+    }
+    if scalar > 0x10_FFFF { return .None }
+    .Some(scalar)
+}
+
+/// Moves to the first of two stop bytes outside brackets, text literals and comments.
+priv fn skip_expression(text: str, mut at: u64, stop: u8, other_stop: u8) fails { Error } {
+    let start = at
+    let depth: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if depth == 0 && (byte == stop || byte == other_stop) { return }
+        match byte {
+            '"' => skip_text_literal(text, mut at)?,
+            '/' => {
+                if !skip_comment(text, mut at)? { at += 1 }
+            }
+            '(' | '[' | '{' => {
+                depth += 1
+                at += 1
+            }
+            ')' | ']' | '}' => {
+                if depth == 0 { fail section_error(at) }
+                depth -= 1
+                at += 1
+            }
+            _ => at += 1,
+        }
+    }
+    fail section_error(start)
+}
+
+priv fn skip_text_literal(text: str, mut at: u64) fails { Error } {
+    let start = at
+    at += 1
+    while at < text.len() {
+        let quote = std.bytes.find_byte(text, at, text.len(), '"')
+        if quote == text.len() { break }
+        at = quote + 1
+        if peek(text, at) != '"' { return }
+        at += 1
+    }
+    fail section_error(start)
+}
+
+/// Moves past whitespace and comments.
+priv fn skip_trivia(text: str, mut at: u64) fails { Error } {
+    while at < text.len() {
+        if std.bytes.is_space(text.byte(at)) {
+            at += 1
+        } else if !skip_comment(text, mut at)? {
+            return
+        }
+    }
+}
+
+/// Moves past a comment and reports whether one started here.
+priv fn skip_comment(text: str, mut at: u64) -> bool fails { Error } {
+    if peek(text, at) != '/' { return false }
+
+    let start = at
+    match peek(text, at + 1) {
+        '/' => {
+            while at < text.len() && text.byte(at) != '\n' && text.byte(at) != '\r' {
+                at += 1
+            }
+            true
+        }
+        '*' => {
+            at += 2
+            while at < text.len() {
+                if text.byte(at) == '*' && peek(text, at + 1) == '/' {
+                    at += 2
+                    return true
+                }
+                at += 1
+            }
+            fail section_error(start)
+        }
+        _ => false,
+    }
+}
+
+priv fn take_keyword(text: str, mut at: u64, keyword: str) -> bool {
+    let end = at + keyword.len()
+    if !text.matches_at(at, keyword) || is_name_byte(peek(text, end)) { return false }
+    at = end
+    true
+}
+
+priv fn take_byte(text: str, mut at: u64, expected: u8) fails { Error } {
+    if peek(text, at) != expected { fail section_error(at) }
+    at += 1
+}
+
+/// The byte at an offset, or NUL past the end.
+priv fn peek(text: str, at: u64) -> u8 {
+    if at < text.len() { text.byte(at) } else { 0 }
+}
+
+priv fn is_name_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '.' || byte >= 128
+}
+
+priv fn section_error(at: u64) -> Error {
+    Error { kind: .InvalidSection, part: .Section, at }
+}

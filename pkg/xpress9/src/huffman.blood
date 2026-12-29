@@ -1,0 +1,183 @@
+/// Canonical Huffman tables and their packed code lengths.
+namespace bloodpbi.xpress9
+
+const MAX_CODE_BITS: u64 = 27
+const LENGTH_ALPHABET: u64 = 33
+const LENGTH_TABLE_ROOT_BITS: u64 = 8
+const LENGTH_ROW: u64 = 16
+const MAX_LONE_CODE_BITS: u64 = 15
+
+const ZERO_FILL: u64 = 28
+const ZERO_REPEAT: u64 = 29
+const SAME_AS_LAST: u64 = 30
+const SAME_AS_ROW: u64 = 31
+
+/// A decoding table. Each root entry packs a symbol above a 5-bit code length, and a zero entry
+/// sends the decoder to the symbols sorted by code.
+priv struct HuffmanTable {
+    root: Vec<u32>
+    root_bits: u64
+    counts: Vec<u64>
+    symbols: Vec<u32>
+}
+
+/// Builds the table for a list of code lengths, where zero marks an absent symbol.
+priv fn build_table(lengths: [u8], root_bits: u64, at: u64) -> HuffmanTable fails { Error } {
+    let counts: Vec<u64> = Vec.filled(MAX_CODE_BITS + 1, 0)
+    let used: u64 = 0
+    for length in lengths {
+        if length != 0 {
+            counts[length.to_u64()] += 1
+            used += 1
+        }
+    }
+
+    let one: u64 = 1
+    let filled: u64 = 0
+    for length in 1..=MAX_CODE_BITS {
+        filled += counts[length] << (MAX_CODE_BITS - length)
+    }
+    let is_lone = used == 1 && filled >= one << (MAX_CODE_BITS - MAX_LONE_CODE_BITS)
+    if !is_lone && filled != one << MAX_CODE_BITS { fail Error { kind: .BadHuffmanTable, at } }
+
+    let next_slot: Vec<u64> = Vec.filled(MAX_CODE_BITS + 2, 0)
+    let next_code: Vec<u64> = Vec.filled(MAX_CODE_BITS + 2, 0)
+    for length in 1..=MAX_CODE_BITS {
+        next_slot[length + 1] = next_slot[length] + counts[length]
+        next_code[length + 1] = (next_code[length] + counts[length]) << 1
+    }
+
+    let root: Vec<u32> = Vec.filled(one << root_bits, 0)
+    let symbols: Vec<u32> = Vec.filled(used, 0)
+    for symbol in 0..lengths.len() {
+        let length = lengths[symbol].to_u64()
+        if length == 0 { continue }
+
+        symbols[next_slot[length]] = symbol.to_u32()
+        next_slot[length] += 1
+        let code = next_code[length]
+        next_code[length] += 1
+
+        let entry = ((symbol << 5) | length).to_u32()
+        if is_lone {
+            root = Vec.filled(one << root_bits, entry)
+        } else if length <= root_bits {
+            let slot = (code.to_u32().reverse_bits() >> (32 - length).to_u32()).to_u64()
+            while slot < root.len() {
+                root[slot] = entry
+                slot += one << length
+            }
+        }
+    }
+    HuffmanTable { root, root_bits, counts, symbols }
+}
+
+/// Decodes one symbol and moves the bit offset past its code.
+@inline
+priv fn take_symbol(table: HuffmanTable, block: [u8], mut bit: u64) -> u64 {
+    let one: u64 = 1
+    let window = peek_bits(block, bit)
+    let entry = table.root[window & ((one << table.root_bits) - 1)].to_u64()
+    if entry != 0 {
+        bit += entry & 31
+        return entry >> 5
+    }
+    take_long_symbol(table, window, mut bit)
+}
+
+@inline(never)
+priv fn take_long_symbol(table: HuffmanTable, window: u64, mut bit: u64) -> u64 {
+    let code: u64 = 0
+    let first_code: u64 = 0
+    let first_slot: u64 = 0
+    for length in 1..=MAX_CODE_BITS {
+        code |= (window >> (length - 1)) & 1
+        let count = table.counts[length]
+        if code - first_code < count {
+            bit += length
+            return table.symbols[first_slot + code - first_code].to_u64()
+        }
+        first_slot += count
+        first_code = (first_code + count) << 1
+        code <<= 1
+    }
+    0
+}
+
+/// Reads the packed code lengths of an alphabet.
+priv fn take_code_lengths(block: [u8], mut bit: u64, alphabet: u64, at: u64) -> Vec<u8> fails { Error } {
+    let encoding = take_bits(block, mut bit, 3)
+    if encoding == 0 { return flat_code_lengths(alphabet) }
+    if encoding != 1 { fail Error { kind: .BadHuffmanTable, at } }
+
+    let length_table = build_table(take_length_code_lengths(block, mut bit, at)?, LENGTH_TABLE_ROOT_BITS, at)?
+    let lengths: Vec<u8> = Vec.with_capacity(alphabet)
+    let last: u8 = 8
+    while lengths.len() < alphabet {
+        if bit > block.len() * 8 { fail Error { kind: .Truncated, at } }
+
+        let symbol = take_symbol(length_table, block, mut bit)
+        if symbol <= MAX_CODE_BITS {
+            lengths.push(symbol.to_u8())
+            if symbol != 0 { last = symbol.to_u8() }
+        } else if symbol == ZERO_FILL {
+            let row_end = (lengths.len() / LENGTH_ROW + 1) * LENGTH_ROW
+            lengths.resize_u8(std.num.min(row_end, alphabet), 0)
+        } else if symbol == ZERO_REPEAT {
+            let end = lengths.len() + take_zero_count(block, mut bit, at)?
+            if end > alphabet || end / LENGTH_ROW != lengths.len() / LENGTH_ROW { fail Error { kind: .BadHuffmanTable, at } }
+            lengths.resize_u8(end, 0)
+        } else if symbol == SAME_AS_LAST {
+            lengths.push(last)
+        } else {
+            if lengths.len() < LENGTH_ROW { fail Error { kind: .BadHuffmanTable, at } }
+            let above = lengths[lengths.len() - LENGTH_ROW].to_u64()
+            let length = if symbol == SAME_AS_ROW { above } else { above + 1 }
+            if length == 0 || length > MAX_CODE_BITS { fail Error { kind: .BadHuffmanTable, at } }
+            last = length.to_u8()
+            lengths.push(last)
+        }
+    }
+    lengths
+}
+
+/// The code lengths that give every symbol of an alphabet a code of nearly the same length.
+priv fn flat_code_lengths(alphabet: u64) -> Vec<u8> {
+    let one: u64 = 1
+    let short_bits: u64 = 0
+    while one << (short_bits + 1) <= alphabet {
+        short_bits += 1
+    }
+    let short_count = (one << (short_bits + 1)) - alphabet
+    [(if symbol < short_count { short_bits } else { short_bits + 1 }).to_u8() for symbol in 0..alphabet]
+}
+
+/// Reads the code lengths of the alphabet that packs the other code lengths.
+priv fn take_length_code_lengths(block: [u8], mut bit: u64, at: u64) -> Vec<u8> fails { Error } {
+    let lengths: Vec<u8> = Vec.with_capacity(LENGTH_ALPHABET)
+    let last: u64 = 4
+    for _ in 0..LENGTH_ALPHABET {
+        if take_bits(block, mut bit, 1) == 1 {
+            let length = take_bits(block, mut bit, 3)
+            if length >= last { length += 1 }
+            last = length
+        }
+        lengths.push(last.to_u8())
+    }
+    if bit > block.len() * 8 { fail Error { kind: .Truncated, at } }
+    lengths
+}
+
+priv fn take_zero_count(block: [u8], mut bit: u64, at: u64) -> u64 fails { Error } {
+    let step = take_bits(block, mut bit, 2)
+    let count = 5 + step
+    if step < 3 { return count }
+
+    while true {
+        let more = take_bits(block, mut bit, 3)
+        count += more
+        if more < 7 { break }
+        if count > LENGTH_ROW { fail Error { kind: .BadHuffmanTable, at } }
+    }
+    count
+}

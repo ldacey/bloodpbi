@@ -1,0 +1,337 @@
+/// Tests for the XPress9 decoder. Microsoft's own decoder accepted every vector in this file.
+namespace bloodpbi.xpress9
+
+const NO_RECENT_MIN_THREE: str = """
+    2ad7864e310000005901000006000000000000004433221100000000718c3eb20043468c99306516617a3401
+    """
+
+const NO_RECENT_MIN_FOUR: str = """
+    2ad7864e360100005c0100000600040000000000443322110000000050a08b510043468c9930651661f85b09
+    """
+
+const TWO_RECENT_MIN_THREE: str = """
+    2ad7864e1c0000008a010000120009000000000044332211000000005568af1b40003064c4980953661178f02cac80bc
+    0200
+    """
+
+const TWO_RECENT_MIN_FOUR: str = """
+    2ad7864e921300007a010000128005000000000044332211000000000fe99bc140003064c498095366010214ffe22800
+    """
+
+const FOUR_RECENT_MIN_THREE: str = """
+    2ad7864e1a000000a90100001f400200000000004433221100000000207d195840100a00868c183361ca8c398b0c0123
+    244098b88201
+    """
+
+const FOUR_RECENT_MIN_FOUR: str = """
+    2ad7864e270000009e0100001fc00e00000000004433221100000000a3b2449540100a00868c183361ca8c398b04094a
+    803f3e10
+    """
+
+const SESSION_BLOCK_ONE: str = """
+    2ad7864ecf010000c305000083010600000000001aca9ede0000000052a3816500002015ecda000040f46d73fc9f9d6d
+    dbd3456fb55fab5bab6f174075dee7a8fafa80de5d3575aefaa6f63e576d000098a7450dea757b3cef6a18e76951b01a
+    22b2899a291a06f7bd65b4d1b1dedcb3293cb0ab1971a836c844bf8582c5c161f11b08c6e34734eb936e9e6cdc0e8443
+    5d07d2d1ed178f3f45304305503eb640ccd4f7984dff61a68b4c40a601897698ec1f90c2eff2717604
+    """
+
+const SESSION_BLOCK_TWO: str = """
+    2ad7864ede010000040400004a010600000000001aca9ede01000000e0e8381bce67fc800e20151201000091b9d099b5
+    ef9c5d1700bcf67dce6b01eaaad9aa5fadbaead4a7e63400005c49883a7a417f20b84d3a51f504fd5702ee7a81e87094
+    04a7fe784137184d10230430960491fff3192e46d7c3d866d16809a27560f5c101
+    """
+
+const SESSION_BLOCK_THREE: str = """
+    2ad7864e6f0200008601000037000600000000001aca9ede020000009979aab2521f03209f028040d1c6bf6fb61e3fd2
+    21
+    """
+
+const ZEROS_BLOCK: str = """
+    2ad7864ea0860100870100001b0006000000000052e5553d00000000203f8c4d000000000020fcbbc13ffc1bc21ffe09
+    35
+    """
+
+const NUMBERS_BLOCK: str = """
+    2ad7864e4202000054090000bb000600000000003e3d113a00000000e113f7de00002021f332050000222af0fc74d24e
+    0a00001cb50000785c1cabc56dc6435fd35194843a4907718f78472e576667f0367ec5a4e84a6a02ed23efc85842a687
+    73b3576c082b990eda8fdaa3dea23459434cb385b84cb602cf637cf42d1da634a89b741127221205d78f9dc3bbf899c9
+    a1aba929b4422fc90ca21e7d9c973db33158cd74d116754945203db28e9865cd70f9c7141e319bcc0b3a1fa543bda44d
+    dc10d1a8b816ebc417381e9347d75263b4835e93594489496e837b8f8dc35aa64d7ba86b2a0a496427e11fe2b85cb68c
+    67986de6159da22ad104b98fb8236291b91ed68daf708851d21d941fda436fc93451c334b7c53db199b8829947fba85b
+    2a8c346437e1e21b4c4e01
+    """
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    for line in text.lines() {
+        bytes.push_hex_decoded(line.trim())?
+    }
+    bytes
+}
+
+priv fn rows(first: u64, count: u64) -> str {
+    let text = ""
+    for index in first..first + count {
+        text.push("row $index value ${index * index % 97};")
+    }
+    text
+}
+
+priv fn numbers_text() -> str {
+    std.text.join(["${index * 7919 % 1000}" for index in 0..150], " ")
+}
+
+priv fn failure_of(bytes: [u8], cap: u64) -> Option<Error> {
+    (try decompress(bytes, cap)).err()
+}
+
+priv fn stream_failure_of(bytes: [u8], cap: u64) -> Option<Error> {
+    (try decompress_stream(bytes, cap)).err()
+}
+
+priv fn banner(text: str) -> Vec<u8> {
+    bloodpbi.model.encode_utf16le("$text\u{0}")
+}
+
+priv fn push_chunk(mut stream: Vec<u8>, original_bytes: u64, block: [u8]) {
+    stream.push_u32_le(original_bytes.to_u32())
+    stream.push_u32_le(block.len().to_u32())
+    stream.push_bytes(block)
+}
+
+/// Rewrites the header checksum after a test changed the header.
+priv fn seal(mut block: Vec<u8>) {
+    let checksum = std.hash.crc32c(block[..28])
+    block.put_u32_le(28, checksum)
+}
+
+test "a block header decodes every field" {
+    let header = read_block_header(unhex(TWO_RECENT_MIN_FOUR)?, 0)?
+    assert header.original_bytes == 5010
+    assert header.encoded_bits == 378
+    assert header.encoded_bytes() == 48
+    assert header.table_bits == 18
+    assert header.profile == Profile { window_bytes: 1_048_576, recent_distances: 2, min_match: 4, min_recent_match: 2 }
+    assert header.session == 0x1122_3344
+    assert header.index == 0
+}
+
+test "matches decode without recent distances" {
+    assert decompress(unhex(NO_RECENT_MIN_THREE)?, 1000)?.to_str()? == "abcdefdefdefdefdefdefdefdefdefdefdefdefdefdefdefd"
+
+    let long = decompress(unhex(NO_RECENT_MIN_FOUR)?, 1000)?
+    assert long.len() == 310
+    assert long[..10].to_str()? == "abcdefdefd"
+    assert long[10..].count_byte('d') == 300
+}
+
+test "matches decode with two recent distances" {
+    assert decompress(unhex(TWO_RECENT_MIN_THREE)?, 1000)?.to_str()? == "abcdefefexyefexyefexexexzxzx"
+
+    let long = decompress(unhex(TWO_RECENT_MIN_FOUR)?, 10_000)?
+    assert long.len() == 5010
+    assert long[5..].count_byte('f') == 5005
+}
+
+test "matches decode with four recent distances" {
+    assert decompress(unhex(FOUR_RECENT_MIN_THREE)?, 1000)?.to_str()? == "abcdefgheffffffff!!!!!!f!!"
+    assert decompress(unhex(FOUR_RECENT_MIN_FOUR)?, 1000)?.to_str()? == "abcdefghfghhfgfgfg?gfg?gfg?gfg?gfg?gfg?"
+}
+
+test "packed code lengths decode real encoder output" {
+    assert decompress(unhex(NUMBERS_BLOCK)?, 1000)?.to_str()? == numbers_text()
+    assert decompress(unhex(SESSION_BLOCK_ONE)?, 1000)?.to_str()? == rows(0, 30)
+}
+
+test "one long run expands within the cap" {
+    let zeros = decompress(unhex(ZEROS_BLOCK)?, 100_000)?
+    assert zeros.len() == 100_000
+    assert std.bytes.count_byte(zeros, 0) == 100_000
+    assert failure_of(unhex(ZEROS_BLOCK)?, 99_999) == .Some(Error { kind: .OutputTooLarge, at: 0 })
+}
+
+test "later blocks reach back into the session" {
+    let bytes = unhex(SESSION_BLOCK_ONE)?
+    let second_at = bytes.len()
+    bytes.push_bytes(unhex(SESSION_BLOCK_TWO)?)
+    let third_at = bytes.len()
+    bytes.push_bytes(unhex(SESSION_BLOCK_THREE)?)
+    let want = "${rows(0, 30)}${rows(20, 30)}${rows(0, 40)}"
+    assert decompress(bytes, want.len())?.to_str()? == want
+    assert failure_of(bytes, want.len() - 1) == .Some(Error { kind: .OutputTooLarge, at: third_at })
+    assert failure_of(bytes[..third_at + 40], 10_000) == .Some(Error { kind: .Truncated, at: third_at })
+    assert failure_of(bytes[second_at..], 10_000) == .Some(Error { kind: .BadSequence, at: 0 })
+}
+
+test "a block from another session is refused" {
+    let bytes = unhex(SESSION_BLOCK_ONE)?
+    let second = unhex(SESSION_BLOCK_TWO)?
+    second[20] ^= 1
+    seal(mut second)
+    let at = bytes.len()
+    bytes.push_bytes(second)
+    assert failure_of(bytes, 10_000) == .Some(Error { kind: .BadSequence, at })
+}
+
+test "a block that changes the match settings is refused" {
+    let bytes = unhex(SESSION_BLOCK_ONE)?
+    let second = unhex(SESSION_BLOCK_TWO)?
+    second[14] ^= 4
+    seal(mut second)
+    let at = bytes.len()
+    bytes.push_bytes(second)
+    assert failure_of(bytes, 10_000) == .Some(Error { kind: .BadHeader, at })
+}
+
+test "damaged headers are refused" {
+    let block = unhex(NO_RECENT_MIN_THREE)?
+    assert failure_of(block[..31], 1000) == .Some(Error { kind: .Truncated, at: 0 })
+    assert failure_of(block[..43], 1000) == .Some(Error { kind: .Truncated, at: 0 })
+
+    let magic = block.clone()
+    magic[0] ^= 1
+    assert failure_of(magic, 1000) == .Some(Error { kind: .BadMagic, at: 0 })
+
+    let checksum = block.clone()
+    checksum[4] ^= 1
+    assert failure_of(checksum, 1000) == .Some(Error { kind: .BadHeaderChecksum, at: 0 })
+
+    for change in [(15u64, 0x10u8), (14, 0x03), (16, 0x01)] {
+        let reserved = block.clone()
+        reserved[change.0] |= change.1
+        seal(mut reserved)
+        assert failure_of(reserved, 1000) == .Some(Error { kind: .BadHeader, at: 0 })
+    }
+}
+
+test "a block that decodes to another size is refused" {
+    let short = unhex(NO_RECENT_MIN_THREE)?
+    short[4] -= 1
+    seal(mut short)
+    assert failure_of(short, 1000) == .Some(Error { kind: .BadMatch, at: 0 })
+
+    let long = unhex(NO_RECENT_MIN_THREE)?
+    long[4] += 40
+    seal(mut long)
+    assert failure_of(long, 1000) is .Some(_)
+}
+
+test "a match past the session start is refused" {
+    let block = unhex(SESSION_BLOCK_TWO)?
+    block.put_u32_le(24, 0)
+    seal(mut block)
+    assert failure_of(block, 1000) == .Some(Error { kind: .BadMatch, at: 0 })
+}
+
+test "damaged bodies fail or decode to the declared size" (seed: u64) {
+    let source = unhex(if seed % 2 == 0 { NUMBERS_BLOCK } else { SESSION_BLOCK_ONE })?
+    let declared = read_block_header(source, 0)?.original_bytes
+    for step in 0..400 {
+        let block = source.clone()
+        let at = 32 + (seed * 131 + step * 7) % (block.len() - 32)
+        block[at] ^= (1 + (seed * 37 + step) % 255).to_u8()
+        if (try decompress(block, 4096)) is .Ok(output) { assert output.len() == declared }
+    }
+}
+
+test "code lengths have to fill the code space" {
+    assert (try build_table([1, 2, 2], 8, 0)).is_ok()
+    assert (try build_table([0, 1, 0], 8, 0)).is_ok()
+    assert (try build_table([1, 2, 0], 8, 9)).err() == .Some(Error { kind: .BadHuffmanTable, at: 9 })
+    assert (try build_table([1, 1, 1], 8, 9)).err() == .Some(Error { kind: .BadHuffmanTable, at: 9 })
+    assert (try build_table([0, 0, 0], 8, 9)).err() == .Some(Error { kind: .BadHuffmanTable, at: 9 })
+    assert (try build_table([0, 16, 0], 8, 9)).err() == .Some(Error { kind: .BadHuffmanTable, at: 9 })
+}
+
+test "codes longer than the root table decode" {
+    let lengths: Vec<u8> = [length.to_u8() for length in 1..=20]
+    lengths.push(20)
+    let table = build_table(lengths, 8, 0)?
+    for symbol in 0..21 {
+        let ones = std.num.min(symbol, 20)
+        let one: u64 = 1
+        let bits: Vec<u8> = []
+        bits.push_u64_le((one << ones) - 1)
+        let bit: u64 = 0
+        assert take_symbol(table, bits, mut bit) == symbol
+        assert bit == lengths[symbol].to_u64()
+    }
+}
+
+test "streams are told apart by their banner" {
+    assert detect_stream(banner("This backup was created using XPress9 compression.")) == .Some(.SingleThreaded)
+    assert detect_stream(banner("This backup was created using multithreaded XPrs9.")) == .Some(.MultiThreaded)
+    assert detect_stream(banner("This backup was created using XPress8 compression.")) is .None
+    assert detect_stream(b"This backup") is .None
+    assert banner("This backup was created using XPress9 compression.").len() == BANNER_BYTES
+    assert stream_failure_of(b"", 10) == .Some(Error { kind: .UnknownBanner, at: 0 })
+}
+
+test "a single threaded stream shares one session" {
+    let stream = banner("This backup was created using XPress9 compression.")
+    assert decompress_stream(stream, 10_000)? == []
+
+    push_chunk(mut stream, rows(0, 30).len(), unhex(SESSION_BLOCK_ONE)?)
+    push_chunk(mut stream, rows(20, 30).len(), unhex(SESSION_BLOCK_TWO)?)
+    let third_at = stream.len()
+    push_chunk(mut stream, rows(0, 40).len(), unhex(SESSION_BLOCK_THREE)?)
+    let want = "${rows(0, 30)}${rows(20, 30)}${rows(0, 40)}"
+    assert decompress_stream(stream, 10_000)?.to_str()? == want
+    assert stream_failure_of(stream, want.len() - 1) == .Some(Error { kind: .OutputTooLarge, at: third_at })
+    assert stream_failure_of(stream[..third_at + 4], 10_000) == .Some(Error { kind: .Truncated, at: third_at })
+    assert stream_failure_of(stream[..stream.len() - 1], 10_000) == .Some(Error { kind: .Truncated, at: third_at })
+}
+
+test "a chunk has to hold the size it declares" {
+    let stream = banner("This backup was created using XPress9 compression.")
+    push_chunk(mut stream, rows(0, 30).len() + 1, unhex(SESSION_BLOCK_ONE)?)
+    assert stream_failure_of(stream, 10_000) == .Some(Error { kind: .SizeMismatch, at: BANNER_BYTES })
+}
+
+test "a chunk that declares more than the cap is refused before it decodes" {
+    let empty = banner("This backup was created using XPress9 compression.")
+    push_chunk(mut empty, 4_294_967_295, b"")
+    assert stream_failure_of(empty, 4_294_967_294) == .Some(Error { kind: .OutputTooLarge, at: BANNER_BYTES })
+    assert stream_failure_of(empty, 0) == .Some(Error { kind: .OutputTooLarge, at: BANNER_BYTES })
+    assert stream_failure_of(empty, 4_294_967_295) == .Some(Error { kind: .SizeMismatch, at: BANNER_BYTES })
+    assert stream_failure_of(empty, std.u64.MAX) == .Some(Error { kind: .SizeMismatch, at: BANNER_BYTES })
+
+    let stream = banner("This backup was created using XPress9 compression.")
+    let first_bytes = rows(0, 30).len()
+    push_chunk(mut stream, first_bytes, unhex(SESSION_BLOCK_ONE)?)
+    let second_at = stream.len()
+    push_chunk(mut stream, 1, b"")
+    assert stream_failure_of(stream, first_bytes) == .Some(Error { kind: .OutputTooLarge, at: second_at })
+    assert stream_failure_of(stream, first_bytes + 1) == .Some(Error { kind: .SizeMismatch, at: second_at })
+}
+
+test "a multithreaded stream starts a session per thread" {
+    let stream = banner("This backup was created using multithreaded XPrs9.")
+    for field in [1u64, 2, 2, 1, 2_097_152] {
+        stream.push_u64_le(field)
+    }
+    for _ in 0..2 {
+        push_chunk(mut stream, rows(0, 30).len(), unhex(SESSION_BLOCK_ONE)?)
+        push_chunk(mut stream, rows(20, 30).len(), unhex(SESSION_BLOCK_TWO)?)
+    }
+    let main_at = stream.len()
+    push_chunk(mut stream, numbers_text().len(), unhex(NUMBERS_BLOCK)?)
+
+    let layout = read_thread_layout(stream)?
+    assert layout.prefix_threads == 2 && layout.prefix_chunks_per_thread == 2
+    assert layout.main_threads == 1 && layout.main_chunks_per_thread == 1
+    assert layout.chunk_bytes == 2_097_152
+
+    let group = "${rows(0, 30)}${rows(20, 30)}"
+    assert decompress_stream(stream, 10_000)?.to_str()? == "$group$group${numbers_text()}"
+    assert stream_failure_of(stream[..main_at], 10_000) == .Some(Error { kind: .Truncated, at: main_at })
+}
+
+test "a thread layout cannot declare more chunks than the stream holds" {
+    let stream = banner("This backup was created using multithreaded XPrs9.")
+    assert stream_failure_of(stream, 10) == .Some(Error { kind: .Truncated, at: BANNER_BYTES })
+    for field in [std.u64.MAX, 1u64, 0, std.u64.MAX, 0] {
+        stream.push_u64_le(field)
+    }
+    assert stream_failure_of(stream, 10) == .Some(Error { kind: .Truncated, at: BANNER_BYTES })
+}

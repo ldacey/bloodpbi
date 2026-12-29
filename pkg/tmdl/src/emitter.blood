@@ -1,0 +1,369 @@
+/// Writes TMDL model definitions.
+namespace bloodpbi.tmdl
+
+/// Writes a model as the files of a TMDL definition folder: the database, the model, any
+/// relationships and expressions, then one file for each role and table. Every path starts with
+/// definition/. Equal models give equal bytes. A line break inside an object name becomes a space.
+pub fn emit(model: bloodpbi.model.SemanticModel) -> Vec<bloodpbi.model.VirtualFile> {
+    let files = [
+        text_file("definition/database.tmdl", database_text(model)),
+        text_file("definition/model.tmdl", model_text(model)),
+    ].to_vec()
+    if !model.relationships.is_empty() {
+        files.push(text_file("definition/relationships.tmdl", relationships_text(model.relationships)))
+    }
+    if !model.expressions.is_empty() {
+        files.push(text_file("definition/expressions.tmdl", expressions_text(model.expressions)))
+    }
+
+    let role_stems = bloodpbi.model.StemPool.new()
+    for role in model.roles {
+        let stem = role_stems.unique_stem(role.name)
+        files.push(text_file("definition/roles/$stem.tmdl", role_text(role)))
+    }
+    let table_stems = bloodpbi.model.StemPool.new()
+    for table in model.tables {
+        let stem = table_stems.unique_stem(table.name)
+        files.push(text_file("definition/tables/$stem.tmdl", table_text(table)))
+    }
+    files
+}
+
+priv fn text_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+priv fn database_text(model: bloodpbi.model.SemanticModel) -> str {
+    let text = "database"
+    if !model.name.is_empty() {
+        text.push(" ")
+        text.push(quote_name(model.name))
+    }
+    text.push("\n")
+    if model.compatibility_level != 0 { push_value(mut text, 1, "compatibilityLevel", "${model.compatibility_level}") }
+    text
+}
+
+priv fn model_text(model: bloodpbi.model.SemanticModel) -> str {
+    let text = ""
+    push_header(mut text, 0, "model", "Model", model.description)
+    text.push("\n")
+    push_text(mut text, 1, "culture", model.culture)
+    if model.default_mode is .Import {} else { push_value(mut text, 1, "defaultMode", model.default_mode.as_str()) }
+    if model.tables.len() > 1 {
+        text.push("\n")
+        for table in model.tables {
+            push_ref(mut text, "table", table.name)
+        }
+    }
+    if model.roles.len() > 1 {
+        text.push("\n")
+        for role in model.roles {
+            push_ref(mut text, "role", role.name)
+        }
+    }
+    text
+}
+
+priv fn push_ref(mut text: str, kind: str, name: str) {
+    text.push("ref ")
+    text.push(kind)
+    text.push(" ")
+    text.push(quote_name(name))
+    text.push("\n")
+}
+
+priv fn relationships_text(relationships: [bloodpbi.model.Relationship]) -> str {
+    let text = ""
+    for relationship in relationships {
+        push_separator(mut text)
+        push_header(mut text, 0, "relationship", relationship.name, "")
+        text.push("\n")
+        if !relationship.is_active { push_value(mut text, 1, "isActive", "false") }
+        if relationship.cross_filter != .OneDirection {
+            push_value(mut text, 1, "crossFilteringBehavior", relationship.cross_filter.as_str())
+        }
+        push_flag(mut text, 1, "relyOnReferentialIntegrity", relationship.relies_on_referential_integrity)
+        if relationship.from_cardinality != .Many {
+            push_value(mut text, 1, "fromCardinality", relationship.from_cardinality.as_str())
+        }
+        if relationship.to_cardinality != .One {
+            push_value(mut text, 1, "toCardinality", relationship.to_cardinality.as_str())
+        }
+        push_endpoint(mut text, "fromColumn", relationship.from_table, relationship.from_column)
+        push_endpoint(mut text, "toColumn", relationship.to_table, relationship.to_column)
+    }
+    text
+}
+
+priv fn push_endpoint(mut text: str, key: str, table: str, column: str) {
+    let endpoint = quote_name(table)
+    endpoint.push(".")
+    endpoint.push(quote_name(column))
+    push_value(mut text, 1, key, endpoint)
+}
+
+priv fn expressions_text(expressions: [bloodpbi.model.SharedExpression]) -> str {
+    let text = ""
+    for expression in expressions {
+        push_separator(mut text)
+        push_header(mut text, 0, "expression", expression.name, expression.description)
+        push_expression(mut text, 0, expression.expression)
+        push_reference(mut text, 1, "queryGroup", expression.query_group)
+        push_text(mut text, 1, "lineageTag", expression.lineage_tag)
+    }
+    text
+}
+
+priv fn role_text(role: bloodpbi.model.Role) -> str {
+    let text = ""
+    push_header(mut text, 0, "role", role.name, role.description)
+    text.push("\n")
+    push_text(mut text, 1, "modelPermission", role.model_permission)
+    for permission in role.table_permissions {
+        text.push("\n")
+        push_header(mut text, 1, "tablePermission", permission.table, "")
+        push_expression(mut text, 1, permission.filter_expression)
+    }
+    for member in role.members {
+        text.push("\n")
+        push_header(mut text, 1, "member", member, "")
+        text.push("\n")
+    }
+    text
+}
+
+priv fn table_text(table: bloodpbi.model.Table) -> str {
+    let text = ""
+    push_header(mut text, 0, "table", table.name, table.description)
+    text.push("\n")
+    push_flag(mut text, 1, "isHidden", table.is_hidden)
+    push_flag(mut text, 1, "isPrivate", table.is_private)
+    push_text(mut text, 1, "dataCategory", table.data_category)
+    push_text(mut text, 1, "lineageTag", table.lineage_tag)
+    if !table.calculation_items.is_empty() {
+        text.push("\n\tcalculationGroup\n")
+        for item in table.calculation_items {
+            push_calculation_item(mut text, item)
+        }
+    }
+    for measure in table.measures {
+        push_measure(mut text, measure)
+    }
+    let is_calculated = has_calculated_partition(table)
+    for column in table.columns {
+        push_column(mut text, column, is_calculated)
+    }
+    for hierarchy in table.hierarchies {
+        push_hierarchy(mut text, hierarchy)
+    }
+    for partition in table.partitions {
+        push_partition(mut text, partition)
+    }
+    text
+}
+
+priv fn push_calculation_item(mut text: str, item: bloodpbi.model.CalculationItem) {
+    text.push("\n")
+    push_header(mut text, 2, "calculationItem", item.name, item.description)
+    push_expression(mut text, 2, item.expression)
+    if item.ordinal != 0 { push_value(mut text, 3, "ordinal", "${item.ordinal}") }
+    push_property_expression(mut text, 3, "formatStringDefinition", item.format_string_expression)
+}
+
+priv fn push_measure(mut text: str, measure: bloodpbi.model.Measure) {
+    text.push("\n")
+    push_header(mut text, 1, "measure", measure.name, measure.description)
+    push_expression(mut text, 1, measure.expression)
+    if measure.data_type is .Unknown {} else { push_value(mut text, 2, "dataType", measure.data_type.as_str()) }
+    push_text(mut text, 2, "formatString", measure.format_string)
+    push_flag(mut text, 2, "isHidden", measure.is_hidden)
+    push_text(mut text, 2, "displayFolder", measure.display_folder)
+    push_text(mut text, 2, "lineageTag", measure.lineage_tag)
+    push_property_expression(mut text, 2, "formatStringDefinition", measure.format_string_expression)
+}
+
+priv fn push_column(mut text: str, column: bloodpbi.model.Column, is_calculated_table: bool) {
+    text.push("\n")
+    push_header(mut text, 1, "column", column.name, column.description)
+    push_expression(mut text, 1, column.expression)
+    if column.kind != implied_column_kind(column, is_calculated_table) {
+        push_value(mut text, 2, "type", column.kind.as_str())
+    }
+    if column.data_type is .Unknown {} else { push_value(mut text, 2, "dataType", column.data_type.as_str()) }
+    push_flag(mut text, 2, "isHidden", column.is_hidden)
+    push_flag(mut text, 2, "isKey", column.is_key)
+    if !column.is_nullable { push_value(mut text, 2, "isNullable", "false") }
+    push_text(mut text, 2, "formatString", column.format_string)
+    push_text(mut text, 2, "displayFolder", column.display_folder)
+    push_text(mut text, 2, "lineageTag", column.lineage_tag)
+    push_text(mut text, 2, "dataCategory", column.data_category)
+    push_text(mut text, 2, "summarizeBy", column.summarize_by)
+    push_text(mut text, 2, "sourceColumn", column.source_column)
+    push_reference(mut text, 2, "sortByColumn", column.sort_by_column)
+}
+
+priv fn push_hierarchy(mut text: str, hierarchy: bloodpbi.model.Hierarchy) {
+    text.push("\n")
+    push_header(mut text, 1, "hierarchy", hierarchy.name, hierarchy.description)
+    text.push("\n")
+    push_flag(mut text, 2, "isHidden", hierarchy.is_hidden)
+    push_text(mut text, 2, "displayFolder", hierarchy.display_folder)
+    push_text(mut text, 2, "lineageTag", hierarchy.lineage_tag)
+    for index in 0..hierarchy.levels.len() {
+        let level: view bloodpbi.model.HierarchyLevel = hierarchy.levels[index]
+        text.push("\n")
+        push_header(mut text, 2, "level", level.name, "")
+        text.push("\n")
+        if level.ordinal != index { push_value(mut text, 3, "ordinal", "${level.ordinal}") }
+        push_value(mut text, 3, "column", quote_name(level.column))
+    }
+}
+
+priv fn push_partition(mut text: str, partition: bloodpbi.model.Partition) {
+    text.push("\n")
+    push_header(mut text, 1, "partition", partition.name, "")
+    text.push(" = ")
+    text.push(partition.kind.as_str())
+    text.push("\n")
+    if partition.mode is .Default {} else { push_value(mut text, 2, "mode", partition.mode.as_str()) }
+
+    let has_source_properties = partition.kind is .Query | .Entity
+        || !partition.data_source.is_empty()
+        || !partition.entity_name.is_empty()
+        || !partition.schema_name.is_empty()
+        || !partition.expression_source.is_empty()
+    if !has_source_properties {
+        push_property_expression(mut text, 2, "source", partition.expression)
+        return
+    }
+
+    text.push("\t\tsource\n")
+    let expression_key = if partition.kind is .Query { "query" } else { "expression" }
+    push_property_expression(mut text, 3, expression_key, partition.expression)
+    push_reference(mut text, 3, "dataSource", partition.data_source)
+    push_text(mut text, 3, "entityName", partition.entity_name)
+    push_text(mut text, 3, "schemaName", partition.schema_name)
+    push_reference(mut text, 3, "expressionSource", partition.expression_source)
+}
+
+priv fn push_separator(mut text: str) {
+    if !text.is_empty() { text.push("\n") }
+}
+
+priv fn push_indent(mut text: str, level: u64) {
+    for _ in 0..level {
+        text.push("\t")
+    }
+}
+
+/// Writes the description lines and the header of an object without a line ending.
+priv fn push_header(mut text: str, level: u64, keyword: str, name: str, description: str) {
+    if !description.is_empty() {
+        for line in description.split("\n") {
+            push_indent(mut text, level)
+            text.push("///")
+            if !line.is_empty() {
+                text.push(" ")
+                text.push(line)
+            }
+            text.push("\n")
+        }
+    }
+    push_indent(mut text, level)
+    text.push(keyword)
+    text.push(" ")
+    text.push(quote_name(name))
+}
+
+/// Writes a property line whose value needs no quotes.
+priv fn push_value(mut text: str, level: u64, key: str, value: str) {
+    push_indent(mut text, level)
+    text.push(key)
+    text.push(": ")
+    text.push(value)
+    text.push("\n")
+}
+
+/// Writes a text property that is set. A value with a line break is written as an expression.
+priv fn push_text(mut text: str, level: u64, key: str, value: str) {
+    if value.contains("\n") {
+        push_property_expression(mut text, level, key, value)
+    } else if !value.is_empty() {
+        push_value(mut text, level, key, quote_text(value))
+    }
+}
+
+/// Writes a property that names another object, when it is set.
+priv fn push_reference(mut text: str, level: u64, key: str, name: str) {
+    if !name.is_empty() { push_value(mut text, level, key, quote_name(name)) }
+}
+
+priv fn push_flag(mut text: str, level: u64, key: str, value: bool) {
+    if value {
+        push_indent(mut text, level)
+        text.push(key)
+        text.push("\n")
+    }
+}
+
+/// Writes an expression property that is set.
+priv fn push_property_expression(mut text: str, level: u64, key: str, expression: str) {
+    if expression.is_empty() { return }
+    push_indent(mut text, level)
+    text.push(key)
+    push_expression(mut text, level, expression)
+}
+
+/// Writes the equals sign and expression that follow a header or property key. An empty expression
+/// only ends the line.
+priv fn push_expression(mut text: str, level: u64, expression: str) {
+    if expression.is_empty() {
+        text.push("\n")
+        return
+    }
+
+    let lines = expression.split("\n")
+    let fence = if reads_back_unfenced(expression, lines) { "" } else { fence_for(lines) }
+    if fence.is_empty() && lines.len() == 1 {
+        text.push(" = ")
+        text.push(expression)
+        text.push("\n")
+        return
+    }
+
+    text.push(" =")
+    if !fence.is_empty() {
+        text.push(" ")
+        text.push(fence)
+    }
+    text.push("\n")
+    for line in lines {
+        if !line.is_empty() {
+            push_indent(mut text, level + 2)
+            text.push(line)
+        }
+        text.push("\n")
+    }
+    if !fence.is_empty() {
+        push_indent(mut text, level + 2)
+        text.push(fence)
+        text.push("\n")
+    }
+}
+
+/// Whether an expression keeps every byte without a backtick fence.
+priv fn reads_back_unfenced(expression: str, lines: [str]) -> bool {
+    if has_blank_edge(expression) || expression.starts_with("```") { return false }
+    lines.all { line => line.is_empty() || !is_blank_byte(line.byte(line.len() - 1)) }
+}
+
+/// A backtick fence that no line of the expression repeats.
+priv fn fence_for(lines: [str]) -> str {
+    let length: u64 = 3
+    for line in lines {
+        let trimmed = trim_blank(line)
+        if is_fence(trimmed) && trimmed.len() >= length { length = trimmed.len() + 1 }
+    }
+    std.text.repeat("`", length)
+}

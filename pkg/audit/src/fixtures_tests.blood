@@ -1,0 +1,77 @@
+/// Small artifacts shared by the audit tests.
+namespace bloodpbi.audit
+
+priv fn column_ref(table: str, name: str) -> bloodpbi.model.FieldRef {
+    bloodpbi.model.FieldRef { kind: .Column, origin: .Projection, table: table.clone(), name: name.clone() }
+}
+
+priv fn measure_ref(table: str, name: str) -> bloodpbi.model.FieldRef {
+    bloodpbi.model.FieldRef { kind: .Measure, origin: .Projection, table: table.clone(), name: name.clone() }
+}
+
+priv fn level_ref(table: str, hierarchy: str, level: str) -> bloodpbi.model.FieldRef {
+    bloodpbi.model.FieldRef {
+        kind: .HierarchyLevel
+        origin: .Projection
+        table: table.clone()
+        name: level.clone()
+        hierarchy: hierarchy.clone()
+    }
+}
+
+/// A report with one page and one visual that holds the given references.
+priv fn report_with(move field_refs: Vec<bloodpbi.model.FieldRef>) -> bloodpbi.model.Report {
+    let visual = bloodpbi.model.Visual { id: "v1", visual_type: "tableEx", field_refs }
+    bloodpbi.model.Report {
+        name: "Retail"
+        pages: [bloodpbi.model.ReportPage { id: "p1", display_name: "Overview", visuals: [visual] }]
+    }
+}
+
+priv fn plain_columns(names: Vec<str>) -> Vec<bloodpbi.model.Column> {
+    [bloodpbi.model.Column { name: name.clone() } for name in names]
+}
+
+/// Sales and Date tables joined on DateKey, with one measure over Sales[Amount].
+priv fn retail_model() -> bloodpbi.model.SemanticModel {
+    bloodpbi.model.SemanticModel {
+        name: "Retail"
+        tables: [
+            bloodpbi.model.Table {
+                name: "Sales"
+                columns: plain_columns(["DateKey", "Amount", "Cost", "Notes", "Guid"])
+                measures: [bloodpbi.model.Measure { name: "Total Sales", expression: "SUM(Sales[Amount])" }]
+            },
+            bloodpbi.model.Table {
+                name: "Date"
+                columns: plain_columns(["DateKey", "Year"])
+                hierarchies: [bloodpbi.model.Hierarchy {
+                    name: "Calendar"
+                    levels: [bloodpbi.model.HierarchyLevel { name: "Year", column: "Year" }]
+                }]
+            },
+        ]
+        relationships: [bloodpbi.model.Relationship {
+            name: "r1"
+            from_table: "Sales"
+            from_column: "DateKey"
+            to_table: "Date"
+            to_column: "DateKey"
+        }]
+    }
+}
+
+priv fn artifact_with(
+    move model: bloodpbi.model.SemanticModel,
+    move report: bloodpbi.model.Report,
+) -> bloodpbi.model.Artifact {
+    bloodpbi.model.Artifact { kind: .Pbix, name: "retail.pbix", semantic_model: .Some(model), report: .Some(report) }
+}
+
+priv fn findings_of(report: Report, rule: Rule) -> Vec<Finding> {
+    [finding.clone() for finding in report.findings if finding.rule_id == rule.as_str()]
+}
+
+priv fn objects_of(report: Report, rule: Rule) -> Vec<str> {
+    [finding.object_name.clone() for finding in report.findings if finding.rule_id == rule.as_str()]
+}

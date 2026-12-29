@@ -1,0 +1,182 @@
+/// Encodes audits and extracted expressions as RFC 8259 JSON and as JSON Lines.
+namespace bloodpbi.export
+
+/// Writes compact JSON. A value written after another in the same object or array gets a comma.
+priv struct JsonWriter {
+    out: std.bytes.Bytes
+    needs_comma: bool = false
+}
+
+priv fn new_json() -> JsonWriter {
+    JsonWriter { out: std.bytes.Bytes.new() }
+}
+
+priv fn finish_json(move json: JsonWriter) -> str {
+    std.text.from_utf8_lossy(json.out)
+}
+
+priv fn begin_json_value(mut json: JsonWriter) {
+    if json.needs_comma { json.out.push_byte(',') }
+    json.needs_comma = true
+}
+
+priv fn put_key(mut json: JsonWriter, key: str) {
+    begin_json_value(mut json)
+    std.json.push_str(mut json.out, key)
+    json.out.push_byte(':')
+    json.needs_comma = false
+}
+
+priv fn open_json(mut json: JsonWriter, bracket: u8) {
+    begin_json_value(mut json)
+    json.out.push_byte(bracket)
+    json.needs_comma = false
+}
+
+priv fn close_json(mut json: JsonWriter, bracket: u8) {
+    json.out.push_byte(bracket)
+    json.needs_comma = true
+}
+
+priv fn put_text(mut json: JsonWriter, key: str, value: str) {
+    put_key(mut json, key)
+    begin_json_value(mut json)
+    std.json.push_str(mut json.out, value)
+}
+
+priv fn put_count(mut json: JsonWriter, key: str, value: u64) {
+    put_key(mut json, key)
+    begin_json_value(mut json)
+    json.out.push_u64(value)
+}
+
+priv fn put_integer(mut json: JsonWriter, key: str, value: i64) {
+    put_key(mut json, key)
+    begin_json_value(mut json)
+    json.out.push_i64(value)
+}
+
+/// Writes a number, or null for a NaN or an infinity, which JSON cannot hold.
+priv fn put_real(mut json: JsonWriter, key: str, value: f64) {
+    put_key(mut json, key)
+    begin_json_value(mut json)
+    let text = ""
+    if value.is_finite() { std.text.push_f64_shortest(mut text, value) } else { text.push("null") }
+    json.out.push_str(text)
+}
+
+priv fn put_flag(mut json: JsonWriter, key: str, value: bool) {
+    put_key(mut json, key)
+    begin_json_value(mut json)
+    json.out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn put_null(mut json: JsonWriter, key: str) {
+    put_key(mut json, key)
+    begin_json_value(mut json)
+    json.out.push_str("null")
+}
+
+priv fn put_texts(mut json: JsonWriter, key: str, values: Vec<str>) {
+    put_key(mut json, key)
+    open_json(mut json, '[')
+    for value in values {
+        begin_json_value(mut json)
+        std.json.push_str(mut json.out, value)
+    }
+    close_json(mut json, ']')
+}
+
+/// Writes one object whose fields a callback puts.
+priv fn put_object(mut json: JsonWriter, key: str, put_fields: (mut JsonWriter) -> ()) {
+    put_key(mut json, key)
+    open_json(mut json, '{')
+    put_fields(mut json)
+    close_json(mut json, '}')
+}
+
+/// Writes an array with one object for each item.
+priv fn put_objects<T>(mut json: JsonWriter, key: str, items: Vec<T>, put_fields: (mut JsonWriter, T) -> ()) {
+    put_key(mut json, key)
+    open_json(mut json, '[')
+    for item in items {
+        open_json(mut json, '{')
+        put_fields(mut json, item)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+}
+
+/// One JSON object for each item, each on a line that ends with a line feed.
+priv fn encode_json_lines<T>(items: Vec<T>, put_fields: (mut JsonWriter, T) -> ()) -> str {
+    let json = new_json()
+    for item in items {
+        json.needs_comma = false
+        open_json(mut json, '{')
+        put_fields(mut json, item)
+        close_json(mut json, '}')
+        json.out.push_byte('\n')
+    }
+    finish_json(json)
+}
+
+/// Encodes an audit report as one JSON object with its counts and findings.
+pub fn to_audit_json(report: bloodpbi.audit.Report) -> str {
+    let json = new_json()
+    open_json(mut json, '{')
+    put_text(mut json, "artifact_name", report.artifact_name)
+    put_object(mut json, "counts") { mut json =>
+        put_count(mut json, "tables", report.table_count)
+        put_count(mut json, "columns", report.column_count)
+        put_count(mut json, "measures", report.measure_count)
+        put_count(mut json, "relationships", report.relationship_count)
+        put_count(mut json, "roles", report.role_count)
+        put_count(mut json, "pages", report.page_count)
+        put_count(mut json, "visuals", report.visual_count)
+        put_count(mut json, "field_refs", report.field_ref_count)
+        put_count(mut json, "unused_columns", report.unused_column_count)
+        put_count(mut json, "errors", report.error_count)
+        put_count(mut json, "warnings", report.warning_count)
+        put_count(mut json, "infos", report.info_count)
+    }
+    put_count(mut json, "total_bytes", report.total_bytes)
+    put_count(mut json, "reclaimable_bytes", report.reclaimable_bytes)
+    put_objects(mut json, "findings", report.findings) { mut json, finding => put_finding_fields(mut json, finding) }
+    close_json(mut json, '}')
+    finish_json(json)
+}
+
+/// Encodes the findings of an audit report as JSON Lines.
+pub fn to_audit_jsonl(report: bloodpbi.audit.Report) -> str {
+    encode_json_lines(report.findings) { mut json, finding =>
+        put_text(mut json, "artifact_name", report.artifact_name)
+        put_finding_fields(mut json, finding)
+    }
+}
+
+priv fn put_finding_fields(mut json: JsonWriter, finding: bloodpbi.audit.Finding) {
+    put_text(mut json, "rule_id", finding.rule_id)
+    put_text(mut json, "severity", finding.severity.as_str())
+    put_text(mut json, "category", finding.category)
+    put_text(mut json, "object_type", finding.object_type)
+    put_text(mut json, "object_name", finding.object_name)
+    put_text(mut json, "path", finding.path)
+    put_count(mut json, "wasted_bytes", finding.wasted_bytes)
+    put_text(mut json, "message", finding.message)
+}
+
+/// Encodes extracted expressions as JSON Lines. The text key repeats the expression under the name
+/// that bloodglot batch reads.
+pub fn to_expressions_jsonl(expressions: Vec<bloodpbi.audit.ExtractedExpression>) -> str {
+    encode_json_lines(expressions) { mut json, expression =>
+        put_text(mut json, "id", expression.id)
+        put_text(mut json, "source_lang", expression.source_lang)
+        put_text(mut json, "mode", expression.mode)
+        put_text(mut json, "kind", expression.kind)
+        put_text(mut json, "table", expression.table)
+        put_text(mut json, "name", expression.name)
+        put_text(mut json, "path", expression.path)
+        put_text(mut json, "expression", expression.expression)
+        put_text(mut json, "text", expression.expression)
+    }
+}

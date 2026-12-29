@@ -1,0 +1,382 @@
+/// Attributes the files of a DataModel to the tables and columns they store.
+namespace bloodpbi.vertipaq
+
+/// One file of a DataModel. The segments come from an .idfmeta file.
+@derive(Eq, Show)
+pub struct StoredFile {
+    pub path: str
+    pub size: u64
+    pub segments: Option<SegmentSummary> = .None
+}
+
+/// The part of a footprint a file counts towards.
+@derive(Copy, Eq, Show)
+priv enum Bucket {
+    Data
+    Dictionary
+    Hierarchy
+    Relationship
+    UserHierarchy
+}
+
+/// What a file stores. The column is meaningful for the first three buckets only.
+@derive(Copy, Eq, Show)
+priv struct Owner {
+    slot: ColumnSlot
+    bucket: Bucket
+}
+
+priv struct FileOwner {
+    path: str
+    owner: Owner
+}
+
+/// The owners the metadata names, by file path and by object ID.
+priv struct Ownership {
+    files: Vec<FileOwner>
+    relationships: IdIndex<Owner>
+    hierarchies: IdIndex<Owner>
+}
+
+/// Measures the storage the files of a DataModel use. Data bytes count .idf files without their
+/// .idfmeta headers, and dictionary bytes count .dictionary files.
+pub fn measure_storage(metadata: [u8], files: [StoredFile]) -> bloodpbi.model.StorageSummary fails { Error } {
+    let database = open_database(metadata)?
+    let indexed = read_indexed_model(metadata, database)?
+    measure_files(metadata, database, indexed, files)?
+}
+
+priv fn measure_files(
+    bytes: [u8],
+    database: Database,
+    indexed: IndexedModel,
+    files: [StoredFile],
+) -> bloodpbi.model.StorageSummary fails { Error } {
+    let summary = bloodpbi.model.StorageSummary { metadata_sqlite_bytes: bytes.len() }
+    for table in indexed.model.tables {
+        summary.tables.push(bloodpbi.model.TableFootprint {
+            table: table.name.clone()
+            columns: [bloodpbi.model.ColumnFootprint { column: column.name.clone() } for column in table.columns]
+        })
+    }
+
+    add_statistics(mut summary, indexed.index, bytes, database)?
+    let ownership = read_ownership(indexed.index, bytes, database)?
+    let column_segments: Vec<(ColumnSlot, SegmentSummary)> = []
+    for file in files {
+        let .Some(owner) = find_owner(ownership, indexed.index, file.path) else { continue }
+
+        if file.segments is .Some(segments) && owner.bucket is .Data { column_segments.push((owner.slot, segments)) }
+        if !has_extension(file.path, ".idfmeta") { add_bytes(mut summary, owner, file.size) }
+    }
+    add_missing_counts(mut summary, column_segments)
+    summary
+}
+
+priv fn add_bytes(mut summary: bloodpbi.model.StorageSummary, owner: Owner, size: u64) {
+    let slot = owner.slot
+    match owner.bucket {
+        .Data => {
+            let total = summary.tables[slot.table].columns[slot.column].data_bytes
+            summary.tables[slot.table].columns[slot.column].data_bytes = total.saturating_add(size)
+        }
+        .Dictionary => {
+            let total = summary.tables[slot.table].columns[slot.column].dictionary_bytes
+            summary.tables[slot.table].columns[slot.column].dictionary_bytes = total.saturating_add(size)
+        }
+        .Hierarchy => {
+            let total = summary.tables[slot.table].columns[slot.column].hierarchy_bytes
+            summary.tables[slot.table].columns[slot.column].hierarchy_bytes = total.saturating_add(size)
+        }
+        .Relationship => {
+            let total = summary.tables[slot.table].relationship_bytes
+            summary.tables[slot.table].relationship_bytes = total.saturating_add(size)
+        }
+        .UserHierarchy => {
+            let total = summary.tables[slot.table].user_hierarchy_bytes
+            summary.tables[slot.table].user_hierarchy_bytes = total.saturating_add(size)
+        }
+    }
+}
+
+/// Fills the row counts, distinct counts and encoding hints that the metadata records.
+priv fn add_statistics(
+    mut summary: bloodpbi.model.StorageSummary,
+    index: ModelIndex,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let columns = read_optional(bytes, database, "Column")?
+    let hint = columns.find_column("EncodingHint")
+    for row in columns.rows {
+        let .Some(slot) = find_id(index.columns, id_of(columns, row, "ID")) else { continue }
+        summary.tables[slot.table].columns[slot.column].encoding_hint = encoding_hint_name(integer_at(row, hint))
+    }
+
+    let partitions = read_optional(bytes, database, "Partition")?
+    let partition_index = index_rows(partitions)
+    let storages = read_optional(bytes, database, "PartitionStorage")?
+    let storage_index = index_rows(storages)
+    let maps = read_optional(bytes, database, "SegmentMapStorage")?
+    for row in maps.rows {
+        let .Some(storage) = find_id(storage_index, id_of(maps, row, "PartitionStorageID")) else { continue }
+        let partition_id = id_of(storages, storages.rows[storage], "PartitionID")
+        let .Some(partition) = find_id(partition_index, partition_id) else { continue }
+        let table_id = id_of(partitions, partitions.rows[partition], "TableID")
+        let .Some(owner) = find_id(index.tables, table_id) else { continue }
+        let total = summary.tables[owner].row_count
+        summary.tables[owner].row_count = total.saturating_add(count_of(maps, row, "RecordCount"))
+    }
+
+    let statistics = read_optional(bytes, database, "ColumnStorage")?
+    let largest: Vec<u64> = Vec.filled(summary.tables.len(), 0)
+    for row in statistics.rows {
+        let .Some(slot) = find_id(index.columns, id_of(statistics, row, "ColumnID")) else { continue }
+        let distinct_count = count_of(statistics, row, "Statistics_DistinctStates")
+        summary.tables[slot.table].columns[slot.column].distinct_count = distinct_count
+        largest[slot.table] = std.num.max(largest[slot.table], count_of(statistics, row, "Statistics_RowCount"))
+    }
+    for owner in 0..summary.tables.len() {
+        if summary.tables[owner].row_count == 0 { summary.tables[owner].row_count = largest[owner] }
+    }
+}
+
+/// The name of an encoding hint code, or an empty string when the schema does not record one.
+priv fn encoding_hint_name(code: Option<i64>) -> str {
+    match code {
+        .Some(0) => "Default",
+        .Some(1) => "Hash",
+        .Some(2) => "Value",
+        _ => "",
+    }
+}
+
+/// Fills the counts the metadata does not record from segment headers. A column has at least as
+/// many distinct values as its richest segment.
+priv fn add_missing_counts(mut summary: bloodpbi.model.StorageSummary, move segments: Vec<(ColumnSlot, SegmentSummary)>) {
+    segments.sort_by { left, right => left.0.table.cmp(right.0.table).then(left.0.column.cmp(right.0.column)) }
+    let has_row_count = [table.row_count > 0 for table in summary.tables]
+    let has_distinct_count = false
+    let row_count: u64 = 0
+    for position in 0..segments.len() {
+        let slot = segments[position].0
+        let segment = segments[position].1
+        if position == 0 || segments[position - 1].0 != slot {
+            has_distinct_count = summary.tables[slot.table].columns[slot.column].distinct_count > 0
+            row_count = 0
+        }
+
+        row_count = row_count.saturating_add(segment.row_count)
+        if !has_row_count[slot.table] {
+            summary.tables[slot.table].row_count = std.num.max(summary.tables[slot.table].row_count, row_count)
+        }
+        if !has_distinct_count {
+            let known = summary.tables[slot.table].columns[slot.column].distinct_count
+            summary.tables[slot.table].columns[slot.column].distinct_count = std.num.max(known, segment.distinct_count)
+        }
+    }
+}
+
+/// Follows the storage tables of the metadata from each file to the object it stores.
+priv fn read_ownership(index: ModelIndex, bytes: [u8], database: Database) -> Ownership fails { Error } {
+    let hierarchies = read_hierarchy_owners(index, bytes, database)?
+    let relationships = read_relationship_owners(index, bytes, database)?
+    let attributes = read_optional(bytes, database, "AttributeHierarchy")?
+    let attribute_index = index_rows(attributes)
+    let system_tables: Vec<IdItem<Owner>> = []
+    let files: Vec<IdItem<Owner>> = []
+
+    let attribute_storages = read_optional(bytes, database, "AttributeHierarchyStorage")?
+    for row in attribute_storages.rows {
+        let .Some(attribute) = find_id(attribute_index, id_of(attribute_storages, row, "AttributeHierarchyID")) else { continue }
+        let column_id = id_of(attributes, attributes.rows[attribute], "ColumnID")
+        let .Some(slot) = find_id(index.columns, column_id) else { continue }
+        let owner = Owner { slot, bucket: .Hierarchy }
+        add_item(mut system_tables, id_of(attribute_storages, row, "SystemTableID"), owner)
+        add_item(mut files, id_of(attribute_storages, row, "StorageFileID"), owner)
+    }
+
+    let hierarchy_storages = read_optional(bytes, database, "HierarchyStorage")?
+    for row in hierarchy_storages.rows {
+        let .Some(owner) = find_id(hierarchies, id_of(hierarchy_storages, row, "HierarchyID")) else { continue }
+        add_item(mut system_tables, id_of(hierarchy_storages, row, "SystemTableID"), owner)
+    }
+
+    let relationship_storages = read_optional(bytes, database, "RelationshipStorage")?
+    let relationship_index = index_rows(relationship_storages)
+    let index_storages = read_optional(bytes, database, "RelationshipIndexStorage")?
+    for row in index_storages.rows {
+        let .Some(storage) = find_id(relationship_index, id_of(index_storages, row, "RelationshipStorageID")) else { continue }
+        let relationship_id = id_of(relationship_storages, relationship_storages.rows[storage], "RelationshipID")
+        let .Some(owner) = find_id(relationships, relationship_id) else { continue }
+        add_item(mut system_tables, id_of(index_storages, row, "SystemTableID"), owner)
+        add_item(mut system_tables, id_of(index_storages, row, "SecondarySystemTableID"), owner)
+        add_item(mut files, id_of(index_storages, row, "StorageFileID"), owner)
+    }
+
+    add_column_files(mut files, index, index_ids(move system_tables), bytes, database)?
+    Ownership { files: name_files(index_ids(move files), bytes, database)?, relationships, hierarchies }
+}
+
+priv fn add_item(mut items: Vec<IdItem<Owner>>, id: i64, owner: Owner) {
+    if id != 0 { items.push(IdItem { id, value: owner }) }
+}
+
+priv fn read_hierarchy_owners(index: ModelIndex, bytes: [u8], database: Database) -> IdIndex<Owner> fails { Error } {
+    let table = read_optional(bytes, database, "Hierarchy")?
+    let owners: Vec<IdItem<Owner>> = []
+    for row in table.rows {
+        let .Some(owner) = find_id(index.tables, id_of(table, row, "TableID")) else { continue }
+        add_item(mut owners, id_of(table, row, "ID"), Owner { slot: ColumnSlot { table: owner, column: 0 }, bucket: .UserHierarchy })
+    }
+    index_ids(move owners)
+}
+
+/// A relationship index belongs to the table on the from end.
+priv fn read_relationship_owners(
+    index: ModelIndex,
+    bytes: [u8],
+    database: Database,
+) -> IdIndex<Owner> fails { Error } {
+    let table = read_optional(bytes, database, "Relationship")?
+    let owners: Vec<IdItem<Owner>> = []
+    for row in table.rows {
+        let .Some(owner) = find_id(index.tables, id_at(row, find_renamed_column(table, "FromTableID", "FromEndTableID"))) else { continue }
+        add_item(mut owners, id_of(table, row, "ID"), Owner { slot: ColumnSlot { table: owner, column: 0 }, bucket: .Relationship })
+    }
+    index_ids(move owners)
+}
+
+/// Adds the data, segment header and dictionary files of every column. The columns of an internal
+/// table count towards the object the table serves.
+priv fn add_column_files(
+    mut files: Vec<IdItem<Owner>>,
+    index: ModelIndex,
+    system_tables: IdIndex<Owner>,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let columns = read_optional(bytes, database, "Column")?
+    let column_index = index_rows(columns)
+    let storages = read_optional(bytes, database, "ColumnStorage")?
+    let owners: Vec<IdItem<Owner>> = []
+    for row in storages.rows {
+        let column_id = id_of(storages, row, "ColumnID")
+        let storage_id = id_of(storages, row, "ID")
+        if find_id(index.columns, column_id) is .Some(slot) {
+            add_item(mut owners, storage_id, Owner { slot, bucket: .Data })
+            continue
+        }
+        let .Some(position) = find_id(column_index, column_id) else { continue }
+        let table_id = id_of(columns, columns.rows[position], "TableID")
+        if find_id(system_tables, table_id) is .Some(owner) { add_item(mut owners, storage_id, owner) }
+    }
+
+    let storage_owners = index_ids(move owners)
+    let partitions = read_optional(bytes, database, "ColumnPartitionStorage")?
+    let partition_owners: Vec<IdItem<Owner>> = []
+    for row in partitions.rows {
+        let .Some(owner) = find_id(storage_owners, id_of(partitions, row, "ColumnStorageID")) else { continue }
+        add_item(mut files, id_of(partitions, row, "StorageFileID"), owner)
+        add_item(mut partition_owners, id_of(partitions, row, "ID"), owner)
+    }
+
+    let partition_index = index_ids(move partition_owners)
+    let segments = read_optional(bytes, database, "SegmentStorage")?
+    for row in segments.rows {
+        let .Some(owner) = find_id(partition_index, id_of(segments, row, "ColumnPartitionStorageID")) else { continue }
+        add_item(mut files, id_of(segments, row, "StorageFileID"), owner)
+    }
+
+    let dictionaries = read_optional(bytes, database, "DictionaryStorage")?
+    for row in dictionaries.rows {
+        let .Some(owner) = find_id(storage_owners, id_of(dictionaries, row, "ColumnStorageID")) else { continue }
+        let bucket: Bucket = if owner.bucket is .Data { .Dictionary } else { owner.bucket }
+        add_item(mut files, id_of(dictionaries, row, "StorageFileID"), Owner { slot: owner.slot, bucket })
+    }
+}
+
+/// Replaces storage file IDs with lowercase paths below the database folder, sorted by path.
+priv fn name_files(owners: IdIndex<Owner>, bytes: [u8], database: Database) -> Vec<FileOwner> fails { Error } {
+    let folders = read_optional(bytes, database, "StorageFolder")?
+    let folder_index = index_rows(folders)
+    let table = read_optional(bytes, database, "StorageFile")?
+    let files: Vec<FileOwner> = []
+    for row in table.rows {
+        let .Some(owner) = find_id(owners, id_of(table, row, "ID")) else { continue }
+        let name = text_of(table, row, "FileName")
+        let folder = find_id(folder_index, id_of(table, row, "StorageFolderID"))
+        let path = if folder is .Some(position) {
+            "${text_of(folders, folders.rows[position], "Path")}/$name"
+        } else {
+            name
+        }
+        files.push(FileOwner { path: file_key(path), owner })
+    }
+    files.sort_by { left, right => left.path.cmp(right.path) }
+    files
+}
+
+priv fn file_key(path: str) -> str {
+    bloodpbi.model.to_ascii_lower(bloodpbi.model.normalize_slash_path(path))
+}
+
+/// The owner of a file: the one its metadata names, else the one its name spells out.
+priv fn find_owner(ownership: Ownership, index: ModelIndex, path: str) -> Option<Owner> {
+    let key = file_key(path)
+    let low: u64 = 0
+    let high = ownership.files.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if ownership.files[middle].path.cmp(key) is .Less { low = middle + 1 } else { high = middle }
+    }
+    if low < ownership.files.len() && ownership.files[low].path == key { return .Some(ownership.files[low].owner) }
+    owner_from_name(ownership, index, bloodpbi.model.path_basename(key))
+}
+
+/// Reads the owner from a lowercase file name such as 0.H$Sales (14)$OrderKey (15).POS_TO_ID.0.idf.
+/// The last number in parentheses is the ID of the column, relationship or hierarchy.
+priv fn owner_from_name(ownership: Ownership, index: ModelIndex, name: str) -> Option<Owner> {
+    let bucket: Bucket = if name.ends_with(".idf") || name.ends_with(".idfmeta") {
+        .Data
+    } else if name.ends_with(".dictionary") {
+        .Dictionary
+    } else if name.ends_with(".hidx") {
+        .Hierarchy
+    } else {
+        return .None
+    }
+
+    let id = last_object_id(name)?
+    let stem = after_version(name)
+    if stem.starts_with("r$") { return find_id(ownership.relationships, id) }
+    if stem.starts_with("u$") { return find_id(ownership.hierarchies, id) }
+
+    let slot = find_id(index.columns, id)?
+    .Some(Owner { slot, bucket: if stem.starts_with("h$") { .Hierarchy } else { bucket } })
+}
+
+/// The part of a file name after its leading version number.
+priv fn after_version(name: str) -> str {
+    let at: u64 = 0
+    while at < name.len() && name.byte(at) >= '0' && name.byte(at) <= '9' {
+        at += 1
+    }
+    if at < name.len() && name.byte(at) == '.' { name[at + 1..].clone() } else { name.clone() }
+}
+
+/// The last number that stands alone in parentheses.
+priv fn last_object_id(name: str) -> Option<i64> {
+    let end = name.len()
+    while end > 0 {
+        end -= 1
+        if name.byte(end) != ')' { continue }
+
+        let start = end
+        while start > 0 && name.byte(start - 1) >= '0' && name.byte(start - 1) <= '9' {
+            start -= 1
+        }
+        if start < end && start > 0 && name.byte(start - 1) == '(' { return (try std.num.parse_i64(name[start..end])).ok() }
+    }
+    .None
+}

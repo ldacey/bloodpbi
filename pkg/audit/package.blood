@@ -1,0 +1,9 @@
+/// Report health and VertiPaq bloat auditor. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.audit"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+    ]
+}

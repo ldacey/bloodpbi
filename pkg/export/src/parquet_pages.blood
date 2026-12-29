@@ -1,0 +1,547 @@
+/// Parquet V2 data page, dictionary page, definition level and page-index serialization.
+namespace bloodpbi.export
+
+/// Mutable accumulator tracking one column chunk as its pages are emitted.
+priv struct ChunkBuilder {
+    stat_kind: StatKind
+    is_optional: bool
+    used_dictionary: bool
+    dictionary_page_offset: Option<u64> = .None
+    data_page_offset: u64 = 0
+    total_uncompressed_size: u64 = 0
+    total_compressed_size: u64 = 0
+    data_page_count: u64 = 0
+    chunk_tracker: StatTracker = StatTracker {}
+    has_column_index: bool = true
+    page_stats: Vec<PageIndexEntry> = []
+    page_locations: Vec<PageLocationMeta> = []
+}
+
+/// Validates and returns the 32-bit length prefix for a BYTE_ARRAY value.
+priv fn text_length_prefix(byte_count: u64) -> u32 fails { Error } {
+    if byte_count > std.i32.MAX.to_u64() { fail Error.SizeLimit }
+    byte_count.to_u32()
+}
+
+/// Maps catalog column values to their statistic sort order.
+priv fn catalog_stat_kind(values: ColumnValues) -> StatKind {
+    match values {
+        .Flag(_) => .Boolean,
+        .Integer(_) => .Int64,
+        .Real(_) => .Double,
+        .Text(_) => .ByteArray,
+    }
+}
+
+/// Maps an Arrow array data type to its statistic sort order.
+priv fn array_stat_kind(data_type: arrow.DataType) -> StatKind {
+    match data_type {
+        .Boolean => .Boolean,
+        .Float64 => .Double,
+        .LargeUtf8 => .ByteArray,
+        .Decimal128 { .. } => .Decimal128,
+        _ => .Int64,
+    }
+}
+
+/// Writes one Zstd-compressed DICTIONARY_PAGE and updates the chunk builder sizes and offsets.
+priv fn write_dictionary_page(
+    mut out: std.bytes.Bytes,
+    base_offset: u64,
+    plan: DictPlan,
+    mut builder: ChunkBuilder,
+    mut scratch: std.compress.zstd.CompressScratch,
+) fails { Error } {
+    let raw_len = plan.raw_dict.len()
+    if raw_len > std.i32.MAX.to_u64() { fail .SizeLimit }
+    let compressed = std.compress.zstd.compress_with_scratch(plan.raw_dict, mut scratch)
+    if compressed.len() > std.i32.MAX.to_u64() { fail .SizeLimit }
+
+    let dict_offset = base_offset + out.len()
+    let header = encode_dictionary_page_header(plan.dict_len, raw_len, compressed.len())
+    out.push_bytes(header)
+    out.push_bytes(compressed)
+
+    builder.dictionary_page_offset = .Some(dict_offset)
+    builder.data_page_offset = base_offset + out.len()
+    builder.total_uncompressed_size += header.len() + raw_len
+    builder.total_compressed_size += header.len() + compressed.len()
+}
+
+/// Writes one DATA_PAGE_V2 with optional Zstd value compression and records page index metadata.
+priv fn write_data_page_v2(
+    mut out: std.bytes.Bytes,
+    base_offset: u64,
+    first_row: u64,
+    num_values: u64,
+    encoding: i64,
+    def_levels: [u8],
+    uncompressed_values: [u8],
+    page_tracker: StatTracker,
+    mut builder: ChunkBuilder,
+    mut scratch: std.compress.zstd.CompressScratch,
+) fails { Error } {
+    let is_compressed = !uncompressed_values.is_empty()
+    let payload = if is_compressed {
+        std.compress.zstd.compress_with_scratch(uncompressed_values, mut scratch)
+    } else {
+        []
+    }
+    let uncomp_size = def_levels.len() + uncompressed_values.len()
+    let comp_size = def_levels.len() + payload.len()
+    if uncomp_size > std.i32.MAX.to_u64() || comp_size > std.i32.MAX.to_u64() { fail .SizeLimit }
+
+    let page_offset = base_offset + out.len()
+    let header = encode_data_page_v2_header(
+        num_values,
+        page_tracker.null_count,
+        encoding,
+        def_levels.len(),
+        uncomp_size,
+        comp_size,
+        is_compressed,
+    )
+    out.push_bytes(header)
+    out.push_bytes(def_levels)
+    out.push_bytes(payload)
+
+    let total_page_comp = header.len() + comp_size
+    builder.total_uncompressed_size += header.len() + uncomp_size
+    builder.total_compressed_size += total_page_comp
+    builder.data_page_count += 1
+    builder.page_locations.push(PageLocationMeta {
+        offset: page_offset,
+        compressed_page_size: total_page_comp,
+        first_row_index: first_row,
+    })
+
+    stat_merge(mut builder.chunk_tracker, builder.stat_kind, page_tracker)
+    let (entry, index_ok) = finalize_page_stat(builder.stat_kind, page_tracker)
+    if !index_ok { builder.has_column_index = false }
+    builder.page_stats.push(entry)
+}
+
+/// Converts a finished chunk builder into its final ColumnChunkMeta.
+priv fn finish_chunk_builder(move builder: ChunkBuilder, distinct_count: Option<u64>) -> ColumnChunkMeta {
+    let stats = finalize_chunk_stats(builder.stat_kind, builder.chunk_tracker, distinct_count)
+    let has_index = builder.has_column_index && !builder.chunk_tracker.has_nan
+    ColumnChunkMeta {
+        stat_kind: builder.stat_kind,
+        is_optional: builder.is_optional,
+        used_dictionary: builder.used_dictionary,
+        dictionary_page_offset: builder.dictionary_page_offset,
+        data_page_offset: builder.data_page_offset,
+        total_uncompressed_size: builder.total_uncompressed_size,
+        total_compressed_size: builder.total_compressed_size,
+        data_page_count: builder.data_page_count,
+        statistics: stats,
+        has_column_index: has_index,
+        page_stats: builder.page_stats,
+        page_locations: builder.page_locations,
+        column_index_offset: .None,
+        column_index_length: .None,
+        offset_index_offset: .None,
+        offset_index_length: .None,
+    }
+}
+
+/// Encodes one required catalog column as optional DICTIONARY_PAGE plus DATA_PAGE_V2 pages.
+priv fn encode_catalog_column(
+    mut out: std.bytes.Bytes,
+    base_offset: u64,
+    values: ColumnValues,
+    row_count: u64,
+    mut scratch: std.compress.zstd.CompressScratch,
+) -> ColumnChunkMeta fails { Error } {
+    let plan = build_catalog_dict(values, row_count)?
+    let builder = ChunkBuilder {
+        stat_kind: catalog_stat_kind(values),
+        is_optional: false,
+        used_dictionary: plan.use_dict,
+        data_page_offset: base_offset + out.len(),
+    }
+    if plan.use_dict {
+        write_dictionary_page(mut out, base_offset, plan, mut builder, mut scratch)?
+    }
+
+    let start: u64 = 0
+    let body = std.bytes.Bytes.new()
+    while start < row_count {
+        let tracker = StatTracker {}
+        if plan.use_dict {
+            let end = std.num.min(row_count, start + PAGE_MAX_ROWS)
+            collect_catalog_stats(values, start, end, mut tracker)
+            let encoded = encode_rle_dictionary(plan.indices.view_of()[start..end], plan.bit_width)
+            write_data_page_v2(
+                mut out, base_offset, start, end - start, ENCODING_RLE_DICTIONARY,
+                [], encoded, tracker, mut builder, mut scratch,
+            )?
+            start = end
+        } else {
+            body.clear()
+            let end = push_page_values(mut body, values, start, row_count, mut tracker)?
+            write_data_page_v2(
+                mut out, base_offset, start, end - start, ENCODING_PLAIN,
+                [], body.view_of(), tracker, mut builder, mut scratch,
+            )?
+            start = end
+        }
+    }
+    let distinct: Option<u64> = if plan.use_dict { .Some(plan.dict_len) } else { .None }
+    finish_chunk_builder(move builder, distinct)
+}
+
+/// Collects page statistics over `[start, end)` of a required catalog column.
+priv fn collect_catalog_stats(values: ColumnValues, start: u64, end: u64, mut tracker: StatTracker) {
+    match values {
+        .Text(texts) => {
+            for row in start..end { stat_add_bytes(mut tracker, std.bytes.of_str(texts[row])) }
+        }
+        .Integer(integers) => {
+            for row in start..end { stat_add_i64(mut tracker, integers[row]) }
+        }
+        .Real(reals) => {
+            for row in start..end { stat_add_f64(mut tracker, reals[row]) }
+        }
+        .Flag(flags) => {
+            for row in start..end { stat_add_bool(mut tracker, flags[row]) }
+        }
+    }
+}
+
+/// Encodes PLAIN values from a catalog column until PAGE_MAX_ROWS or PAGE_TARGET_BYTES is reached.
+priv fn push_page_values(
+    mut body: std.bytes.Bytes,
+    values: ColumnValues,
+    start: u64,
+    row_count: u64,
+    mut tracker: StatTracker,
+) -> u64 fails { Error } {
+    let limit = std.num.min(row_count, start + PAGE_MAX_ROWS)
+    let row = start
+    while row < limit && body.len() < PAGE_TARGET_BYTES {
+        match values {
+            .Text(texts) => {
+                let text = texts[row]
+                body.push_u32_le(text_length_prefix(text.len())?)
+                body.push_str(text)
+                stat_add_bytes(mut tracker, std.bytes.of_str(text))
+                row += 1
+            }
+            .Integer(integers) => {
+                body.push_u64_le(integers[row].to_u64())
+                stat_add_i64(mut tracker, integers[row])
+                row += 1
+            }
+            .Real(reals) => {
+                body.push_u64_le(reals[row].to_bits())
+                stat_add_f64(mut tracker, reals[row])
+                row += 1
+            }
+            .Flag(flags) => {
+                let end = std.num.min(row + 8, limit)
+                let packed: u8 = 0
+                for at in row..end {
+                    stat_add_bool(mut tracker, flags[at])
+                    if flags[at] { packed |= 1u8 << (at - row).to_u8() }
+                }
+                body.push_byte(packed)
+                row = end
+            }
+        }
+    }
+    row
+}
+
+/// Encodes one optional Arrow array column as optional DICTIONARY_PAGE plus DATA_PAGE_V2 pages.
+priv fn encode_array_column(
+    mut out: std.bytes.Bytes,
+    base_offset: u64,
+    array: arrow.Array,
+    row_count: u64,
+    mut scratch: std.compress.zstd.CompressScratch,
+) -> ColumnChunkMeta fails { Error } {
+    let plan = build_array_dict(array, row_count)?
+    let builder = ChunkBuilder {
+        stat_kind: array_stat_kind(array.data_type()),
+        is_optional: true,
+        used_dictionary: plan.use_dict,
+        data_page_offset: base_offset + out.len(),
+    }
+    if plan.use_dict {
+        write_dictionary_page(mut out, base_offset, plan, mut builder, mut scratch)?
+    }
+
+    let start: u64 = 0
+    let dict_pos: u64 = 0
+    let values = std.bytes.Bytes.new()
+    while start < row_count {
+        let tracker = StatTracker {}
+        if plan.use_dict {
+            let end = std.num.min(row_count, start + PAGE_MAX_ROWS)
+            let non_null = collect_array_stats(array, start, end, mut tracker)?
+            let def_levels = encode_definition_levels_v2(array, start, end)
+            let encoded = encode_rle_dictionary(plan.indices.view_of()[dict_pos..dict_pos + non_null], plan.bit_width)
+            dict_pos += non_null
+            write_data_page_v2(
+                mut out, base_offset, start, end - start, ENCODING_RLE_DICTIONARY,
+                def_levels.view_of(), encoded, tracker, mut builder, mut scratch,
+            )?
+            start = end
+        } else {
+            values.clear()
+            let end = push_array_values(mut values, array, start, row_count, mut tracker)?
+            let def_levels = encode_definition_levels_v2(array, start, end)
+            write_data_page_v2(
+                mut out, base_offset, start, end - start, ENCODING_PLAIN,
+                def_levels.view_of(), values.view_of(), tracker, mut builder, mut scratch,
+            )?
+            start = end
+        }
+    }
+    let distinct: Option<u64> = if plan.use_dict { .Some(plan.dict_len) } else { .None }
+    finish_chunk_builder(move builder, distinct)
+}
+
+/// Collects page statistics over `[start, end)` of an optional Arrow array and returns non-null count.
+priv fn collect_array_stats(
+    array: arrow.Array,
+    start: u64,
+    end: u64,
+    mut tracker: StatTracker,
+) -> u64 fails { Error } {
+    let non_null: u64 = 0
+    match array {
+        .Boolean(flags) => {
+            for row in start..end {
+                if flags.is_valid(row) {
+                    stat_add_bool(mut tracker, flags.value(row))
+                    non_null += 1
+                } else {
+                    stat_add_null(mut tracker)
+                }
+            }
+        }
+        .Binary(texts) => {
+            for row in start..end {
+                if texts.is_valid(row) {
+                    stat_add_bytes(mut tracker, texts.bytes_at(row))
+                    non_null += 1
+                } else {
+                    stat_add_null(mut tracker)
+                }
+            }
+        }
+        .Primitive(numbers) => {
+            non_null = collect_primitive_stats(numbers, start, end, mut tracker)
+        }
+        _ => fail .SchemaMismatch,
+    }
+    non_null
+}
+
+/// Collects page statistics for Int64, Timestamp, Float64 or Decimal128 primitive arrays.
+priv fn collect_primitive_stats(
+    numbers: arrow.PrimitiveArray,
+    start: u64,
+    end: u64,
+    mut tracker: StatTracker,
+) -> u64 {
+    let non_null: u64 = 0
+    let kind = array_stat_kind(numbers.data_type())
+    for row in start..end {
+        if !numbers.is_valid(row) {
+            stat_add_null(mut tracker)
+            continue
+        }
+        non_null += 1
+        match kind {
+            .Decimal128 => {
+                let (low, high) = numbers.decimal128_at(row)
+                stat_add_decimal(mut tracker, low, high)
+            }
+            .Double => stat_add_f64(mut tracker, std.f64.from_bits(numbers.u64_at(row))),
+            _ => stat_add_i64(mut tracker, numbers.u64_at(row).to_i64()),
+        }
+    }
+    non_null
+}
+
+/// Encodes PLAIN non-null values from an Arrow array until PAGE_MAX_ROWS or PAGE_TARGET_BYTES.
+priv fn push_array_values(
+    mut values: std.bytes.Bytes,
+    array: arrow.Array,
+    start: u64,
+    row_count: u64,
+    mut tracker: StatTracker,
+) -> u64 fails { Error } {
+    let limit = std.num.min(row_count, start + PAGE_MAX_ROWS)
+    let row = start
+    match array {
+        .Boolean(flags) => {
+            push_flags(mut values, flags, start, limit, mut tracker)
+            row = limit
+        }
+        .Binary(texts) => {
+            while row < limit && values.len() < PAGE_TARGET_BYTES {
+                if texts.is_valid(row) {
+                    let text = texts.bytes_at(row)
+                    values.push_u32_le(text_length_prefix(text.len())?)
+                    values.push_bytes(text)
+                    stat_add_bytes(mut tracker, text)
+                } else {
+                    stat_add_null(mut tracker)
+                }
+                row += 1
+            }
+        }
+        .Primitive(numbers) => {
+            row = push_primitive_values(mut values, numbers, start, limit, mut tracker)
+        }
+        _ => fail .SchemaMismatch,
+    }
+    row
+}
+
+/// Encodes PLAIN non-null primitive values and tracks their statistics.
+priv fn push_primitive_values(
+    mut values: std.bytes.Bytes,
+    numbers: arrow.PrimitiveArray,
+    start: u64,
+    limit: u64,
+    mut tracker: StatTracker,
+) -> u64 {
+    let kind = array_stat_kind(numbers.data_type())
+    let row = start
+    while row < limit && values.len() < PAGE_TARGET_BYTES {
+        if numbers.is_valid(row) {
+            match kind {
+                .Decimal128 => {
+                    let (low, high) = numbers.decimal128_at(row)
+                    values.push_u64_be(high.to_u64())
+                    values.push_u64_be(low)
+                    stat_add_decimal(mut tracker, low, high)
+                }
+                .Double => {
+                    let bits = numbers.u64_at(row)
+                    values.push_u64_le(bits)
+                    stat_add_f64(mut tracker, std.f64.from_bits(bits))
+                }
+                _ => {
+                    let bits = numbers.u64_at(row)
+                    values.push_u64_le(bits)
+                    stat_add_i64(mut tracker, bits.to_i64())
+                }
+            }
+        } else {
+            stat_add_null(mut tracker)
+        }
+        row += 1
+    }
+    row
+}
+
+/// Packs non-null booleans eight per byte while recording boolean statistics.
+priv fn push_flags(
+    mut values: std.bytes.Bytes,
+    flags: arrow.BooleanArray,
+    start: u64,
+    end: u64,
+    mut tracker: StatTracker,
+) {
+    let packed: u8 = 0
+    let count: u64 = 0
+    for row in start..end {
+        if !flags.is_valid(row) {
+            stat_add_null(mut tracker)
+            continue
+        }
+        let val = flags.value(row)
+        stat_add_bool(mut tracker, val)
+        if val { packed |= 1u8 << (count % 8).to_u8() }
+        count += 1
+        if count % 8 == 0 {
+            values.push_byte(packed)
+            packed = 0
+        }
+    }
+    if count % 8 != 0 { values.push_byte(packed) }
+}
+
+/// Encodes DATA_PAGE_V2 hybrid RLE/bit-packed definition levels without a 4-byte length prefix.
+priv fn encode_definition_levels_v2(array: arrow.Array, start: u64, end: u64) -> std.bytes.Bytes {
+    let levels = new_thrift_writer()
+    let is_full = array.null_count() == 0
+    let row = start
+    while row < end {
+        let count = if is_full { end - row } else { count_equal_levels(array, row, end, end - row) }
+        if count >= LEVEL_RUN_ROWS || row + count == end {
+            thrift_push_varint(mut levels, count << 1)
+            levels.out.push_byte(if array.is_valid(row) { 1 } else { 0 })
+            row += count
+            continue
+        }
+
+        let first = row
+        let max_end = std.num.min(end, first + MAX_PACKED_GROUPS * 8)
+        while row < max_end && (row == first || count_equal_levels(array, row, end, LEVEL_RUN_ROWS) < LEVEL_RUN_ROWS) {
+            row = std.num.min(row + 8, max_end)
+        }
+        push_packed_levels(mut levels, array, first, row)
+    }
+    levels.out.clone()
+}
+
+/// Counts consecutive rows from `row` with identical validity up to `limit`.
+priv fn count_equal_levels(array: arrow.Array, row: u64, end: u64, limit: u64) -> u64 {
+    let level = array.is_valid(row)
+    let stop = std.num.min(end, row + limit)
+    let next = row + 1
+    while next < stop && array.is_valid(next) == level {
+        next += 1
+    }
+    next - row
+}
+
+/// Writes bit-packed definition level groups of 8 rows, padding the final group with zeros.
+priv fn push_packed_levels(mut levels: ThriftWriter, array: arrow.Array, start: u64, end: u64) {
+    let group_count = (end - start + 7) / 8
+    thrift_push_varint(mut levels, (group_count << 1) | 1)
+    for group in 0..group_count {
+        let first = start + group * 8
+        let packed: u8 = 0
+        for row in first..std.num.min(first + 8, end) {
+            if array.is_valid(row) { packed |= 1u8 << (row - first).to_u8() }
+        }
+        levels.out.push_byte(packed)
+    }
+}
+
+/// Serializes all ColumnIndex structs followed by all OffsetIndex structs and records their spans.
+priv fn write_page_indexes(
+    mut out: std.bytes.Bytes,
+    base_offset: u64,
+    mut row_groups: Vec<RowGroupSpan>,
+) fails { Error } {
+    for rg_i in 0..row_groups.len() {
+        for col_i in 0..row_groups[rg_i].chunks.len() {
+            if !row_groups[rg_i].chunks[col_i].has_column_index { continue }
+            let encoded = encode_column_index(row_groups[rg_i].chunks[col_i])
+            if encoded.len() > std.i32.MAX.to_u64() { fail .SizeLimit }
+            let offset = base_offset + out.len()
+            out.push_bytes(encoded)
+            row_groups[rg_i].chunks[col_i].column_index_offset = .Some(offset)
+            row_groups[rg_i].chunks[col_i].column_index_length = .Some(encoded.len())
+        }
+    }
+    for rg_i in 0..row_groups.len() {
+        for col_i in 0..row_groups[rg_i].chunks.len() {
+            let encoded = encode_offset_index(row_groups[rg_i].chunks[col_i].page_locations)
+            if encoded.len() > std.i32.MAX.to_u64() { fail .SizeLimit }
+            let offset = base_offset + out.len()
+            out.push_bytes(encoded)
+            row_groups[rg_i].chunks[col_i].offset_index_offset = .Some(offset)
+            row_groups[rg_i].chunks[col_i].offset_index_length = .Some(encoded.len())
+        }
+    }
+}

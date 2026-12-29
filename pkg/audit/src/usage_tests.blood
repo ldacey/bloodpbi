@@ -1,0 +1,108 @@
+/// Tests for tracing column use through DAX, sorting, hierarchies, relationships and roles.
+namespace bloodpbi.audit
+
+priv fn unused_in(move model: bloodpbi.model.SemanticModel, move refs: Vec<bloodpbi.model.FieldRef>) -> Vec<str> {
+    objects_of(run(artifact_with(move model, report_with(move refs))), .UnusedColumn)
+}
+
+priv fn table_model(names: Vec<str>) -> bloodpbi.model.SemanticModel {
+    bloodpbi.model.SemanticModel { tables: [bloodpbi.model.Table { name: "T", columns: plain_columns(names) }] }
+}
+
+test "use flows through chained calculated and sort-by columns" {
+    let model = table_model(["Base", "Order"])
+    model.tables[0].columns.push(bloodpbi.model.Column { name: "Mid", kind: .Calculated, expression: "[Base] * 2" })
+    model.tables[0].columns.push(bloodpbi.model.Column {
+        name: "Top"
+        kind: .Calculated
+        expression: "T[Mid] + 1"
+        sort_by_column: "Order"
+    })
+    assert unused_in(model.clone(), [column_ref("T", "Top")]) == []
+    assert unused_in(model.clone(), [column_ref("T", "Mid")]) == ["T[Order]", "T[Top]"]
+}
+
+test "a column read only by an unused column names its reader" {
+    let model = table_model(["Base"])
+    model.tables[0].columns.push(bloodpbi.model.Column { name: "Extra", kind: .Calculated, expression: "[Base] * 2" })
+    let unused = findings_of(run(artifact_with(move model, report_with([]))), .UnusedColumn)
+    assert unused.len() == 2
+    assert unused[0].message == "Only T[Extra] reads column T[Base], and that column is unused too."
+    assert unused[1].message == "Nothing in the report or the model uses column T[Extra]."
+}
+
+test "calculated columns that read each other are still unused" {
+    let model = table_model([])
+    model.tables[0].columns = [
+        bloodpbi.model.Column { name: "A", kind: .Calculated, expression: "[B]" },
+        bloodpbi.model.Column { name: "B", kind: .Calculated, expression: "[A]" },
+    ]
+    assert unused_in(move model, []) == ["T[A]", "T[B]"]
+}
+
+test "calculation items, row filters and hierarchy levels use columns" {
+    let model = table_model(["Item", "Filter", "Level", "Free"])
+    model.tables[0].hierarchies = [bloodpbi.model.Hierarchy {
+        name: "H"
+        levels: [bloodpbi.model.HierarchyLevel { name: "L", column: "level" }]
+    }]
+    model.tables.push(bloodpbi.model.Table {
+        name: "Group"
+        columns: plain_columns(["Name"])
+        calculation_items: [bloodpbi.model.CalculationItem {
+            name: "YTD"
+            expression: "CALCULATE(SELECTEDMEASURE(), T[Item] = 1)"
+        }]
+    })
+    model.roles = [bloodpbi.model.Role {
+        name: "R"
+        table_permissions: [bloodpbi.model.TablePermission { table: "T", filter_expression: "[Filter] = USERNAME()" }]
+    }]
+    assert unused_in(move model, []) == ["T[Free]"]
+}
+
+test "calculated tables use the columns they copy or name" {
+    let model = table_model(["Region", "Amount"])
+    model.tables.push(bloodpbi.model.Table {
+        name: "Summary"
+        partitions: [bloodpbi.model.Partition {
+            name: "p"
+            kind: .Calculated
+            expression: "SUMMARIZE(T, T[Region])"
+        }]
+    })
+    assert unused_in(model.clone(), []) == ["T[Amount]"]
+
+    model.tables[1].partitions[0].expression = "FILTER(T, T[Region] = 1)"
+    assert unused_in(move model, []) == []
+}
+
+test "an unqualified name inside an iterator counts as used" {
+    let model = table_model(["Amount", "Free"])
+    let measures = bloodpbi.model.Table {
+        name: "Measures"
+        measures: [bloodpbi.model.Measure { name: "M", expression: "VAR rows = T RETURN SUMX(rows, [Amount])" }]
+    }
+    model.tables.push(measures)
+    assert unused_in(move model, []) == ["T[Free]"]
+}
+
+test "counting rows uses no column but distinct rows use them all" {
+    let model = table_model(["A", "B"])
+    model.tables[0].measures = [bloodpbi.model.Measure { name: "Rows", expression: "COUNTROWS(T)" }]
+    assert unused_in(model.clone(), []) == ["T[A]", "T[B]"]
+
+    model.tables[0].measures[0].expression = "COUNTROWS(DISTINCT(T))"
+    assert unused_in(move model, []) == []
+}
+
+test "row numbers and the key of a marked date table are never unused" {
+    let model = table_model([])
+    model.tables[0].data_category = "Time"
+    model.tables[0].columns = [
+        bloodpbi.model.Column { name: "RowNumber", kind: .RowNumber },
+        bloodpbi.model.Column { name: "Date", is_key: true },
+        bloodpbi.model.Column { name: "Other" },
+    ]
+    assert unused_in(move model, []) == ["T[Other]"]
+}

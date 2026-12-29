@@ -1,0 +1,278 @@
+/// Decodes project folders and unpacked archives.
+namespace bloodpbi.frontend
+
+priv const DATA_MODEL_NAME: str = "DataModel"
+
+/// The folders of a TMDL definition that hold one file for each object.
+priv const TMDL_OBJECT_FOLDERS: [str; 5] = ["tables", "roles", "cultures", "perspectives", "datasources"]
+
+/// The formats a semantic model is stored in.
+@derive(Copy, Eq, Show)
+priv enum ModelFormat {
+    Tmdl
+    Bim
+    DataModelSchema
+    DataModel
+    Metadata
+}
+
+/// Where a semantic model is stored. The root is the folder that sets it apart from another model.
+@derive(Eq, Show)
+priv struct ModelPart {
+    format: ModelFormat
+    root: str
+    path: str
+    index: u64
+}
+
+/// Where a report is stored.
+@derive(Eq, Show)
+priv struct ReportPart {
+    is_pbir: bool
+    root: str
+    path: str
+    index: u64
+}
+
+/// Where a dataflow is stored.
+@derive(Eq, Show)
+priv struct DataflowPart {
+    is_model_json: bool
+    has_script: bool
+    root: str
+    path: str
+    index: u64
+}
+
+/// The parts found in a list of files.
+priv struct Parts {
+    model: Option<ModelPart> = .None
+    report: Option<ReportPart> = .None
+    mashup: Option<u64> = .None
+    dataflow: Option<DataflowPart> = .None
+}
+
+priv fn has_any_part(parts: Parts) -> bool {
+    parts.model.is_some() || parts.report.is_some() || parts.mashup.is_some() || parts.dataflow.is_some()
+}
+
+/// Decodes the files of one project: a PBIP folder, a TMDL or PBIR definition, a model.bim, an
+/// unpacked .pbix or .pbit, or an unpacked DataModel. The artifact keeps the files.
+pub fn decode_files(
+    name: str,
+    move files: Vec<bloodpbi.model.VirtualFile>,
+) -> bloodpbi.model.Artifact fails { Error } {
+    let seen = std.BTreeSet.new<str>()
+    for file in mut files {
+        file.path = part_path(file.path)
+        if !seen.insert(file.path.clone()) { fail .DuplicatePath { path: file.path.clone() } }
+    }
+
+    let parts = locate_parts(files)?
+    if !has_any_part(parts) { fail .UnknownFormat { path: name.clone() } }
+
+    let has_pointer = files.any { file => has_extension(file.path, ".pbip") }
+    let artifact = bloodpbi.model.Artifact {
+        kind: if has_pointer { .Pbip } else { project_kind(parts) }
+        name: artifact_name(name)
+    }
+    add_parts(mut artifact, parts, files)?
+    artifact.files = files
+    artifact
+}
+
+/// A path with forward slashes and without a leading slash.
+priv fn part_path(path: str) -> str {
+    let normalized = bloodpbi.model.normalize_slash_path(path)
+    if normalized.starts_with("/") { normalized[1..].clone() } else { normalized }
+}
+
+/// Finds the model, report, mashup and dataflow among files with normalized paths.
+priv fn locate_parts(files: [bloodpbi.model.VirtualFile]) -> Parts fails { Error } {
+    let parts = Parts {}
+    for index in 0..files.len() {
+        let path = files[index].path.clone()
+        if model_format(path) is .Some(format) {
+            let root = if format is .Tmdl { tmdl_root(path) } else { parent_folder(path) }
+            if parts.model is .Some(found) {
+                let is_same_model = format is .Tmdl && found.format == format && found.root == root
+                if !is_same_model { fail .Ambiguous { first: found.path.clone(), second: path } }
+            } else {
+                parts.model = .Some(ModelPart { format, root, path, index })
+            }
+        } else if report_part(path, index) is .Some(part) {
+            if parts.report is .Some(found) && found.root != part.root {
+                fail .Ambiguous { first: found.path.clone(), second: path }
+            }
+            if parts.report.is_none() || part.is_pbir { parts.report = .Some(part) }
+        } else if is_mashup_path(path) {
+            if parts.mashup is .Some(found) { fail .Ambiguous { first: files[found].path.clone(), second: path } }
+            parts.mashup = .Some(index)
+        } else if dataflow_part(path, index) is .Some(part) {
+            if parts.dataflow is .Some(found) {
+                let is_same_gen2 = !found.is_model_json
+                    && !part.is_model_json
+                    && bloodpbi.model.eq_ignore_ascii_case(found.root, part.root)
+                    && !(found.has_script && part.has_script)
+                if !is_same_gen2 { fail .Ambiguous { first: found.path.clone(), second: path } }
+                parts.dataflow = .Some(DataflowPart {
+                    is_model_json: false
+                    has_script: found.has_script || part.has_script
+                    root: found.root.clone()
+                    path: if part.has_script { part.path } else { found.path.clone() }
+                    index: std.num.min(found.index, part.index)
+                })
+            } else {
+                parts.dataflow = .Some(part)
+            }
+        }
+    }
+    require_unmixed_dataflow(parts, files)?
+    parts
+}
+
+priv fn require_unmixed_dataflow(parts: Parts, files: [bloodpbi.model.VirtualFile]) fails { Error } {
+    let .Some(flow) = parts.dataflow else { return }
+    if parts.model is .Some(model) { fail ordered_ambiguous(model.index, model.path, flow.index, flow.path) }
+    if parts.report is .Some(report) { fail ordered_ambiguous(report.index, report.path, flow.index, flow.path) }
+    if parts.mashup is .Some(mashup) { fail ordered_ambiguous(mashup, files[mashup].path, flow.index, flow.path) }
+    if files.find_index({ file => has_extension(file.path, ".pbip") }) is .Some(pbip) {
+        fail ordered_ambiguous(pbip, files[pbip].path, flow.index, flow.path)
+    }
+}
+
+priv fn ordered_ambiguous(first_index: u64, first_path: str, second_index: u64, second_path: str) -> Error {
+    if first_index <= second_index {
+        .Ambiguous { first: first_path.clone(), second: second_path.clone() }
+    } else {
+        .Ambiguous { first: second_path.clone(), second: first_path.clone() }
+    }
+}
+
+priv fn model_format(path: str) -> Option<ModelFormat> {
+    if is_model_tmdl(path) { return .Some(.Tmdl) }
+
+    let name = bloodpbi.model.to_ascii_lower(bloodpbi.model.path_basename(path))
+    if name.ends_with(".bim") { return .Some(.Bim) }
+    match name {
+        "datamodelschema" => .Some(.DataModelSchema),
+        "datamodel" => .Some(.DataModel),
+        "metadata.sqlitedb" => .Some(.Metadata),
+        _ => .None,
+    }
+}
+
+/// Whether a file is part of a TMDL definition. The scripts of the TMDL view are not.
+priv fn is_model_tmdl(path: str) -> bool {
+    has_extension(path, ".tmdl") && !"/${bloodpbi.model.to_ascii_lower(path)}".contains("/tmdlscripts/")
+}
+
+priv fn is_mashup_path(path: str) -> bool {
+    has_extension(path, ".mashup")
+        || bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), "DataMashup")
+}
+
+priv fn dataflow_part(path: str, index: u64) -> Option<DataflowPart> {
+    let name = bloodpbi.model.to_ascii_lower(bloodpbi.model.path_basename(path))
+    let root = parent_folder(path)
+    if name == "model.json" {
+        return .Some(DataflowPart { is_model_json: true, has_script: false, root, path: path.clone(), index })
+    }
+    if name.ends_with(".pq") {
+        return .Some(DataflowPart { is_model_json: false, has_script: true, root, path: path.clone(), index })
+    }
+    if name == "querymetadata.json" {
+        return .Some(DataflowPart { is_model_json: false, has_script: false, root, path: path.clone(), index })
+    }
+    .None
+}
+
+/// The report a file defines, or None for any other file.
+priv fn report_part(path: str, index: u64) -> Option<ReportPart> {
+    let name = bloodpbi.model.path_basename(path)
+    let folder = parent_folder(path)
+    let folder_name = bloodpbi.model.path_basename(folder)
+    if bloodpbi.model.eq_ignore_ascii_case(name, "report.json") {
+        let is_pbir = bloodpbi.model.eq_ignore_ascii_case(folder_name, "definition")
+        return .Some(ReportPart {
+            is_pbir
+            root: if is_pbir { parent_folder(folder) } else { folder }
+            path: path.clone()
+            index
+        })
+    }
+
+    let is_layout = bloodpbi.model.eq_ignore_ascii_case(name, "Layout")
+        && bloodpbi.model.eq_ignore_ascii_case(folder_name, "Report")
+    if is_layout { .Some(ReportPart { is_pbir: false, root: folder, path: path.clone(), index }) } else { .None }
+}
+
+/// The folder that holds a file, or an empty string at the top.
+priv fn parent_folder(path: str) -> str {
+    let name = bloodpbi.model.path_basename(path)
+    if name.len() == path.len() { return "" }
+    path[..path.len() - name.len() - 1].clone()
+}
+
+/// The folder of the TMDL definition a file belongs to: the innermost folder named definition, or
+/// else the folder that holds the file or its object folder.
+priv fn tmdl_root(path: str) -> str {
+    let segments = path.split("/")
+    let segment_end: u64 = 0
+    let definition_end: u64 = 0
+    for index in 0..segments.len() - 1 {
+        segment_end += segments[index].len()
+        if bloodpbi.model.eq_ignore_ascii_case(segments[index], "definition") { definition_end = segment_end }
+        segment_end += 1
+    }
+    if definition_end > 0 { return path[..definition_end].clone() }
+
+    let folder = parent_folder(path)
+    let name = bloodpbi.model.to_ascii_lower(bloodpbi.model.path_basename(folder))
+    if TMDL_OBJECT_FOLDERS.any({ object_folder => object_folder == name }) { parent_folder(folder) } else { folder }
+}
+
+/// The kind of a project without a .pbip file.
+priv fn project_kind(parts: Parts) -> bloodpbi.model.ArtifactKind {
+    if parts.dataflow.is_some() { return .Dataflow }
+    let has_other_part = parts.report.is_some() || parts.mashup.is_some()
+    if parts.model is .Some(model) {
+        return match model.format {
+            .Tmdl => if has_other_part { .Pbip } else { .Tmdl },
+            .Bim => if has_other_part { .Pbip } else { .Bim },
+            .DataModelSchema => if has_other_part { .Pbit } else { .Bim },
+            .DataModel => if has_other_part { .Pbix } else { .Abf },
+            .Metadata => .Abf,
+        }
+    }
+    if parts.report is .Some(report) { return if report.is_pbir { .Pbir } else { .ReportLayout } }
+    .DataMashup
+}
+
+/// Decodes the located parts into an artifact.
+priv fn add_parts(
+    mut artifact: bloodpbi.model.Artifact,
+    parts: Parts,
+    files: [bloodpbi.model.VirtualFile],
+) fails { Error } {
+    if parts.dataflow is .Some(flow) {
+        let decoded = bloodpbi.dataflow.parse_files(flow.root, files) catch { cause => fail .Dataflow { cause } }
+        artifact.semantic_model = decoded.semantic_model
+        artifact.mashup = decoded.mashup
+    }
+    if parts.model is .Some(model) {
+        match model.format {
+            .Tmdl => {
+                let definition = [file.clone() for file in files if is_model_tmdl(file.path)]
+                artifact.semantic_model = .Some(read_tmdl(definition)?)
+            }
+            .Bim | .DataModelSchema => artifact.semantic_model = .Some(read_tmsl(files[model.index].bytes)?),
+            .DataModel => add_data_model(mut artifact, files[model.index].bytes)?,
+            .Metadata => add_metadata(mut artifact, files[model.index].bytes, files)?,
+        }
+    }
+    if parts.report.is_some() {
+        artifact.report = .Some(bloodpbi.pbir.parse(files) catch { cause => fail .Report { cause } })
+    }
+    if parts.mashup is .Some(index) { artifact.mashup = .Some(read_mashup(files[index].bytes)?) }
+}

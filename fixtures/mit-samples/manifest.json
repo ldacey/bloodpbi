@@ -1,0 +1,113 @@
+{
+  "spdx": "MIT",
+  "samples": [
+    {
+      "file": "2026_Revenue_Opportunities.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "2026 Power BI Samples Revamp/Revenue Opportunities.pbix",
+      "size_bytes": 245930,
+      "sha256": "3c95c4fb5a261e9d13a7152a2e14b18ea9e9efac0105dbd9ed46ba0137489c27"
+    },
+    {
+      "file": "2026_Corporate_Spend.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "2026 Power BI Samples Revamp/Corporate Spend.pbix",
+      "size_bytes": 716704,
+      "sha256": "2e56785790d20bc4596d2aec8ede7128093b4affaaf2204198b382c9192f6ca6"
+    },
+    {
+      "file": "2026_Regional_Sales.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "2026 Power BI Samples Revamp/Regional Sales Sample.pbix",
+      "size_bytes": 1165233,
+      "sha256": "f9f9b80b2323f031c6fc717d6a49bc6da72bd75bfb4ddef15e0b47943c9b8e5a"
+    },
+    {
+      "file": "2026_AdventureWorks_Sales.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "2026 Power BI Samples Revamp/AdventureWorks Sales.pbix",
+      "size_bytes": 8390782,
+      "sha256": "76c89b64cd1c5a9514b43cc5ea356efc82f8e92f9a96b49f6679d9ccd57fc4f5"
+    },
+    {
+      "file": "Adventure_Works_DW_2020.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "DAX/Adventure Works DW 2020.pbix",
+      "size_bytes": 8092429,
+      "sha256": "ff8ebed07919addca2cd9f2a7390e4c5b65f2bd92a3ca4b022b5fc5c89d0ab7d"
+    },
+    {
+      "file": "Sales_and_Returns_201912.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "Sample Reports/Sales & Returns Sample v201912.pbix",
+      "size_bytes": 6530381,
+      "sha256": "c0a51fbae6c9e3c3cf0ff0564cc3408dad614449b5b27ec3e47fbaea4ba7f04b"
+    },
+    {
+      "file": "2018_Fuzzy_Matching.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-microsoft.txt",
+      "repository": "https://github.com/microsoft/powerbi-desktop-samples",
+      "upstream_path": "Monthly Desktop Blog Samples/2018/2018SU10 Fuzzy Matching Demo - October.pbix",
+      "size_bytes": 45177,
+      "sha256": "b04ef67ce8b113a9199f6c849667ff390df95b0e6c8a97f5017d2c1f4078af4d"
+    },
+    {
+      "file": "rls_sample_report.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-pbixray.txt",
+      "repository": "https://github.com/Hugoberry/pbixray",
+      "upstream_path": "data/rls-sample-report.pbix",
+      "size_bytes": 1087480,
+      "sha256": "bf88ce64c43fd45546eb3978fef219f7119141ec4aa9f38430670f505dfe206a"
+    },
+    {
+      "file": "directquery_parameters.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-pbixray.txt",
+      "repository": "https://github.com/Hugoberry/pbixray",
+      "upstream_path": "data/directquery-parameters.pbix",
+      "size_bytes": 43326,
+      "sha256": "e48bfbb11b1053ae19e562f5b09d46e861bdc4dfd1a30162fd487a6353e13616"
+    },
+    {
+      "file": "empty_schema_calc_only.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-pbixray.txt",
+      "repository": "https://github.com/Hugoberry/pbixray",
+      "upstream_path": "data/empty-schema-calc-only.pbix",
+      "size_bytes": 28929,
+      "sha256": "00803417fe55b63907eaa12d90900df57c4599659ff5647645ad9631431cb659"
+    },
+    {
+      "file": "live_connection_pbiservice.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-pbixray.txt",
+      "repository": "https://github.com/Hugoberry/pbixray",
+      "upstream_path": "data/live-connection-pbiservice.pbix",
+      "size_bytes": 9773,
+      "sha256": "0d38e0d6c7f7b0678f6fa5afd9b7ec52600148e846ecf99e7e017fe9d145ad5b"
+    },
+    {
+      "file": "old_schema17_DataTable.pbix",
+      "spdx": "MIT",
+      "license_file": "LICENSE-pbixray.txt",
+      "repository": "https://github.com/Hugoberry/pbixray",
+      "upstream_path": "data/old-schema17-DataTable.pbix",
+      "size_bytes": 266273,
+      "sha256": "ae2dfa1eb5c648afd98acce7704fda64bae4844dcbd6409c287c56cd7aaf173e"
+    }
+  ]
+}

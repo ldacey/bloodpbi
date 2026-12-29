@@ -1,0 +1,295 @@
+/// A read-only reader for the table B-trees of a SQLite 3 file held in memory.
+namespace bloodpbi.vertipaq
+
+const DATABASE_HEADER_BYTES: u64 = 100
+const MIN_USABLE_BYTES: u64 = 480
+const MAX_TREE_DEPTH: u64 = 32
+const INTERIOR_TABLE_PAGE: u8 = 0x05
+const LEAF_TABLE_PAGE: u8 = 0x0D
+
+/// One stored value.
+@derive(Show)
+pub enum Value {
+    Null
+    Integer(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// One row. A row written before a column was added has no value for it.
+pub struct Row {
+    pub rowid: i64
+    pub values: Vec<Value>
+}
+
+@derive(Copy, Eq, Show)
+priv enum TextEncoding {
+    Utf8
+    Utf16Le
+    Utf16Be
+}
+
+/// The page geometry and text encoding from the database header.
+@derive(Copy)
+priv struct Layout {
+    page_bytes: u64
+    usable_bytes: u64
+    page_count: u64
+    encoding: TextEncoding
+}
+
+/// One opened database with the tables its schema lists.
+pub struct Database {
+    pub tables: Vec<TableSchema>
+    priv layout: Layout
+}
+
+/// Reads the header and the schema table of a SQLite 3 file.
+pub fn open_database(bytes: [u8]) -> Database fails { Error } {
+    let layout = read_layout(bytes)?
+    let tables: Vec<TableSchema> = []
+    for row in scan_table(bytes, layout, 1, 5)? {
+        if row.values.len() < 5 { fail Error { kind: .BadSchema, at: DATABASE_HEADER_BYTES } }
+        let .Text(kind) = row.values[0] else { fail Error { kind: .BadSchema, at: DATABASE_HEADER_BYTES } }
+        if kind != "table" { continue }
+
+        let .Text(name) = row.values[1] else { fail Error { kind: .BadSchema, at: DATABASE_HEADER_BYTES } }
+        let .Integer(root) = row.values[3] else { fail Error { kind: .BadSchema, at: DATABASE_HEADER_BYTES } }
+        let .Text(sql) = row.values[4] else { fail Error { kind: .BadSchema, at: DATABASE_HEADER_BYTES } }
+        tables.push(parse_create_table(name, root.to_u64(), sql)?)
+    }
+    Database { tables, layout }
+}
+
+/// The index of the table with this name, ignoring ASCII case.
+pub fn Database.find_table(database: Database, name: str) -> Option<u64> {
+    database.tables.find_index { table => bloodpbi.model.eq_ignore_ascii_case(table.name, name) }
+}
+
+/// Reads every row of a table in rowid order. The bytes have to be the ones the database was opened from.
+pub fn Database.read_table(database: Database, bytes: [u8], name: str) -> TableRows fails { Error } {
+    let .Some(index) = database.find_table(name) else { fail Error { kind: .MissingTable, at: 0 } }
+    let table = database.tables[index]
+    if !table.is_readable { fail Error { kind: .UnsupportedTable, at: 0 } }
+
+    let rows = scan_table(bytes, database.layout, table.root_page, table.columns.len())?
+    if table.rowid_column is .Some(column) {
+        for row in mut rows {
+            if column < row.values.len() { row.values[column] = .Integer(row.rowid) }
+        }
+    }
+    TableRows { columns: table.columns.clone(), rows }
+}
+
+priv fn read_layout(bytes: [u8]) -> Layout fails { Error } {
+    if !bytes.starts_with(b"SQLite format 3\x00") { fail Error { kind: .NotSqlite, at: 0 } }
+    if bytes.len() < DATABASE_HEADER_BYTES { fail Error { kind: .Truncated, at: bytes.len() } }
+
+    let stored = std.bytes.load_u16_be(bytes, 16).to_u64()
+    let page_bytes: u64 = if stored == 1 { 65_536 } else { stored }
+    if page_bytes < 512 || page_bytes & (page_bytes - 1) != 0 { fail Error { kind: .BadPageSize, at: 16 } }
+
+    let usable_bytes = page_bytes - bytes[20].to_u64()
+    if usable_bytes < MIN_USABLE_BYTES { fail Error { kind: .BadPageSize, at: 20 } }
+    if bytes.len() < page_bytes { fail Error { kind: .Truncated, at: bytes.len() } }
+
+    let encoding: TextEncoding = match std.bytes.load_u32_be(bytes, 56) {
+        0 | 1 => .Utf8,
+        2 => .Utf16Le,
+        3 => .Utf16Be,
+        _ => fail Error { kind: .UnsupportedEncoding, at: 56 },
+    }
+    Layout { page_bytes, usable_bytes, page_count: bytes.len() / page_bytes, encoding }
+}
+
+/// Walks a table B-tree from its root. Every page is read at most once, as a tree page or as an
+/// overflow page, and all payloads together cannot be larger than the file.
+priv fn scan_table(bytes: [u8], layout: Layout, root: u64, column_count: u64) -> Vec<Row> fails { Error } {
+    let rows: Vec<Row> = []
+    let seen: Vec<u8> = Vec.zeroed_u8(layout.page_count + 1)
+    let payload_budget = bytes.len()
+    let pending: Vec<(u64, u64)> = [(root, 0)]
+    while pending.try_pop() is .Some(step) {
+        let page = step.0
+        let depth = step.1
+        if page == 0 || page > layout.page_count { fail Error { kind: .BadPage, at: 0 } }
+
+        let start = (page - 1) * layout.page_bytes
+        if seen[page] != 0 { fail Error { kind: .RepeatedPage, at: start } }
+        if depth >= MAX_TREE_DEPTH { fail Error { kind: .TooDeep, at: start } }
+        seen[page] = 1
+
+        let header = if page == 1 { start + DATABASE_HEADER_BYTES } else { start }
+        let kind = bytes[header]
+        let cell_count = std.bytes.load_u16_be(bytes, header + 3).to_u64()
+        let pointers = if kind == INTERIOR_TABLE_PAGE { header + 12 } else { header + 8 }
+        if kind != INTERIOR_TABLE_PAGE && kind != LEAF_TABLE_PAGE { fail Error { kind: .BadPage, at: header } }
+        if pointers + cell_count * 2 > start + layout.usable_bytes { fail Error { kind: .BadPage, at: header } }
+
+        if kind == INTERIOR_TABLE_PAGE {
+            pending.push((std.bytes.load_u32_be(bytes, header + 8).to_u64(), depth + 1))
+            for index in 0..cell_count {
+                let cell = find_cell(bytes, layout, start, pointers, cell_count, cell_count - 1 - index)?
+                if start + layout.usable_bytes - cell < 4 { fail Error { kind: .BadPage, at: cell } }
+                pending.push((std.bytes.load_u32_be(bytes, cell).to_u64(), depth + 1))
+            }
+            continue
+        }
+        for index in 0..cell_count {
+            let cell = find_cell(bytes, layout, start, pointers, cell_count, index)?
+            rows.push(read_cell(bytes, layout, start + layout.usable_bytes, cell, column_count, mut payload_budget, mut seen)?)
+        }
+    }
+    rows
+}
+
+/// The offset of a cell, which has to lie between the pointer array and the end of the page.
+priv fn find_cell(
+    bytes: [u8],
+    layout: Layout,
+    start: u64,
+    pointers: u64,
+    cell_count: u64,
+    index: u64,
+) -> u64 fails { Error } {
+    let cell = start + std.bytes.load_u16_be(bytes, pointers + index * 2).to_u64()
+    if cell < pointers + cell_count * 2 || cell >= start + layout.usable_bytes { fail Error { kind: .BadPage, at: pointers + index * 2 } }
+    cell
+}
+
+/// Reads one leaf cell and follows its overflow pages. An overflow page cannot be page 1 or a page
+/// that the walk has already read.
+priv fn read_cell(
+    bytes: [u8],
+    layout: Layout,
+    page_end: u64,
+    cell: u64,
+    column_count: u64,
+    mut payload_budget: u64,
+    mut seen: Vec<u8>,
+) -> Row fails { Error } {
+    let at = cell
+    let page = bytes[..page_end]
+    let payload_bytes = take_varint(page, mut at)?
+    let rowid = take_varint(page, mut at)?.to_i64()
+    if payload_bytes > payload_budget { fail Error { kind: .BadPayload, at: cell } }
+    payload_budget -= payload_bytes
+
+    let local_bytes = local_payload_bytes(layout.usable_bytes, payload_bytes)
+    let pointer_bytes: u64 = if local_bytes < payload_bytes { 4 } else { 0 }
+    if page_end - at < local_bytes + pointer_bytes { fail Error { kind: .BadPayload, at: cell } }
+    if local_bytes == payload_bytes {
+        return Row { rowid, values: decode_record(bytes[at..at + payload_bytes], layout.encoding, column_count, cell)? }
+    }
+
+    let payload: Vec<u8> = Vec.with_capacity(payload_bytes)
+    payload.push_bytes(bytes[at..at + local_bytes])
+    let next = std.bytes.load_u32_be(bytes, at + local_bytes).to_u64()
+    while payload.len() < payload_bytes {
+        if next <= 1 || next > layout.page_count { fail Error { kind: .BadPayload, at: cell } }
+        if seen[next] != 0 { fail Error { kind: .RepeatedPage, at: cell } }
+        seen[next] = 1
+
+        let start = (next - 1) * layout.page_bytes
+        let count = std.num.min(payload_bytes - payload.len(), layout.usable_bytes - 4)
+        payload.push_bytes(bytes[start + 4..start + 4 + count])
+        next = std.bytes.load_u32_be(bytes, start).to_u64()
+    }
+    Row { rowid, values: decode_record(payload, layout.encoding, column_count, cell)? }
+}
+
+/// How much of a payload a leaf page keeps. The rest goes to overflow pages.
+priv fn local_payload_bytes(usable_bytes: u64, payload_bytes: u64) -> u64 {
+    let most = usable_bytes - 35
+    if payload_bytes <= most { return payload_bytes }
+
+    let least = (usable_bytes - 12) * 32 / 255 - 23
+    let fitted = least + (payload_bytes - least) % (usable_bytes - 4)
+    if fitted <= most { fitted } else { least }
+}
+
+/// Decodes the values of a record, up to the number of columns its table has.
+priv fn decode_record(
+    payload: [u8],
+    encoding: TextEncoding,
+    column_count: u64,
+    cell: u64,
+) -> Vec<Value> fails { Error } {
+    let at: u64 = 0
+    let header_bytes = take_varint(payload, mut at)?
+    if header_bytes > payload.len() || header_bytes < at { fail Error { kind: .BadRecord, at: cell } }
+
+    let header = payload[..header_bytes]
+    let body = header_bytes
+    let values: Vec<Value> = Vec.with_capacity(std.num.min(column_count, header_bytes))
+    while at < header_bytes && values.len() < column_count {
+        let serial = take_varint(header, mut at) catch { Error { .. } => fail Error { kind: .BadRecord, at: cell } }
+        let size = serial_bytes(serial)
+        if serial == 10 || serial == 11 || payload.len() - body < size { fail Error { kind: .BadRecord, at: cell } }
+
+        values.push(decode_value(payload[body..body + size], serial, encoding, cell)?)
+        body += size
+    }
+    values
+}
+
+/// The body size of a serial type.
+priv fn serial_bytes(serial: u64) -> u64 {
+    match serial {
+        0 | 8 | 9 | 10 | 11 => 0,
+        1 | 2 | 3 | 4 => serial,
+        5 => 6,
+        6 | 7 => 8,
+        _ => (serial - 12) / 2,
+    }
+}
+
+priv fn decode_value(body: [u8], serial: u64, encoding: TextEncoding, cell: u64) -> Value fails { Error } {
+    match serial {
+        0 => .Null,
+        1 | 2 | 3 | 4 | 5 | 6 => .Integer(signed_big_endian(body)),
+        7 => .Real(std.f64.from_bits(std.bytes.load_u64_be(body, 0))),
+        8 => .Integer(0),
+        9 => .Integer(1),
+        _ if serial % 2 == 0 => .Blob(body.to_vec()),
+        _ => .Text(decode_text(body, encoding, cell)?),
+    }
+}
+
+priv fn signed_big_endian(body: [u8]) -> i64 {
+    let value: i64 = if body[0] >= 0x80 { -1 } else { 0 }
+    for byte in body {
+        value = (value << 8) | byte.to_i64()
+    }
+    value
+}
+
+priv fn decode_text(body: [u8], encoding: TextEncoding, cell: u64) -> str fails { Error } {
+    match encoding {
+        .Utf8 => std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail Error { kind: .BadText, at: cell } },
+        .Utf16Le => decode_utf16_text(body, cell)?,
+        .Utf16Be => {
+            if body.len() % 2 != 0 { fail Error { kind: .BadText, at: cell } }
+            decode_utf16_text([body[index ^ 1] for index in 0..body.len()], cell)?
+        }
+    }
+}
+
+priv fn decode_utf16_text(body: [u8], cell: u64) -> str fails { Error } {
+    bloodpbi.model.decode_utf16le(body) catch { bloodpbi.model.DecodeError { .. } => fail Error { kind: .BadText, at: cell } }
+}
+
+/// Reads a big-endian varint of one to nine bytes and moves the offset past it.
+priv fn take_varint(bytes: [u8], mut at: u64) -> u64 fails { Error } {
+    let value: u64 = 0
+    for index in 0..9 {
+        if at >= bytes.len() { fail Error { kind: .Truncated, at } }
+        let byte = bytes[at].to_u64()
+        at += 1
+        if index == 8 { return (value << 8) | byte }
+        value = (value << 7) | (byte & 0x7F)
+        if byte < 0x80 { return value }
+    }
+    value
+}

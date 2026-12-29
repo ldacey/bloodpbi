@@ -1,0 +1,431 @@
+# DuckDB and Polars
+
+`bloodpbi` writes standard Parquet files and Apache Arrow IPC streams so you can query Power BI tables, DAX measures, report visuals, row-level security rules, and VertiPaq column sizes directly in DuckDB and Polars without pandas conversions or Windows COM libraries.
+
+## Choosing an Export Mode
+
+| Command | Output | Best For |
+|---|---|---|
+| `bloodpbi export-table --out sales.parquet` | One Parquet file on disk | Querying a single large table repeatedly with DuckDB SQL or `polars.scan_parquet` |
+| `bloodpbi export-table --out -` | Arrow IPC stream on `stdout` | Loading one table straight into Python (`polars.read_ipc_stream`) without writing temporary files |
+| `bloodpbi export-tables --out-dir tables/` | One Parquet or `.ipc` file per table | Exporting every table in a `.pbix` file in one pass |
+| `bloodpbi export-catalog --out-dir catalog/` | 12 Parquet or `.ipc` metadata tables | Querying columns, measures, visuals, lineage, RLS, and storage sizes across one or many reports |
+
+## Exporting Data Tables
+
+### Single Table to Parquet or Arrow IPC
+
+Export an entire table from a `.pbix` file to a Zstd-compressed Parquet file (internal engine `rowNumber` columns are excluded automatically):
+
+```bash
+bloodpbi export-table \
+  --table Sales \
+  --out sales.parquet \
+  fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+```
+
+When a query needs only a few columns, pass `--column` one or more times so `bloodpbi` skips decoding unused columns. Output paths ending in `.ipc` or `.arrow` (and `--out -`) write Arrow IPC streams, while other paths write Parquet (override with `--format parquet` or `--format ipc`):
+
+```bash
+bloodpbi export-table \
+  --table Sales \
+  --column OrderDateKey \
+  --column SalesTerritoryKey \
+  --column "Order Quantity" \
+  --column "Sales Amount" \
+  --out sales_projected.ipc \
+  fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+```
+
+### All Tables in One Pass
+
+When exporting two or more tables from the same `.pbix` archive, run `export-tables` so `bloodpbi` opens the archive once instead of re-reading the model catalog per table:
+
+```bash
+bloodpbi export-tables \
+  --out-dir tables/ \
+  --format parquet \
+  fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+```
+
+Pass repeatable `--table <Name>` flags to export a specific subset of tables.
+
+### Streaming Straight into Python (`--out -`)
+
+Pass `--out -` to stream Arrow IPC bytes over standard output straight into `polars.read_ipc_stream` without touching disk:
+
+```python
+import subprocess
+from pathlib import Path
+
+import polars
+
+
+def pipe_cli_table_to_polars(
+    artifact_path: Path,
+    table_name: str,
+    columns: list[str] | None = None,
+) -> polars.DataFrame:
+    """Streams a table from bloodpbi export-table --out - directly into Polars.
+
+    Args:
+        artifact_path: Path to the .pbix or ABF DataModel file.
+        table_name: Name of the table to read.
+        columns: Optional subset of column names to decode.
+    """
+    command = ["bloodpbi", "export-table", "--table", table_name]
+    for column_name in columns or []:
+        command.extend(["--column", column_name])
+    command.extend(["--out", "-", str(artifact_path)])
+
+    completed = subprocess.run(command, capture_output=True, check=True)
+
+    return polars.read_ipc_stream(completed.stdout)
+```
+
+### Querying Exported Tables in Polars
+
+Use `polars.scan_parquet` for lazy column pruning and filter pushdown on Parquet files, and `polars.read_ipc_stream` (not `polars.read_ipc`, which expects random-access Arrow IPC files) on `.ipc` stream exports:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def summarize_sales_parquet(parquet_path: Path) -> polars.DataFrame:
+    """Filters and aggregates exported Sales rows lazily from a Parquet file.
+
+    Args:
+        parquet_path: Parquet file produced by bloodpbi export-table.
+    """
+    lazy_sales = (
+        polars.scan_parquet(parquet_path)
+        .filter(polars.col("OrderDateKey") >= 20190101)
+        .group_by("SalesTerritoryKey")
+        .agg(
+            polars.len().alias("order_line_count"),
+            polars.col("Order Quantity").sum().alias("total_quantity"),
+            polars.col("Sales Amount").sum().alias("total_sales_amount"),
+        )
+        .sort("total_sales_amount", descending=True)
+    )
+
+    return lazy_sales.collect()
+
+
+def summarize_projected_ipc(ipc_path: Path) -> polars.DataFrame:
+    """Loads a column-projected Arrow IPC stream export into Polars.
+
+    Args:
+        ipc_path: Arrow IPC stream file produced by bloodpbi export-table.
+    """
+    dataframe = polars.read_ipc_stream(ipc_path)
+
+    return (
+        dataframe.group_by("SalesTerritoryKey")
+        .agg(
+            polars.col("Order Quantity").sum().alias("total_quantity"),
+            polars.col("Sales Amount").sum().alias("total_sales_amount"),
+        )
+        .sort("SalesTerritoryKey")
+    )
+```
+
+### Querying Exported Tables in DuckDB
+
+Query exported Parquet files directly from the `duckdb` CLI:
+
+```bash
+duckdb -c "
+SELECT
+    SalesTerritoryKey,
+    COUNT(*) AS order_line_count,
+    SUM(\"Order Quantity\") AS total_quantity,
+    SUM(\"Sales Amount\") AS total_sales_amount
+FROM read_parquet('sales.parquet')
+WHERE OrderDateKey >= 20190101
+GROUP BY SalesTerritoryKey
+ORDER BY total_sales_amount DESC;
+"
+```
+
+Or run DuckDB SQL from Python and return a Polars `DataFrame` via `.pl()`:
+
+```python
+from pathlib import Path
+
+import duckdb
+import polars
+
+
+def query_sales_with_duckdb(parquet_path: Path) -> polars.DataFrame:
+    """Aggregates exported Sales Parquet rows in DuckDB and returns a Polars DataFrame.
+
+    Args:
+        parquet_path: Parquet file produced by bloodpbi export-table.
+    """
+    query = """
+        SELECT
+            SalesTerritoryKey,
+            COUNT(*) AS order_line_count,
+            SUM("Order Quantity") AS total_quantity,
+            SUM("Sales Amount") AS total_sales_amount
+        FROM read_parquet(?)
+        WHERE OrderDateKey >= 20190101
+        GROUP BY SalesTerritoryKey
+        ORDER BY total_sales_amount DESC
+    """
+
+    with duckdb.connect() as connection:
+        return connection.sql(query, params=[str(parquet_path)]).pl()
+```
+
+## Querying the 12-Table Report Catalog
+
+`export-catalog` writes twelve flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into one folder. Unset text columns hold `""` instead of `NULL`, and every table starts with `artifact_name` so you can export dozens of reports into `catalog/<report_slug>/` and query `catalog/*/audit_findings.parquet` across all of them at once.
+
+```bash
+bloodpbi export-catalog \
+  --out-dir catalog/ \
+  --format parquet \
+  fixtures/mit-samples/rls_sample_report.pbix
+```
+
+### 1. Rank Unused and High-Cardinality Columns by Wasted Bytes
+
+In `storage_footprints.parquet`, table summary rows have `column_name = ''` while column rows populate both `table_name` and `column_name`. In `audit_findings.parquet`, column findings format `object_name` as `table_name[column_name]`.
+
+DuckDB SQL:
+
+```sql
+SELECT
+    footprints.artifact_name,
+    footprints.table_name,
+    footprints.column_name,
+    findings.rule_id,
+    findings.wasted_bytes,
+    footprints.row_count,
+    footprints.distinct_count,
+    footprints.data_bytes,
+    footprints.dictionary_bytes,
+    footprints.total_bytes
+FROM read_parquet('catalog/audit_findings.parquet') AS findings
+INNER JOIN read_parquet('catalog/storage_footprints.parquet') AS footprints
+    ON findings.artifact_name = footprints.artifact_name
+    AND findings.object_name = footprints.table_name || '[' || footprints.column_name || ']'
+WHERE findings.wasted_bytes > 0
+  AND findings.object_type = 'column'
+  AND footprints.column_name <> ''
+ORDER BY findings.wasted_bytes DESC, footprints.table_name, footprints.column_name;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def rank_reclaimable_columns(catalog_directory: Path) -> polars.DataFrame:
+    """Joins audit_findings and storage_footprints to rank reclaimable column bytes.
+
+    Args:
+        catalog_directory: Directory holding the twelve Parquet catalog files.
+    """
+    findings = (
+        polars.scan_parquet(catalog_directory / "audit_findings.parquet")
+        .filter((polars.col("wasted_bytes") > 0) & (polars.col("object_type") == "column"))
+        .select("artifact_name", "rule_id", "object_name", "wasted_bytes")
+    )
+
+    footprints = (
+        polars.scan_parquet(catalog_directory / "storage_footprints.parquet")
+        .filter(polars.col("column_name") != "")
+        .with_columns(
+            (polars.col("table_name") + "[" + polars.col("column_name") + "]").alias("object_name")
+        )
+    )
+
+    return (
+        findings.join(footprints, on=["artifact_name", "object_name"], how="inner")
+        .select(
+            "artifact_name",
+            "table_name",
+            "column_name",
+            "rule_id",
+            "wasted_bytes",
+            "row_count",
+            "distinct_count",
+            "data_bytes",
+            "dictionary_bytes",
+            "total_bytes",
+        )
+        .sort(["wasted_bytes", "table_name", "column_name"], descending=[True, False, False])
+        .collect()
+    )
+```
+
+### 2. Trace DAX Measures to Report Pages and Visuals
+
+Join `measures.parquet`, `field_refs.parquet`, and `visuals.parquet` to see every visual that displays or filters on each DAX measure.
+
+DuckDB SQL:
+
+```sql
+SELECT
+    measures.table_name,
+    measures.measure_name,
+    visuals.page_name,
+    visuals.visual_id,
+    visuals.visual_type,
+    field_references.origin,
+    field_references.role,
+    measures.expression
+FROM read_parquet('catalog/measures.parquet') AS measures
+INNER JOIN read_parquet('catalog/field_refs.parquet') AS field_references
+    ON measures.artifact_name = field_references.artifact_name
+    AND measures.table_name = field_references.table_name
+    AND measures.measure_name = field_references.field_name
+INNER JOIN read_parquet('catalog/visuals.parquet') AS visuals
+    ON field_references.artifact_name = visuals.artifact_name
+    AND field_references.page_id = visuals.page_id
+    AND field_references.visual_id = visuals.visual_id
+WHERE field_references.kind = 'measure'
+ORDER BY measures.table_name, measures.measure_name, visuals.page_ordinal, visuals.visual_id;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def trace_measure_visual_lineage(catalog_directory: Path) -> polars.DataFrame:
+    """Traces which report pages and visuals depend on each DAX measure.
+
+    Args:
+        catalog_directory: Directory holding the twelve Parquet catalog files.
+    """
+    measures = polars.scan_parquet(catalog_directory / "measures.parquet").select(
+        "artifact_name",
+        "table_name",
+        "measure_name",
+        "expression",
+    )
+
+    references = (
+        polars.scan_parquet(catalog_directory / "field_refs.parquet")
+        .filter(polars.col("kind") == "measure")
+        .select(
+            "artifact_name",
+            "page_id",
+            "visual_id",
+            "origin",
+            "role",
+            "table_name",
+            polars.col("field_name").alias("measure_name"),
+        )
+    )
+
+    visuals = polars.scan_parquet(catalog_directory / "visuals.parquet").select(
+        "artifact_name",
+        "page_id",
+        "page_name",
+        "page_ordinal",
+        "visual_id",
+        "visual_type",
+    )
+
+    return (
+        measures.join(references, on=["artifact_name", "table_name", "measure_name"], how="inner")
+        .join(visuals, on=["artifact_name", "page_id", "visual_id"], how="inner")
+        .select(
+            "table_name",
+            "measure_name",
+            "page_name",
+            "visual_id",
+            "visual_type",
+            "origin",
+            "role",
+            "expression",
+        )
+        .sort(["table_name", "measure_name", "page_name", "visual_id"])
+        .collect()
+    )
+```
+
+### 3. Inspect Row-Level Security Filters
+
+Join `roles.parquet` with `tables.parquet` to review every Row-Level Security DAX filter expression alongside target table metadata.
+
+DuckDB SQL:
+
+```sql
+SELECT
+    roles.role_name,
+    roles.model_permission,
+    roles.table_name,
+    roles.filter_expression,
+    roles.member_count,
+    tables.is_hidden,
+    tables.column_count
+FROM read_parquet('catalog/roles.parquet') AS roles
+LEFT JOIN read_parquet('catalog/tables.parquet') AS tables
+    ON roles.artifact_name = tables.artifact_name
+    AND roles.table_name = tables.table_name
+ORDER BY roles.role_name, roles.table_name;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def inspect_row_level_security(catalog_directory: Path) -> polars.DataFrame:
+    """Joins roles and tables to inspect Row-Level Security filter expressions.
+
+    Args:
+        catalog_directory: Directory holding the twelve Parquet catalog files.
+    """
+    roles = polars.scan_parquet(catalog_directory / "roles.parquet").select(
+        "artifact_name",
+        "role_name",
+        "model_permission",
+        "table_name",
+        "filter_expression",
+        "member_count",
+    )
+
+    tables = polars.scan_parquet(catalog_directory / "tables.parquet").select(
+        "artifact_name",
+        "table_name",
+        "is_hidden",
+        "column_count",
+    )
+
+    return (
+        roles.join(tables, on=["artifact_name", "table_name"], how="left")
+        .select(
+            "role_name",
+            "model_permission",
+            "table_name",
+            "filter_expression",
+            "member_count",
+            "is_hidden",
+            "column_count",
+        )
+        .sort(["role_name", "table_name"])
+        .collect()
+    )
+```
+
+## In-Process Embedding (Optional)
+
+For applications that embed `libbloodpbi.so` directly via C11, Python `ctypes` (`mmap` and `ArrowArrayStream`), or `bloodpbi.wasm` in Node.js and browsers, see [C Library and WebAssembly](cabi-and-wasm.md).

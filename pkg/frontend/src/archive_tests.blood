@@ -1,0 +1,531 @@
+/// Tests for the archive directory, the parts it locates and decoding through a callback.
+namespace bloodpbi.frontend
+
+/// A file with zeros between its pieces, for archives larger than memory. The pieces are sorted.
+priv struct SparseFile {
+    size: u64 = 0
+    pieces: Vec<(u64, Vec<u8>)> = []
+}
+
+priv fn SparseFile.push(mut file: SparseFile, bytes: [u8]) {
+    file.pieces.push((file.size, bytes.to_vec()))
+    file.size += bytes.len()
+}
+
+priv fn SparseFile.read(file: SparseFile, at: u64, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(count, 0)
+    for piece in file.pieces {
+        let start = std.num.max(at, piece.0)
+        let end = std.num.min(at + count, piece.0 + piece.1.len())
+        if start < end { bytes.copy_from_slice(start - at, piece.1, start - piece.0, end - start) }
+    }
+    bytes
+}
+
+/// What a test writes for one entry. The gap follows the content and counts as stored zeros.
+priv struct RawEntry {
+    name: str
+    method: u16 = 0
+    flags: u16 = 0
+    crc32: u32 = 0
+    size: u64
+    content: Vec<u8>
+    gap_bytes: u64 = 0
+    tail: Vec<u8> = []
+    offset: u64 = 0
+}
+
+priv fn RawEntry.stored_bytes(entry: RawEntry) -> u64 {
+    entry.content.len() + entry.gap_bytes + entry.tail.len()
+}
+
+priv fn plain_entry(name: str, content: [u8]) -> RawEntry {
+    RawEntry { name: name.clone(), crc32: std.hash.crc32(content), size: content.len(), content: content.to_vec() }
+}
+
+/// Which records an archive writes with ZIP64 fields.
+@derive(Copy, Eq)
+priv enum Wide {
+    Never
+    Needed
+    Always
+}
+
+priv fn narrow(value: u64, is_wide: bool) -> u32 {
+    if is_wide { std.u32.MAX } else { value.to_u32() }
+}
+
+/// Writes an archive that keeps the gaps of its entries as holes.
+priv fn write_archive(move entries: Vec<RawEntry>, wide: Wide, comment: [u8]) -> SparseFile {
+    let file = SparseFile {}
+    for index in 0..entries.len() {
+        entries[index].offset = file.size
+        file.push(local_header(entries[index], wide))
+        file.push(entries[index].content)
+        file.size += entries[index].gap_bytes
+        file.push(entries[index].tail)
+    }
+
+    let directory: Vec<u8> = []
+    for entry in entries {
+        push_directory_header(mut directory, entry, wide)
+    }
+    let start = file.size
+    file.push(directory)
+    let is_wide = wide is .Always || wide is .Needed && start >= WIDE_NUMBER
+    if is_wide { file.push(zip64_records(start, directory.len(), entries.len())) }
+
+    let record: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00"
+    record.push_u16_le(entries.len().to_u16())
+    record.push_u16_le(entries.len().to_u16())
+    record.push_u32_le(directory.len().to_u32())
+    record.push_u32_le(narrow(start, is_wide))
+    record.push_u16_le(comment.len().to_u16())
+    record.push_bytes(comment)
+    file.push(record)
+    file
+}
+
+priv fn local_header(entry: RawEntry, wide: Wide) -> Vec<u8> {
+    let is_wide = wide is .Always || wide is .Needed && std.num.max(entry.size, entry.stored_bytes()) >= WIDE_NUMBER
+    let is_deferred = entry.flags & 8 != 0
+    let bytes: Vec<u8> = b"PK\x03\x04\x2D\x00"
+    bytes.push_u16_le(entry.flags)
+    bytes.push_u16_le(entry.method)
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(if is_deferred { 0 } else { entry.crc32 })
+    bytes.push_u32_le(if is_deferred { 0 } else { narrow(entry.stored_bytes(), is_wide) })
+    bytes.push_u32_le(if is_deferred { 0 } else { narrow(entry.size, is_wide) })
+    bytes.push_u16_le(entry.name.len().to_u16())
+    bytes.push_u16_le(if is_wide { 20 } else { 0 })
+    bytes.push_str(entry.name)
+    if is_wide {
+        bytes.push_bytes(b"\x01\x00\x10\x00")
+        bytes.push_u64_le(entry.size)
+        bytes.push_u64_le(entry.stored_bytes())
+    }
+    bytes
+}
+
+priv fn push_directory_header(mut directory: Vec<u8>, entry: RawEntry, wide: Wide) {
+    let has_wide_size = wide is .Always || wide is .Needed && std.num.max(entry.size, entry.stored_bytes()) >= WIDE_NUMBER
+    let has_wide_offset = wide is .Always || wide is .Needed && entry.offset >= WIDE_NUMBER
+    let extra: Vec<u8> = []
+    if has_wide_size {
+        extra.push_u64_le(entry.size)
+        extra.push_u64_le(entry.stored_bytes())
+    }
+    if has_wide_offset { extra.push_u64_le(entry.offset) }
+
+    directory.push_bytes(b"PK\x01\x02\x2D\x00\x2D\x00")
+    directory.push_u16_le(entry.flags)
+    directory.push_u16_le(entry.method)
+    directory.push_u32_le(0)
+    directory.push_u32_le(entry.crc32)
+    directory.push_u32_le(narrow(entry.stored_bytes(), has_wide_size))
+    directory.push_u32_le(narrow(entry.size, has_wide_size))
+    directory.push_u16_le(entry.name.len().to_u16())
+    directory.push_u16_le(if extra.is_empty() { 0 } else { (extra.len() + 8).to_u16() })
+    directory.push_bytes([0u8; 10])
+    directory.push_u32_le(narrow(entry.offset, has_wide_offset))
+    directory.push_str(entry.name)
+    if extra.is_empty() { return }
+
+    directory.push_bytes(b"\xFE\xCA\x00\x00\x01\x00")
+    directory.push_u16_le(extra.len().to_u16())
+    directory.push_bytes(extra)
+}
+
+priv fn zip64_records(start: u64, size: u64, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = b"PK\x06\x06"
+    bytes.push_u64_le(44)
+    bytes.push_u32_le(0x002D_002D)
+    bytes.push_u64_le(0)
+    for field in [count, count, size, start] {
+        bytes.push_u64_le(field)
+    }
+    bytes.push_bytes(b"PK\x06\x07\x00\x00\x00\x00")
+    bytes.push_u64_le(start + size)
+    bytes.push_u32_le(1)
+    bytes
+}
+
+priv fn archive_bytes(move entries: Vec<RawEntry>, wide: Wide, comment: [u8]) -> Vec<u8> {
+    let file = write_archive(move entries, wide, comment)
+    file.read(0, file.size)
+}
+
+/// The raw Deflate form of some bytes.
+priv fn pack(bytes: [u8]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("a", bytes, .Deflated)?
+    archive.entries()[0].raw_compressed.clone()
+}
+
+/// The failure of a decoder that reads through a callback which cannot fail itself.
+priv fn decode_at_result(path: str, bytes: [u8]) -> Result<bloodpbi.model.Artifact, Error> {
+    try decode_at(path, bytes.len(), { at, count => bytes[at..at + count].to_vec() })
+}
+
+priv fn open_failure(bytes: [u8]) -> Option<zip.Error> {
+    if (try open_archive(bytes)).err() is .Some(.Archive { cause, .. }) { .Some(cause) } else { .None }
+}
+
+priv fn limited_failure(bytes: [u8], limits: PartLimits) -> Option<Error> {
+    (try read_archive(bytes.len(), limits, { at, count => bytes[at..at + count].to_vec() })).err()
+}
+
+/// The reads a source answered.
+@derive(Copy)
+priv struct ReadLog {
+    bytes: u64 = 0
+    largest: u64 = 0
+}
+
+priv fn ReadLog.add(mut log: ReadLog, count: u64) {
+    log.bytes += count
+    log.largest = std.num.max(log.largest, count)
+}
+
+test "the limits allow a stored DataModel larger than memory" {
+    let limits = PartLimits {}
+    assert MAX_ARCHIVE_BYTES == 68_719_476_736 && limits.max_data_model_bytes == 68_719_476_736
+    assert limits.max_unpacked_model_bytes == 1_073_741_824 && limits.max_other_bytes == 1_073_741_824
+    let refused = (try open_archive_at(MAX_ARCHIVE_BYTES + 1, { _, count => Vec.filled(count, 0) })).err()
+    assert refused == .Some(.Archive { path: "", cause: .ArchiveTooLarge { size: MAX_ARCHIVE_BYTES + 1, limit: MAX_ARCHIVE_BYTES } })
+}
+
+test "each kind of part has its own limit" {
+    for method in [zip.Method.Stored, zip.Method.Deflated] {
+        let bytes = archive_with([text_file("a", "12345"), text_file("DataModel", "123456789"), text_file("b", "123")], method)?
+        let archive = read_archive(bytes.len(), PartLimits { max_data_model_bytes: 9, max_unpacked_model_bytes: 11, max_other_bytes: 8 }, { at, count =>
+            bytes[at..at + count].to_vec()
+        })?
+        let .Some(part) = archive.data_model else { return assert false }
+        assert part.method == method && part.size == 9 && part.path == "DataModel"
+        assert part.unpack_at({ at, count => bytes[at..at + count].to_vec() })? == b"123456789"
+        assert archive.files == [text_file("a", "12345"), text_file("b", "123")]
+
+        let small = PartLimits { max_data_model_bytes: 8, max_unpacked_model_bytes: 8, max_other_bytes: 20 }
+        assert limited_failure(bytes, small) is .Some(.Archive { path: "DataModel", cause: .EntryTooLarge { limit: 8, .. } })
+        assert limited_failure(bytes, PartLimits { max_other_bytes: 7 })
+            == .Some(.Archive { path: "b", cause: .AggregateTooLarge { used: 5, size: 3, limit: 7 } })
+        assert limited_failure(bytes, PartLimits { max_other_bytes: 4 })
+            == .Some(.Archive { path: "a", cause: .AggregateTooLarge { used: 0, size: 5, limit: 4 } })
+    }
+}
+
+test "a stored DataModel is a slice of the archive" {
+    let model = data_model()?
+    let bytes = archive_with([text_file("Version", "1"), bloodpbi.model.VirtualFile { path: "DataModel", bytes: model.clone() }], .Stored)?
+    let archive = open_archive(bytes)?
+    let .Some(part) = archive.data_model else { return assert false }
+    assert part.view_stored(bytes)? == model
+    assert part.stored_bytes == model.len() && part.size == model.len() && part.crc32 == std.hash.crc32(model)
+    assert part.offset == std.bytes.find(bytes, 0, bytes.len(), model)
+    assert (try part.view_stored(bytes[..part.offset + 1])).err() == .Some(.Archive { path: "DataModel", cause: .Truncated })
+    assert open_archive_at(bytes.len(), { at, count => bytes[at..at + count].to_vec() })?.data_model == .Some(part.clone())
+}
+
+test "both sources give one artifact" {
+    let image = data_model()?
+    for stream in [
+        image.clone(),
+        bloodpbi.testfixtures.build_literal_stream(image, 3000, .SingleThreaded),
+        bloodpbi.testfixtures.build_literal_stream(image, 3000, .MultiThreaded),
+    ] {
+        let files = [
+            text_file("Version", "1.28"),
+            bloodpbi.model.VirtualFile { path: "DataModel", bytes: stream.clone() },
+            bloodpbi.model.VirtualFile { path: "DataMashup", bytes: mashup_stream()? },
+            bloodpbi.model.VirtualFile { path: "Report/Layout", bytes: bloodpbi.model.encode_utf16le(LAYOUT) },
+        ]
+        for method in [zip.Method.Stored, zip.Method.Deflated] {
+            let bytes = archive_with(files, method)?
+            let artifact = decode("a/Retail.pbix", bytes)?
+            assert artifact.storage.is_some() && artifact.report.is_some() && artifact.mashup.is_some()
+            assert decode_at_result("a/Retail.pbix", bytes) == .Ok(artifact)
+        }
+        assert decode_at_result("DataModel", stream) == .Ok(decode("DataModel", stream)?)
+    }
+}
+
+test "a callback decodes and refuses every other format like a buffer" {
+    let files = [
+        text_file("a.tmdl", MODEL_TMDL),
+        text_file("model.bim", MODEL_TMSL),
+        text_file("Layout", LAYOUT),
+        text_file("notes.txt", "hello"),
+        text_file("empty", ""),
+        text_file("a.pbix", "not an archive"),
+        text_file("a.pbit", ""),
+        bloodpbi.model.VirtualFile { path: "x", bytes: metadata_database()? },
+        bloodpbi.model.VirtualFile { path: "y", bytes: mashup_stream()? },
+        bloodpbi.model.VirtualFile { path: "b.pbit", bytes: archive_of([text_file("DataModelSchema", MODEL_TMSL)])? },
+        bloodpbi.model.VirtualFile { path: "c.pbix", bytes: archive_of(pbir_files("Report/"))? },
+        bloodpbi.model.VirtualFile { path: "d.zip", bytes: archive_of([text_file("DataModel", "zzz")])? },
+        bloodpbi.model.VirtualFile { path: "e.zip", bytes: archive_of([])? },
+    ]
+    for file in files {
+        assert decode_at_result(file.path, file.bytes) == (try decode(file.path, file.bytes))
+    }
+    let limit = MAX_WHOLE_FILE_BYTES
+    assert (try decode_at("a.bim", limit + 1, { _, count => Vec.filled(count, 32) })).err()
+        == .Some(.Archive { path: "a.bim", cause: .EntryTooLarge { size: limit + 1, limit } })
+}
+
+test "a failing or short callback ends the decoder" {
+    let bytes = archive_with([bloodpbi.model.VirtualFile { path: "DataModel", bytes: data_model()? }, text_file("Report/Layout", LAYOUT)], .Stored)?
+    let whole = ReadLog {}
+    let reads: u64 = 0
+    decode_at("a.pbix", bytes.len(), { at, count => whole.add(count); reads += 1; bytes[at..at + count].to_vec() })?
+    assert reads > 5
+    for failing in 0..reads {
+        let step: u64 = 0
+        let caught: u64 = try {
+            decode_at("a.pbix", bytes.len(), { at, count =>
+                step += 1
+                if step > failing { fail NotFound {} }
+                bytes[at..at + count].to_vec()
+            })?
+            0
+        } catch {
+            NotFound {} => 1
+            Error.Archive { .. } | Error.Backup { .. } | Error.Metadata { .. } => 2
+            _ => ?
+        }
+        assert caught == 1
+
+        step = 0
+        let short = decode_short(bytes, failing, mut step)
+        assert short.is_some()
+    }
+}
+
+/// The failure when the read at a position loses its last byte.
+priv fn decode_short(bytes: [u8], failing: u64, mut step: u64) -> Option<Error> {
+    (try decode_at("a.pbix", bytes.len(), { at, count =>
+        step += 1
+        if step > failing && count > 0 { bytes[at..at + count - 1].to_vec() } else { bytes[at..at + count].to_vec() }
+    })).err()
+}
+
+test "a changed DataModel fails its checksum" {
+    let model = bloodpbi.testfixtures.build_literal_stream(data_model()?, 3000, .MultiThreaded)
+    for method in [zip.Method.Stored, zip.Method.Deflated] {
+        let bytes = archive_with([bloodpbi.model.VirtualFile { path: "DataModel", bytes: model.clone() }], method)?
+        let archive = open_archive_at(bytes.len(), { at, count => bytes[at..at + count].to_vec() })?
+        let .Some(part) = archive.data_model else { return assert false }
+        part.check_at({ at, count => bytes[at..at + count].to_vec() })?
+
+        bytes[part.offset + part.stored_bytes - 1] ^= 1
+        let checked = (try part.check_at({ at, count => bytes[at..at + count].to_vec() })).err()
+        assert checked is .Some(.Archive { path: "DataModel", .. })
+        assert (try decode("a.pbix", bytes)).err() == checked
+        if method is .Stored { assert checked == .Some(.Archive { path: "DataModel", cause: .CrcMismatch }) }
+    }
+    let small = archive_with([text_file("Report/Layout", LAYOUT)], .Stored)?
+    small[std.bytes.find(small, 0, small.len(), b"Overview")] ^= 1
+    let expected: Error = .Archive { path: "Report/Layout", cause: .CrcMismatch }
+    assert (try decode("a.pbix", small)).err() == .Some(expected.clone())
+    assert decode_at_result("a.pbix", small).err() == .Some(expected)
+}
+
+test "ZIP64 records and comments do not change the parts" {
+    let model = data_model()?
+    let layout = std.bytes.of_str(LAYOUT)
+    let packed = pack(layout)?
+    let want = decode("a.pbix", archive_with([bloodpbi.model.VirtualFile { path: "DataModel", bytes: model.clone() }, text_file("Report/Layout", LAYOUT)], .Stored)?)?
+    let decoy: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00"
+    let no_comment: Vec<u8> = []
+    let long_comment: Vec<u8> = Vec.filled(65_535, 80)
+    for wide in [Wide.Never, Wide.Always] {
+        for comment in [no_comment.clone(), b"note", decoy.clone(), long_comment.clone()] {
+            for flags in [0u16, 8, 0x0808] {
+                let entry = RawEntry { method: 8, crc32: std.hash.crc32(layout), size: layout.len(), content: packed.clone(), name: "Report/Layout" }
+                let entries = [plain_entry("DataModel", model), entry].to_vec()
+                for item in mut entries {
+                    item.flags = flags
+                }
+                let bytes = archive_bytes(move entries, wide, comment)
+                assert decode("a.pbix", bytes)? == want
+                assert decode_at_result("a.pbix", bytes) == .Ok(want.clone())
+            }
+        }
+    }
+}
+
+/// A DataModel whose files lie behind a gap of zeros.
+priv fn spread_model(gap_bytes: u64) -> RawEntry fails { std.Malformed, std.compress.deflate.Error } {
+    let parts = bloodpbi.testfixtures.build_spread_abf(data_model_files()?, gap_bytes)
+    let size = parts.0.len() + gap_bytes + parts.1.len()
+    RawEntry { name: "DataModel", size, content: parts.0.clone(), gap_bytes, tail: parts.1.clone() }
+}
+
+test "an archive larger than memory decodes from a few small reads" {
+    let gap_bytes: u64 = 12_884_901_888
+    let layout = plain_entry("Report/Layout", std.bytes.of_str(LAYOUT))
+    let file = write_archive([spread_model(gap_bytes)?, layout].to_vec(), .Needed, b"")
+    assert file.size > gap_bytes
+
+    let log = ReadLog {}
+    let artifact = decode_at("Large.pbix", file.size, { at, count => log.add(count); file.read(at, count) })?
+    let small = decode("DataModel", data_model()?)?
+    assert artifact.semantic_model == small.semantic_model
+    assert page_names(artifact) == ["Overview"]
+    let .Some(storage) = artifact.storage else { return assert false }
+    assert storage.total_bytes() == 110
+    assert log.largest <= MAX_TAIL_BYTES && log.bytes < 200_000
+
+    let archive = open_archive_at(file.size, { at, count => file.read(at, count) })?
+    let .Some(part) = archive.data_model else { return assert false }
+    assert part.offset == 30 + 9 + 20
+    assert part.size == file.pieces[2].0 - part.offset + file.pieces[2].1.len()
+    assert storage.decompressed_abf_bytes == part.size && storage.decompressed_abf_bytes > gap_bytes
+}
+
+test "parts behind four gibibytes are located" {
+    let wide_gap: u64 = 5_000_000_000
+    let model = data_model()?
+    let folder = RawEntry { name: "unused/", size: wide_gap, content: [], gap_bytes: wide_gap }
+    let file = write_archive([folder, plain_entry("DataModel", model), plain_entry("Report/Layout", std.bytes.of_str(LAYOUT))].to_vec(), .Needed, b"")
+    let archive = open_archive_at(file.size, { at, count => file.read(at, count) })?
+    let .Some(part) = archive.data_model else { return assert false }
+    assert part.offset == 30 + 7 + 20 + wide_gap + 30 + 9
+    part.check_at({ at, count => file.read(at, count) })?
+    assert part.unpack_at({ at, count => file.read(at, count) })? == model
+    let artifact = decode_at("Far.pbix", file.size, { at, count => file.read(at, count) })?
+    assert table_names(artifact) == ["Sales"] && page_names(artifact) == ["Overview"]
+}
+
+test "records that share bytes are refused" {
+    let first = plain_entry("a", b"0123456789")
+    let second = plain_entry("b", b"0123456789")
+    let bytes = archive_bytes([first, second].to_vec(), .Never, b"")
+    let directory = std.bytes.find(bytes, 0, bytes.len(), b"PK\x01\x02")
+    let second_header = directory + 47
+    bytes.put_u32_le(second_header + 42, 0)
+    assert open_failure(bytes) == .Some(.Overlap)
+    bytes.put_u32_le(second_header + 42, 20)
+    assert open_failure(bytes) == .Some(.Overlap)
+    bytes.put_u32_le(second_header + 42, directory.to_u32() - 5)
+    assert open_failure(bytes) == .Some(.Malformed)
+    bytes.put_u32_le(second_header + 42, 41)
+    assert open_failure(bytes) is .None
+
+    bytes.put_u16_le(28, 1)
+    assert open_failure(bytes) == .Some(.Overlap)
+}
+
+test "damaged headers are refused with the reason" {
+    let entries = [plain_entry("a", b"0123456789"), plain_entry("b", b"0123456789")].to_vec()
+    let bytes = archive_bytes(entries, .Never, b"")
+    let directory = std.bytes.find(bytes, 0, bytes.len(), b"PK\x01\x02")
+    let end = bytes.len() - 22
+    assert open_failure(bytes) is .None
+    for change in [
+        (0u64, 1u8, zip.Error.Malformed),
+        (6, 1, .Unsupported { feature: .Encrypted }),
+        (8, 8, .Malformed),
+        (14, 1, .Malformed),
+        (18, 1, .Malformed),
+        (22, 1, .Malformed),
+        (30, 1, .Malformed),
+        (31, 1, .CrcMismatch),
+        (directory, 1, .Malformed),
+        (directory + 8, 1, .Unsupported { feature: .Encrypted }),
+        (directory + 8, 0x20, .Unsupported { feature: .PatchedData }),
+        (directory + 9, 0x40, .Unsupported { feature: .UnsupportedFlags { bits: 0x4000 } }),
+        (directory + 10, 9, .Unsupported { feature: .CompressionMethod { method: 9 } }),
+        (directory + 20, 1, .SizeMismatch),
+        (directory + 34, 1, .Unsupported { feature: .SplitArchive }),
+        (directory + 46, 3, .DuplicateEntry),
+        (directory + 46, 0x61, .InvalidName { len: 1 }),
+        (directory + 46, 0x9F, .InvalidName { len: 1 }),
+        (end, 1, .Malformed),
+        (end + 4, 1, .Unsupported { feature: .SplitArchive }),
+        (end + 8, 1, .Unsupported { feature: .SplitArchive }),
+        (end + 12, 1, .Malformed),
+        (end + 16, 1, .Malformed),
+        (end + 20, 1, .Malformed),
+    ] {
+        let altered = bytes.clone()
+        altered[change.0] ^= change.1
+        assert open_failure(altered) == .Some(change.2)
+    }
+    assert open_failure(b"PK\x05\x06") == .Some(.Truncated)
+}
+
+test "a part cannot pass as a folder" {
+    let bytes = archive_bytes([plain_entry("ab", b"0123456789"), plain_entry("c/", b"")].to_vec(), .Never, b"")
+    assert open_archive(bytes)?.files == [text_file("ab", "0123456789")]
+    bytes[std.bytes.find(bytes, 0, bytes.len(), b"PK\x01\x02") + 47] = '/'
+    assert open_failure(bytes) == .Some(.Malformed)
+}
+
+test "a local header that defers its sizes agrees with the directory" {
+    let entry = plain_entry("a", b"0123456789")
+    entry.flags = 8
+    let bytes = archive_bytes([entry].to_vec(), .Never, b"")
+    assert open_failure(bytes) is .None
+    for at in [6u64, 14, 18, 22] {
+        let altered = bytes.clone()
+        altered[at] ^= 8
+        assert open_failure(altered) == .Some(.Malformed)
+    }
+    bytes.put_u32_le(14, std.hash.crc32(b"0123456789"))
+    bytes.put_u32_le(18, 10)
+    bytes.put_u32_le(22, 10)
+    assert open_failure(bytes) is .None
+}
+
+test "damaged ZIP64 records are refused" {
+    let bytes = archive_bytes([plain_entry("a", b"0123456789")].to_vec(), .Always, b"")
+    assert open_failure(bytes) is .None
+    let record = std.bytes.find(bytes, 0, bytes.len(), b"PK\x06\x06")
+    for at in [0u64, 4, 32, 40, 48, 56, 64] {
+        let altered = bytes.clone()
+        altered[record + at] ^= 1
+        assert open_failure(altered) == .Some(.Malformed)
+    }
+    for at in [16u64, 20, 24, 60, 72] {
+        let altered = bytes.clone()
+        altered[record + at] ^= 2
+        assert open_failure(altered) == .Some(.Unsupported { feature: .SplitArchive })
+    }
+}
+
+test "a directory cannot claim more than its limits" {
+    let entry_count: u64 = 65_536
+    let wide = zip64_records(0, 0, entry_count)
+    wide.push_bytes(b"PK\x05\x06\x00\x00\x00\x00\xFF\xFF\xFF\xFF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert open_failure(wide) == .Some(.TooManyEntries { count: entry_count, limit: MAX_ENTRIES })
+
+    let size = MAX_DIRECTORY_BYTES + 1
+    let file = SparseFile { size }
+    file.push(zip64_records(0, size, 1))
+    file.push(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00\x00")
+    assert (try open_archive_at(file.size, { at, count => file.read(at, count) })).err()
+        == .Some(.Archive { path: "", cause: .AggregateTooLarge { used: 0, size, limit: MAX_DIRECTORY_BYTES } })
+}
+
+test "altered archives give the parts of the zip package or fail" (seed: u64) {
+    let state = seed + 3
+    let files = [text_file("Version", "1.28"), text_file("Report/Layout", LAYOUT), text_file("DataModelSchema", MODEL_TMSL)]
+    for method in [zip.Method.Stored, zip.Method.Deflated] {
+        let source = archive_with(files, method)?
+        assert open_archive(source)?.files == files
+        for _ in 0..300 {
+            let altered = source.clone()
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            altered[(state >> 33) % altered.len()] ^= (1 + (state >> 20) % 255).to_u8()
+            let opened = try open_archive(altered)
+            let is_listed = (try zip.Archive.from_bytes(altered)).is_ok()
+            if opened is .Ok(archive) {
+                assert [file.bytes.clone() for file in archive.files] == [file.bytes.clone() for file in files]
+                assert is_listed
+            }
+            assert decode_at_result("a.pbix", altered) == (try decode("a.pbix", altered))
+        }
+    }
+}

@@ -1,0 +1,422 @@
+/// Thrift compact protocol writer and Parquet V2 metadata, header and page-index encoders.
+namespace bloodpbi.export
+
+/// A page is closed once its uncompressed values reach this size.
+priv const PAGE_TARGET_BYTES: u64 = 1_048_576
+
+/// A page is closed once it holds this many rows.
+priv const PAGE_MAX_ROWS: u64 = 20_480
+
+/// Maximum UTF-8 byte length for truncated BYTE_ARRAY statistics.
+priv const STAT_TRUNCATE_BYTES: u64 = 64
+
+/// Maximum distinct entries in a column chunk dictionary before falling back to PLAIN.
+priv const MAX_DICT_ENTRIES: u64 = 32_768
+
+/// Maximum uncompressed dictionary bytes before falling back to PLAIN.
+priv const MAX_DICT_BYTES: u64 = 2_097_152
+
+/// Equal definition levels from this count on are written as a run.
+priv const LEVEL_RUN_ROWS: u64 = 8
+
+/// Equal dictionary indices from this count on are written as a run.
+priv const RLE_RUN_MIN: u64 = 8
+
+/// Maximum number of 8-value bit-packed groups per RLE bit-packed run header.
+priv const MAX_PACKED_GROUPS: u64 = 63
+
+priv const PARQUET_MAGIC: [u8; 4] = b"PAR1"
+
+/// Thrift compact protocol wire type codes.
+priv const THRIFT_TRUE: u8 = 1
+priv const THRIFT_FALSE: u8 = 2
+priv const THRIFT_I32: u8 = 5
+priv const THRIFT_I64: u8 = 6
+priv const THRIFT_BINARY: u8 = 8
+priv const THRIFT_LIST: u8 = 9
+priv const THRIFT_STRUCT: u8 = 12
+
+/// Parquet Thrift enums for page types, encodings, codecs, repetition and physical types.
+priv const PAGE_DICTIONARY: i64 = 2
+priv const PAGE_DATA_V2: i64 = 3
+priv const ENCODING_PLAIN: i64 = 0
+priv const ENCODING_RLE: i64 = 3
+priv const ENCODING_RLE_DICTIONARY: i64 = 8
+priv const REPETITION_REQUIRED: i64 = 0
+priv const REPETITION_OPTIONAL: i64 = 1
+priv const CONVERTED_UTF8: i64 = 0
+priv const CONVERTED_DECIMAL: i64 = 5
+priv const CODEC_ZSTD: i64 = 6
+priv const PHYSICAL_BOOLEAN: i64 = 0
+priv const PHYSICAL_INT64: i64 = 2
+priv const PHYSICAL_DOUBLE: i64 = 5
+priv const PHYSICAL_BYTE_ARRAY: i64 = 6
+priv const PHYSICAL_FIXED_BYTES: i64 = 7
+
+/// Parquet LogicalType and TimeUnit Thrift field identifiers.
+priv const LOGICAL_STRING: u8 = 1
+priv const LOGICAL_DECIMAL: u8 = 5
+priv const LOGICAL_TIMESTAMP: u8 = 8
+priv const TIME_MICROS: u8 = 2
+priv const TIME_NANOS: u8 = 3
+
+/// Parquet BoundaryOrder enum codes for ColumnIndex.
+priv const BOUNDARY_UNORDERED: i64 = 0
+priv const BOUNDARY_ASCENDING: i64 = 1
+priv const BOUNDARY_DESCENDING: i64 = 2
+
+/// The bytes of a stored Decimal128 and the maximum decimal digits that fit in them.
+priv const DECIMAL_BYTES: i64 = 16
+priv const DECIMAL_MAX_PRECISION: u8 = 38
+
+/// Logical sort order for column and page statistics.
+@derive(Copy, Eq, Show)
+priv enum StatKind {
+    Boolean
+    Int64
+    Double
+    Decimal128
+    ByteArray
+}
+
+/// File location of one encoded DATA_PAGE_V2 inside a column chunk.
+@derive(Copy, Eq, Show)
+priv struct PageLocationMeta {
+    offset: u64
+    compressed_page_size: u64
+    first_row_index: u64
+}
+
+/// Per-page entry serialized into a Parquet ColumnIndex.
+priv struct PageIndexEntry {
+    is_null_page: bool
+    null_count: u64
+    min_value: Vec<u8>
+    max_value: Vec<u8>
+}
+
+/// Column chunk level statistics serialized into ColumnMetaData.
+priv struct ChunkStatistics {
+    null_count: u64
+    distinct_count: Option<u64>
+    has_bounds: bool
+    min_value: Vec<u8>
+    max_value: Vec<u8>
+    is_min_exact: bool
+    is_max_exact: bool
+}
+
+/// Complete metadata for one encoded column chunk within a row group.
+priv struct ColumnChunkMeta {
+    stat_kind: StatKind
+    is_optional: bool
+    used_dictionary: bool
+    dictionary_page_offset: Option<u64>
+    data_page_offset: u64
+    total_uncompressed_size: u64
+    total_compressed_size: u64
+    data_page_count: u64
+    statistics: ChunkStatistics
+    has_column_index: bool
+    page_stats: Vec<PageIndexEntry>
+    page_locations: Vec<PageLocationMeta>
+    column_index_offset: Option<u64>
+    column_index_length: Option<u64>
+    offset_index_offset: Option<u64>
+    offset_index_length: Option<u64>
+}
+
+/// The rows of one row group and metadata for each of its column chunks.
+priv struct RowGroupSpan {
+    row_count: u64
+    chunks: Vec<ColumnChunkMeta>
+}
+
+/// Writes Thrift compact structs while tracking the last field ID at each nesting level.
+priv struct ThriftWriter {
+    out: std.bytes.Bytes
+    last_fields: Vec<u8>
+}
+
+/// Creates a writer with its outermost struct already open.
+priv fn new_thrift_writer() -> ThriftWriter {
+    ThriftWriter { out: std.bytes.Bytes.new(), last_fields: [0] }
+}
+
+/// Writes a field header in ascending field ID order.
+priv fn thrift_push_field(mut writer: ThriftWriter, id: u8, kind: u8) {
+    let depth = writer.last_fields.len() - 1
+    let last = writer.last_fields[depth]
+    if id > last && id - last <= 15 {
+        writer.out.push_byte(((id - last) << 4) | kind)
+    } else {
+        writer.out.push_byte(kind)
+        thrift_push_varint(mut writer, zigzag(id.to_i64()))
+    }
+    writer.last_fields[depth] = id
+}
+
+/// Writes a boolean field using Thrift compact inline wire types.
+priv fn thrift_push_bool(mut writer: ThriftWriter, id: u8, value: bool) {
+    thrift_push_field(mut writer, id, if value { THRIFT_TRUE } else { THRIFT_FALSE })
+}
+
+/// Writes a signed zigzag-encoded i32 or i64 field.
+priv fn thrift_push_integer(mut writer: ThriftWriter, id: u8, kind: u8, value: i64) {
+    thrift_push_field(mut writer, id, kind)
+    thrift_push_varint(mut writer, zigzag(value))
+}
+
+/// Writes a binary byte slice field.
+priv fn thrift_push_binary(mut writer: ThriftWriter, id: u8, value: [u8]) {
+    thrift_push_field(mut writer, id, THRIFT_BINARY)
+    thrift_push_varint(mut writer, value.len())
+    writer.out.push_bytes(value)
+}
+
+/// Writes a UTF-8 string field.
+priv fn thrift_push_text(mut writer: ThriftWriter, id: u8, value: str) {
+    thrift_push_field(mut writer, id, THRIFT_BINARY)
+    thrift_push_varint(mut writer, value.len())
+    writer.out.push_str(value)
+}
+
+/// Opens a nested struct field.
+priv fn thrift_open_struct(mut writer: ThriftWriter, id: u8) {
+    thrift_push_field(mut writer, id, THRIFT_STRUCT)
+    thrift_open_item(mut writer)
+}
+
+/// Writes an empty struct field.
+priv fn thrift_push_empty_struct(mut writer: ThriftWriter, id: u8) {
+    thrift_open_struct(mut writer, id)
+    thrift_close_struct(mut writer)
+}
+
+/// Opens a struct that is a list item and therefore has no field header.
+priv fn thrift_open_item(mut writer: ThriftWriter) {
+    writer.last_fields.push(0)
+}
+
+/// Terminates the innermost open struct.
+priv fn thrift_close_struct(mut writer: ThriftWriter) {
+    writer.out.push_byte(0)
+    writer.last_fields.truncate(writer.last_fields.len() - 1)
+}
+
+/// Opens a Thrift list field with element wire type and count.
+priv fn thrift_open_list(mut writer: ThriftWriter, id: u8, item_kind: u8, count: u64) {
+    thrift_push_field(mut writer, id, THRIFT_LIST)
+    if count < 15 {
+        writer.out.push_byte((count.to_u8() << 4) | item_kind)
+    } else {
+        writer.out.push_byte(0xF0 | item_kind)
+        thrift_push_varint(mut writer, count)
+    }
+}
+
+/// Writes an unsigned LEB128 varint.
+priv fn thrift_push_varint(mut writer: ThriftWriter, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        writer.out.push_byte((rest & 0x7F).to_u8() | 0x80)
+        rest >>= 7
+    }
+    writer.out.push_byte(rest.to_u8())
+}
+
+/// Maps signed integers to unsigned integers via Thrift zigzag encoding.
+@overflow(wrap)
+priv fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)).to_u64()
+}
+
+/// Encodes a PageHeader for a Parquet DICTIONARY_PAGE.
+priv fn encode_dictionary_page_header(
+    dict_len: u64,
+    uncompressed_len: u64,
+    compressed_len: u64,
+) -> std.bytes.Bytes {
+    let header = new_thrift_writer()
+    thrift_push_integer(mut header, 1, THRIFT_I32, PAGE_DICTIONARY)
+    thrift_push_integer(mut header, 2, THRIFT_I32, uncompressed_len.to_i64())
+    thrift_push_integer(mut header, 3, THRIFT_I32, compressed_len.to_i64())
+    thrift_open_struct(mut header, 7)
+    thrift_push_integer(mut header, 1, THRIFT_I32, dict_len.to_i64())
+    thrift_push_integer(mut header, 2, THRIFT_I32, ENCODING_PLAIN)
+    thrift_push_bool(mut header, 3, false)
+    thrift_close_struct(mut header)
+    thrift_close_struct(mut header)
+    header.out.clone()
+}
+
+/// Encodes a PageHeader for a Parquet DATA_PAGE_V2.
+priv fn encode_data_page_v2_header(
+    num_values: u64,
+    num_nulls: u64,
+    encoding: i64,
+    def_levels_len: u64,
+    uncompressed_page_size: u64,
+    compressed_page_size: u64,
+    is_compressed: bool,
+) -> std.bytes.Bytes {
+    let header = new_thrift_writer()
+    thrift_push_integer(mut header, 1, THRIFT_I32, PAGE_DATA_V2)
+    thrift_push_integer(mut header, 2, THRIFT_I32, uncompressed_page_size.to_i64())
+    thrift_push_integer(mut header, 3, THRIFT_I32, compressed_page_size.to_i64())
+    thrift_open_struct(mut header, 8)
+    thrift_push_integer(mut header, 1, THRIFT_I32, num_values.to_i64())
+    thrift_push_integer(mut header, 2, THRIFT_I32, num_nulls.to_i64())
+    thrift_push_integer(mut header, 3, THRIFT_I32, num_values.to_i64())
+    thrift_push_integer(mut header, 4, THRIFT_I32, encoding)
+    thrift_push_integer(mut header, 5, THRIFT_I32, def_levels_len.to_i64())
+    thrift_push_integer(mut header, 6, THRIFT_I32, 0)
+    thrift_push_bool(mut header, 7, is_compressed)
+    thrift_close_struct(mut header)
+    thrift_close_struct(mut header)
+    header.out.clone()
+}
+
+/// Encodes a Parquet ColumnIndex struct for one column chunk.
+priv fn encode_column_index(chunk: ColumnChunkMeta) -> std.bytes.Bytes {
+    let writer = new_thrift_writer()
+    thrift_open_list(mut writer, 1, THRIFT_TRUE, chunk.page_stats.len())
+    for entry in chunk.page_stats {
+        writer.out.push_byte(if entry.is_null_page { THRIFT_TRUE } else { THRIFT_FALSE })
+    }
+
+    thrift_open_list(mut writer, 2, THRIFT_BINARY, chunk.page_stats.len())
+    for entry in chunk.page_stats {
+        thrift_push_varint(mut writer, entry.min_value.len())
+        writer.out.push_bytes(entry.min_value)
+    }
+
+    thrift_open_list(mut writer, 3, THRIFT_BINARY, chunk.page_stats.len())
+    for entry in chunk.page_stats {
+        thrift_push_varint(mut writer, entry.max_value.len())
+        writer.out.push_bytes(entry.max_value)
+    }
+
+    let order = compute_boundary_order(chunk.stat_kind, chunk.page_stats)
+    thrift_push_integer(mut writer, 4, THRIFT_I32, order)
+    thrift_open_list(mut writer, 5, THRIFT_I64, chunk.page_stats.len())
+    for entry in chunk.page_stats {
+        thrift_push_varint(mut writer, zigzag(entry.null_count.to_i64()))
+    }
+    thrift_close_struct(mut writer)
+    writer.out.clone()
+}
+
+/// Encodes a Parquet OffsetIndex struct for one column chunk.
+priv fn encode_offset_index(locations: [PageLocationMeta]) -> std.bytes.Bytes {
+    let writer = new_thrift_writer()
+    thrift_open_list(mut writer, 1, THRIFT_STRUCT, locations.len())
+    for loc in locations {
+        thrift_open_item(mut writer)
+        thrift_push_integer(mut writer, 1, THRIFT_I64, loc.offset.to_i64())
+        thrift_push_integer(mut writer, 2, THRIFT_I32, loc.compressed_page_size.to_i64())
+        thrift_push_integer(mut writer, 3, THRIFT_I64, loc.first_row_index.to_i64())
+        thrift_close_struct(mut writer)
+    }
+    thrift_close_struct(mut writer)
+    writer.out.clone()
+}
+
+/// Writes ColumnMetaData.statistics (field 12) for one column chunk.
+priv fn push_chunk_statistics(mut footer: ThriftWriter, stats: ChunkStatistics) {
+    thrift_open_struct(mut footer, 12)
+    thrift_push_integer(mut footer, 3, THRIFT_I64, stats.null_count.to_i64())
+    if stats.distinct_count is .Some(distinct) {
+        thrift_push_integer(mut footer, 4, THRIFT_I64, distinct.to_i64())
+    }
+    if stats.has_bounds {
+        thrift_push_binary(mut footer, 5, stats.max_value)
+        thrift_push_binary(mut footer, 6, stats.min_value)
+        thrift_push_bool(mut footer, 7, stats.is_max_exact)
+        thrift_push_bool(mut footer, 8, stats.is_min_exact)
+    }
+    thrift_close_struct(mut footer)
+}
+
+/// Writes ColumnMetaData.encoding_stats (field 13) for one column chunk.
+priv fn push_encoding_stats(mut footer: ThriftWriter, chunk: ColumnChunkMeta) {
+    let entry_count: u64 = if chunk.used_dictionary { 2 } else { 1 }
+    thrift_open_list(mut footer, 13, THRIFT_STRUCT, entry_count)
+    if chunk.used_dictionary {
+        thrift_open_item(mut footer)
+        thrift_push_integer(mut footer, 1, THRIFT_I32, PAGE_DICTIONARY)
+        thrift_push_integer(mut footer, 2, THRIFT_I32, ENCODING_PLAIN)
+        thrift_push_integer(mut footer, 3, THRIFT_I32, 1)
+        thrift_close_struct(mut footer)
+    }
+    let data_encoding = if chunk.used_dictionary { ENCODING_RLE_DICTIONARY } else { ENCODING_PLAIN }
+    thrift_open_item(mut footer)
+    thrift_push_integer(mut footer, 1, THRIFT_I32, PAGE_DATA_V2)
+    thrift_push_integer(mut footer, 2, THRIFT_I32, data_encoding)
+    thrift_push_integer(mut footer, 3, THRIFT_I32, chunk.data_page_count.to_i64())
+    thrift_close_struct(mut footer)
+}
+
+/// Writes the encodings list on ColumnMetaData.
+priv fn push_chunk_encodings(mut footer: ThriftWriter, is_optional: bool, used_dictionary: bool) {
+    let encodings: Vec<i64> = [ENCODING_PLAIN]
+    if is_optional { encodings.push(ENCODING_RLE) }
+    if used_dictionary { encodings.push(ENCODING_RLE_DICTIONARY) }
+    thrift_open_list(mut footer, 2, THRIFT_I32, encodings.len())
+    for encoding in encodings {
+        thrift_push_varint(mut footer, zigzag(encoding))
+    }
+}
+
+/// Writes FileMetaData.column_orders (field 7) with TypeDefinedOrder for every leaf column.
+priv fn push_column_orders(mut footer: ThriftWriter, column_count: u64) {
+    thrift_open_list(mut footer, 7, THRIFT_STRUCT, column_count)
+    for _ in 0..column_count {
+        thrift_open_item(mut footer)
+        thrift_push_empty_struct(mut footer, 1)
+        thrift_close_struct(mut footer)
+    }
+}
+
+/// Writes a ColumnChunk entry including ColumnMetaData and page index offsets.
+priv fn push_column_chunk(
+    mut footer: ThriftWriter,
+    name: str,
+    stored_as: i64,
+    chunk: ColumnChunkMeta,
+    row_count: u64,
+) {
+    thrift_open_item(mut footer)
+    thrift_push_integer(mut footer, 2, THRIFT_I64, 0)
+    thrift_open_struct(mut footer, 3)
+    thrift_push_integer(mut footer, 1, THRIFT_I32, stored_as)
+    push_chunk_encodings(mut footer, chunk.is_optional, chunk.used_dictionary)
+    thrift_open_list(mut footer, 3, THRIFT_BINARY, 1)
+    thrift_push_varint(mut footer, name.len())
+    footer.out.push_str(name)
+    thrift_push_integer(mut footer, 4, THRIFT_I32, CODEC_ZSTD)
+    thrift_push_integer(mut footer, 5, THRIFT_I64, row_count.to_i64())
+    thrift_push_integer(mut footer, 6, THRIFT_I64, chunk.total_uncompressed_size.to_i64())
+    thrift_push_integer(mut footer, 7, THRIFT_I64, chunk.total_compressed_size.to_i64())
+    thrift_push_integer(mut footer, 9, THRIFT_I64, chunk.data_page_offset.to_i64())
+    if chunk.dictionary_page_offset is .Some(dict_offset) {
+        thrift_push_integer(mut footer, 11, THRIFT_I64, dict_offset.to_i64())
+    }
+    push_chunk_statistics(mut footer, chunk.statistics)
+    push_encoding_stats(mut footer, chunk)
+    thrift_close_struct(mut footer)
+
+    if chunk.offset_index_offset is .Some(offset) {
+        thrift_push_integer(mut footer, 4, THRIFT_I64, offset.to_i64())
+    }
+    if chunk.offset_index_length is .Some(length) {
+        thrift_push_integer(mut footer, 5, THRIFT_I32, length.to_i64())
+    }
+    if chunk.column_index_offset is .Some(offset) {
+        thrift_push_integer(mut footer, 6, THRIFT_I64, offset.to_i64())
+    }
+    if chunk.column_index_length is .Some(length) {
+        thrift_push_integer(mut footer, 7, THRIFT_I32, length.to_i64())
+    }
+    thrift_close_struct(mut footer)
+}

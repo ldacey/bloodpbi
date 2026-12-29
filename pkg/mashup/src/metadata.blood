@@ -1,0 +1,157 @@
+/// Reads the permissions and metadata parts of a DataMashup.
+namespace bloodpbi.mashup
+
+/// The metadata entries of one query.
+priv struct ItemEntries {
+    path: str = ""
+    result_type: str = ""
+    group_id: str = ""
+    description: str = ""
+    is_load_disabled: bool = false
+}
+
+/// Reads the permissions XML into a package. An empty part keeps the defaults.
+priv fn read_permissions(bytes: [u8], mut package: bloodpbi.model.MashupPackage) fails { Error } {
+    if bytes.is_empty() { return }
+
+    let text = decode_part_text(bytes, .Permissions)?
+    let reader = open_xml(text, .Permissions)
+    let value = ""
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        match token.kind {
+            .StartTag => value = "",
+            .Text | .Cdata => value.push(token_text(token, buffer)),
+            .EndTag => {
+                if token.named(buffer, "FirewallEnabled") {
+                    package.is_firewall_enabled = parse_xml_bool(value, token.start)?
+                }
+                if token.named(buffer, "CanEvaluateFuturePackages") {
+                    package.can_evaluate_future_packages = parse_xml_bool(value, token.start)?
+                }
+                value = ""
+            }
+            _ => {}
+        }
+    }
+    package.permissions_xml = text
+}
+
+/// Reads the metadata stream into a package. An empty part leaves the queries unchanged.
+priv fn read_metadata(bytes: [u8], mut package: bloodpbi.model.MashupPackage) fails { Error } {
+    if bytes.is_empty() { return }
+
+    let at: u64 = 0
+    let version = take_u32(bytes, mut at, .Metadata)?
+    if version != 0 { fail Error { kind: .UnsupportedVersion, part: .Metadata } }
+    let xml_bytes = take_block(bytes, mut at, .Metadata)?
+    if at < bytes.len() { let _ = take_block(bytes, mut at, .Metadata)? }
+    if at != bytes.len() { fail Error { kind: .TrailingData, part: .Metadata, at } }
+    if xml_bytes.is_empty() { return }
+
+    let text = decode_part_text(xml_bytes, .Metadata)?
+    apply_metadata_xml(text, mut package.queries)?
+    package.metadata_xml = text
+}
+
+priv fn apply_metadata_xml(text: str, mut queries: Vec<bloodpbi.model.MashupQuery>) fails { Error } {
+    let reader = open_xml(text, .Metadata)
+    let items: Vec<ItemEntries> = []
+    let item = ItemEntries {}
+    let item_type = ""
+    let value = ""
+    let groups = std.BTreeMap.new<str, str>()
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                value = ""
+                if token.named(buffer, "Item") {
+                    item = ItemEntries {}
+                    item_type = ""
+                }
+                if token.named(buffer, "Entry") {
+                    let entry_type = attribute_value(token, buffer, "Type")
+                    let entry_value = attribute_value(token, buffer, "Value")
+                    if entry_type == "QueryGroups" && item_type == "AllFormulas" {
+                        groups = decode_query_groups(untyped_value(entry_value))
+                    }
+                    apply_entry(mut item, entry_type, untyped_value(entry_value))
+                }
+            }
+            .Text | .Cdata => value.push(token_text(token, buffer)),
+            .EndTag => {
+                if token.named(buffer, "ItemType") { item_type = value.trim() }
+                if token.named(buffer, "ItemPath") { item.path = value.trim() }
+                if token.named(buffer, "Item") && item_type == "Formula" {
+                    items.push(std.mem.replace(mut item, ItemEntries {}))
+                }
+                value = ""
+            }
+            _ => {}
+        }
+    }
+    apply_items(items, groups, mut queries)
+}
+
+priv fn apply_entry(mut item: ItemEntries, entry_type: str, value: str) {
+    match entry_type {
+        "ResultType" => item.result_type = value.clone(),
+        "QueryGroupID" => item.group_id = value.clone(),
+        "Description" => item.description = value.clone(),
+        "LoadToReportDisabled" => item.is_load_disabled = value == "1",
+        _ => {}
+    }
+}
+
+priv fn apply_items(
+    items: [ItemEntries],
+    groups: std.BTreeMap<str, str>,
+    mut queries: Vec<bloodpbi.model.MashupQuery>,
+) {
+    let indexes = std.BTreeMap.new<str, u64>()
+    for index in 0..queries.len() {
+        indexes.insert(queries[index].name.clone(), index)
+    }
+
+    for item in items {
+        let .Some(index) = find_query(indexes, item.path) else { continue }
+        queries[index].result_type = item.result_type.clone()
+        queries[index].is_load_enabled = !item.is_load_disabled
+        if !item.description.is_empty() { queries[index].description = item.description.clone() }
+        if !item.group_id.is_empty() {
+            let key = bloodpbi.model.to_ascii_lower(item.group_id)
+            queries[index].query_group = groups.get_cloned(key) ?? item.group_id.clone()
+        }
+    }
+}
+
+/// The query an item path names. A path to a step inside a query names no query.
+priv fn find_query(indexes: std.BTreeMap<str, u64>, path: str) -> Option<u64> {
+    let slash = path.find("/") catch { NotFound {} => return .None }
+    let name = path[slash + 1..].clone()
+    if indexes.get_cloned(name) is .Some(index) { return .Some(index) }
+    if name.contains("/") { return .None }
+
+    let decoded = std.enc.percent_decode_bytes(name) catch { std.Malformed { .. } => return .None }
+    indexes.get_cloned(std.text.from_utf8_lossy(decoded))
+}
+
+/// A metadata value without its one-letter type prefix.
+priv fn untyped_value(value: str) -> str {
+    if value.is_empty() || value.byte(0) >= 128 { return value.clone() }
+    value[1..].clone()
+}
+
+priv fn token_text(token: xml.Token, buffer: [u8]) -> str {
+    if token.kind is .Cdata { return std.text.from_utf8_lossy(token.content(buffer)) }
+    xml.decode(token.content(buffer))
+}
+
+priv fn parse_xml_bool(value: str, at: u64) -> bool fails { Error } {
+    match value.trim() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => fail Error { kind: .InvalidValue, part: .Permissions, at },
+    }
+}

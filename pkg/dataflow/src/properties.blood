@@ -1,0 +1,94 @@
+/// Typed access to JSON properties in dataflow definitions.
+namespace bloodpbi.dataflow
+
+/// The property of an object, or None when it is absent or null.
+priv fn property(object: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { object } {
+    let .Some(node) = object.get(key) else { return .None }
+    if node.is_null() { .None } else { .Some(node) }
+}
+
+/// Text stored on a JSON property, or an empty string when absent or null.
+priv fn text_of(object: std.json.DocNode, key: str, path: str) -> str fails { Error } {
+    let .Some(node) = property(object, key) else { return "" }
+    let .Some(value) = node.as_str() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
+/// Non-empty text that the object must set.
+priv fn required_non_empty(object: std.json.DocNode, key: str, path: str) -> str fails { Error } {
+    if property(object, key) is .None { fail property_error(.MissingValue, key, path) }
+    let value = text_of(object, key, path)?
+    if value.is_empty() { fail property_error(.MissingValue, key, path) }
+    value
+}
+
+priv fn bool_or(object: std.json.DocNode, key: str, fallback: bool, path: str) -> bool fails { Error } {
+    let .Some(node) = property(object, key) else { return fallback }
+    let .Some(value) = node.as_bool() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
+/// The object a property holds, or None when it is absent or null.
+priv fn object_of(
+    object: std.json.DocNode,
+    key: str,
+    path: str,
+) -> Option<std.json.DocNode> from { object } fails { Error } {
+    let .Some(node) = property(object, key) else { return .None }
+    if !node.is_object() { fail property_error(.WrongType, key, path) }
+    .Some(node)
+}
+
+/// An object property that must be present and non-null.
+priv fn required_object(
+    object: std.json.DocNode,
+    key: str,
+    path: str,
+) -> std.json.DocNode from { object } fails { Error } {
+    let .Some(node) = object_of(object, key, path)? else {
+        fail property_error(.MissingValue, key, path)
+    }
+    node
+}
+
+/// Reads every object of an array property. An absent or null array is empty.
+priv fn read_list<T>(
+    object: std.json.DocNode,
+    key: str,
+    path: str,
+    read: (std.json.DocNode, str, u64) -> T fails E,
+) -> Vec<T> fails { Error, E } {
+    let items: Vec<T> = []
+    let .Some(array) = property(object, key) else { return items }
+    if !array.is_array() { fail property_error(.WrongType, key, path) }
+
+    let index: u64 = 0
+    let nodes = array.elems()
+    while nodes.next(array) is .Some(node) {
+        let item_path = join_path(path, "${key}[$index]")
+        if !node.is_object() { fail Error { kind: .WrongType, path: item_path } }
+        items.push(read(node, item_path, index)?)
+        index += 1
+    }
+    items
+}
+
+/// The value a name parsed to, the fallback for an unset name, or a failure for an unknown name.
+priv fn known<T: std.Copy>(
+    move parsed: Option<T>,
+    name: str,
+    move fallback: T,
+    key: str,
+    path: str,
+) -> T fails { Error } {
+    if parsed is .None && !name.is_empty() { fail property_error(.UnknownValue, key, path) }
+    parsed.unwrap_or(fallback)
+}
+
+priv fn property_error(kind: Error.Kind, key: str, path: str) -> Error {
+    Error { kind, path: join_path(path, key) }
+}
+
+priv fn join_path(path: str, key: str) -> str {
+    if path.is_empty() || path.ends_with("#") { "$path$key" } else { "$path.$key" }
+}

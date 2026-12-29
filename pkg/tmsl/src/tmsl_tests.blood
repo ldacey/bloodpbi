@@ -1,0 +1,310 @@
+/// Tests for the TMSL reader.
+namespace bloodpbi.tmsl
+
+priv const DATABASE: str = """
+    {
+      "name": "Retail",
+      "compatibilityLevel": 1567,
+      "model": {
+        "name": "Model",
+        "culture": "en-US",
+        "description": ["Sales", "model"],
+        "defaultMode": "directQuery",
+        "tables": [
+          {
+            "name": "Sales",
+            "description": "Facts",
+            "lineageTag": "t-1",
+            "isPrivate": true,
+            "columns": [
+              {
+                "name": "OrderKey", "dataType": "int64", "sourceColumn": "OrderKey", "isKey": true,
+                "isNullable": false, "isHidden": true, "summarizeBy": "none", "lineageTag": "c-1"
+              },
+              {
+                "type": "calculated", "name": "Margin", "dataType": "decimal",
+                "expression": ["[Net] -", "  [Cost]"], "formatString": "0.0%", "sortByColumn": "OrderKey",
+                "displayFolder": "KPI", "dataCategory": "Uncategorized", "description": "Net margin"
+              },
+              { "type": "rowNumber", "name": "RowNumber-1", "dataType": "int64" }
+            ],
+            "measures": [
+              {
+                "name": "Total", "expression": ["", "VAR x = 1", "RETURN x"], "formatString": "#,0",
+                "formatStringDefinition": { "expression": ["SELECTEDMEASURE()", "& 1"] },
+                "displayFolder": "Main", "isHidden": true, "lineageTag": "m-1", "description": ["a", "b"]
+              },
+              { "name": "Count", "expression": "COUNTROWS(Sales)" }
+            ],
+            "partitions": [
+              {
+                "name": "P1", "mode": "import",
+                "source": { "type": "m", "expression": ["let", "    Source = 1", "in", "    Source"] }
+              },
+              {
+                "name": "P2", "mode": "directLake",
+                "source": {
+                  "type": "entity", "entityName": "sales", "schemaName": "dbo",
+                  "expressionSource": "DatabaseQuery"
+                }
+              },
+              { "name": "P3", "source": { "query": ["SELECT 1", "FROM t"], "dataSource": "Sql" } },
+              { "name": "P4" }
+            ],
+            "hierarchies": [
+              {
+                "name": "Calendar", "displayFolder": "Dates", "lineageTag": "h-1", "isHidden": true,
+                "description": "By date",
+                "levels": [
+                  { "name": "Month", "column": "MonthName", "ordinal": 1 },
+                  { "name": "Year", "column": "Year", "ordinal": 0 }
+                ]
+              }
+            ]
+          },
+          {
+            "name": "Time",
+            "calculationGroup": {
+              "precedence": 1,
+              "calculationItems": [
+                {
+                  "name": "YTD", "expression": ["CALCULATE(", ")"], "ordinal": -1, "description": "To date",
+                  "formatStringDefinition": { "expression": "\\"0\\"" }
+                }
+              ]
+            },
+            "partitions": [{ "name": "PG", "source": { "type": "calculationGroup" } }]
+          }
+        ],
+        "relationships": [
+          {
+            "name": "r-1", "fromTable": "Sales", "fromColumn": "DateKey", "toTable": "Date",
+            "toColumn": "Key", "toCardinality": "many", "fromCardinality": "one", "isActive": false,
+            "crossFilteringBehavior": "bothDirections", "relyOnReferentialIntegrity": true
+          },
+          { "fromTable": "A", "fromColumn": "B", "toTable": "C", "toColumn": "D" }
+        ],
+        "roles": [
+          {
+            "name": "Reader", "modelPermission": "read", "description": "Read only",
+            "members": [{ "memberName": "a@example.com" }, { "memberId": "S-1-5" }],
+            "tablePermissions": [
+              { "name": "Sales", "filterExpression": ["[Region]", " = \\"EU\\""] },
+              { "name": "Date" }
+            ]
+          }
+        ],
+        "expressions": [
+          {
+            "name": "Server", "kind": "m", "expression": ["\\"localhost\\"", " meta [IsParameterQuery=true]"],
+            "queryGroup": "Parameters", "description": "Host", "lineageTag": "e-1"
+          }
+        ]
+      }
+    }
+    """
+
+priv fn failure_of(text: str) -> Option<Error> {
+    (try parse(text)).err()
+}
+
+test "reads the model properties of a database" {
+    let model = parse(DATABASE)?
+    assert model.name == "Retail"
+    assert model.culture == "en-US"
+    assert model.description == "Sales\nmodel"
+    assert model.compatibility_level == 1567
+    assert model.default_mode == .DirectQuery
+    assert model.tables.len() == 2
+}
+
+test "reads columns with line arrays and flags" {
+    let sales = parse(DATABASE)?.tables[0].clone()
+    assert sales.description == "Facts"
+    assert sales.lineage_tag == "t-1"
+    assert sales.is_private
+    assert !sales.is_hidden
+    assert sales.columns == [
+        bloodpbi.model.Column {
+            name: "OrderKey"
+            data_type: .Int64
+            source_column: "OrderKey"
+            summarize_by: "none"
+            lineage_tag: "c-1"
+            is_hidden: true
+            is_key: true
+            is_nullable: false
+        },
+        bloodpbi.model.Column {
+            name: "Margin"
+            kind: .Calculated
+            data_type: .Decimal
+            expression: "[Net] -\n  [Cost]"
+            description: "Net margin"
+            format_string: "0.0%"
+            display_folder: "KPI"
+            data_category: "Uncategorized"
+            sort_by_column: "OrderKey"
+        },
+        bloodpbi.model.Column { name: "RowNumber-1", kind: .RowNumber, data_type: .Int64 },
+    ]
+}
+
+test "reads measures with line arrays and format expressions" {
+    let sales = parse(DATABASE)?.tables[0].clone()
+    assert sales.measures == [
+        bloodpbi.model.Measure {
+            name: "Total"
+            expression: "\nVAR x = 1\nRETURN x"
+            description: "a\nb"
+            format_string: "#,0"
+            format_string_expression: "SELECTEDMEASURE()\n& 1"
+            display_folder: "Main"
+            lineage_tag: "m-1"
+            is_hidden: true
+        },
+        bloodpbi.model.Measure { name: "Count", expression: "COUNTROWS(Sales)" },
+    ]
+}
+
+test "reads every partition source shape" {
+    let model = parse(DATABASE)?
+    assert model.tables[0].partitions == [
+        bloodpbi.model.Partition { name: "P1", mode: .Import, expression: "let\n    Source = 1\nin\n    Source" },
+        bloodpbi.model.Partition {
+            name: "P2"
+            kind: .Entity
+            mode: .DirectLake
+            entity_name: "sales"
+            schema_name: "dbo"
+            expression_source: "DatabaseQuery"
+        },
+        bloodpbi.model.Partition { name: "P3", kind: .Query, expression: "SELECT 1\nFROM t", data_source: "Sql" },
+        bloodpbi.model.Partition { name: "P4", kind: .None },
+    ]
+    assert model.tables[1].partitions[0].kind == .CalculationGroup
+}
+
+test "reads hierarchies in level order and calculation items" {
+    let model = parse(DATABASE)?
+    let hierarchy = model.tables[0].hierarchies[0].clone()
+    assert hierarchy.name == "Calendar"
+    assert hierarchy.display_folder == "Dates"
+    assert hierarchy.lineage_tag == "h-1"
+    assert hierarchy.description == "By date"
+    assert hierarchy.is_hidden
+    assert hierarchy.levels == [
+        bloodpbi.model.HierarchyLevel { name: "Year", column: "Year", ordinal: 0 },
+        bloodpbi.model.HierarchyLevel { name: "Month", column: "MonthName", ordinal: 1 },
+    ]
+    assert model.tables[1].calculation_items == [bloodpbi.model.CalculationItem {
+        name: "YTD"
+        expression: "CALCULATE(\n)"
+        format_string_expression: "\"0\""
+        description: "To date"
+        ordinal: -1
+    }]
+}
+
+test "reads relationships, roles and shared expressions" {
+    let model = parse(DATABASE)?
+    assert model.relationships == [
+        bloodpbi.model.Relationship {
+            name: "r-1"
+            from_table: "Sales"
+            from_column: "DateKey"
+            to_table: "Date"
+            to_column: "Key"
+            from_cardinality: .One
+            to_cardinality: .Many
+            cross_filter: .BothDirections
+            is_active: false
+            relies_on_referential_integrity: true
+        },
+        bloodpbi.model.Relationship {
+            name: ""
+            from_table: "A"
+            from_column: "B"
+            to_table: "C"
+            to_column: "D"
+        },
+    ]
+    assert model.roles == [bloodpbi.model.Role {
+        name: "Reader"
+        description: "Read only"
+        model_permission: "read"
+        table_permissions: [
+            bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region]\n = \"EU\"" },
+            bloodpbi.model.TablePermission { table: "Date" },
+        ]
+        members: ["a@example.com", "S-1-5"]
+    }]
+    assert model.expressions == [bloodpbi.model.SharedExpression {
+        name: "Server"
+        expression: "\"localhost\"\n meta [IsParameterQuery=true]"
+        description: "Host"
+        query_group: "Parameters"
+        lineage_tag: "e-1"
+    }]
+}
+
+test "UTF-16 and UTF-8 bytes read alike" {
+    let expected = parse(DATABASE)?
+    assert parse_bytes(DATABASE)? == expected
+    assert parse_bytes(bloodpbi.model.encode_utf16le(DATABASE))? == expected
+    assert parse_bytes(bloodpbi.model.encode_utf16le("\u{FEFF}$DATABASE"))? == expected
+    assert parse("\u{FEFF}$DATABASE")? == expected
+}
+
+test "a direct model root reads without a database" {
+    let model = parse("{\"name\": \"M\", \"compatibilityLevel\": 1200, \"tables\": [{\"name\": \"T\"}]}")?
+    assert model == bloodpbi.model.SemanticModel {
+        name: "M"
+        compatibility_level: 1200
+        tables: [bloodpbi.model.Table { name: "T" }]
+    }
+    assert parse("{\"culture\": \"de-DE\"}")?.culture == "de-DE"
+    assert parse("{\"model\": {\"name\": \"Inner\"}}")?.name == "Inner"
+}
+
+test "null properties count as unset" {
+    let model = parse("{\"model\": {\"culture\": null, \"tables\": null, \"roles\": []}}")?
+    assert model == bloodpbi.model.SemanticModel {}
+}
+
+test "invalid documents are refused" {
+    assert failure_of("{\"model\": {}") is .Some(Error { kind: .InvalidJson, .. })
+    assert failure_of("") is .Some(Error { kind: .InvalidJson, .. })
+    assert failure_of("{} x") is .Some(Error { kind: .InvalidJson, at: 3, .. })
+    assert failure_of("[]") == .Some(Error { kind: .WrongType })
+    assert failure_of("{\"name\": \"x\"}") == .Some(Error { kind: .MissingModel })
+    assert (try parse_bytes(b"\xFF\xFE{")).err() == .Some(Error { kind: .InvalidText, at: 3 })
+}
+
+test "deeply nested JSON is refused" {
+    let deep = "{\"model\": ${std.text.repeat("[", 5000)}"
+    assert failure_of(deep) is .Some(Error { kind: .InvalidJson, .. })
+}
+
+test "wrong property types name their path" {
+    assert failure_of("{\"model\": []}") == .Some(Error { kind: .WrongType, path: "model" })
+    assert failure_of("{\"model\": {\"tables\": {}}}") == .Some(Error { kind: .WrongType, path: "model.tables" })
+    assert failure_of("{\"tables\": [1]}") == .Some(Error { kind: .WrongType, path: "tables[0]" })
+    assert failure_of("{\"tables\": [{\"name\": \"T\"}, {}]}")
+        == .Some(Error { kind: .MissingValue, path: "tables[1].name" })
+    assert failure_of("{\"tables\": [{\"name\": \"T\", \"isHidden\": 1}]}")
+        == .Some(Error { kind: .WrongType, path: "tables[0].isHidden" })
+    assert failure_of("{\"tables\": [{\"name\": \"T\", \"measures\": [{\"name\": \"M\", \"expression\": [\"a\", 2]}]}]}")
+        == .Some(Error { kind: .WrongType, path: "tables[0].measures[0].expression[1]" })
+    assert failure_of("{\"compatibilityLevel\": -1, \"model\": {}}")
+        == .Some(Error { kind: .WrongType, path: "compatibilityLevel" })
+}
+
+test "unknown enumeration names are refused" {
+    assert failure_of("{\"model\": {\"defaultMode\": \"warp\"}}")
+        == .Some(Error { kind: .UnknownValue, path: "model.defaultMode" })
+    assert failure_of("{\"tables\": [{\"name\": \"T\", \"columns\": [{\"name\": \"C\", \"dataType\": \"x\"}]}]}")
+        == .Some(Error { kind: .UnknownValue, path: "tables[0].columns[0].dataType" })
+    assert failure_of("{\"tables\": [{\"name\": \"T\", \"partitions\": [{\"name\": \"P\", \"source\": {\"type\": \"x\"}}]}]}")
+        == .Some(Error { kind: .UnknownValue, path: "tables[0].partitions[0].source.type" })
+}

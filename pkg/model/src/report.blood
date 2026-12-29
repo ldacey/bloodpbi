@@ -1,0 +1,52 @@
+/// Report pages, visuals and the model fields they reference.
+namespace bloodpbi.model
+
+/// One reference from a report to a model field. For a hierarchy level, name is the level and
+/// hierarchy is its parent; role is the visual data role, such as Values.
+@derive(Eq, Show)
+pub struct FieldRef {
+    pub kind: FieldRefKind
+    pub origin: RefOrigin
+    pub table: str
+    pub name: str
+    pub hierarchy: str = ""
+    pub role: str = ""
+}
+
+/// One visual with its position in page pixels.
+@derive(Eq, Show)
+pub struct Visual {
+    pub id: str
+    pub visual_type: str = ""
+    pub title: str = ""
+    pub parent_group: str = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub is_hidden: bool = false
+    pub field_refs: Vec<FieldRef> = []
+}
+
+/// One report page. Its own field_refs hold page filters, not those of its visuals.
+@derive(Eq, Show)
+pub struct ReportPage {
+    pub id: str
+    pub display_name: str = ""
+    pub ordinal: u64 = 0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub is_hidden: bool = false
+    pub visuals: Vec<Visual> = []
+    pub field_refs: Vec<FieldRef> = []
+}
+
+/// One report. Its own field_refs hold report filters and bookmarks.
+@derive(Eq, Show)
+pub struct Report {
+    pub name: str = ""
+    pub dataset_path: str = ""
+    pub pages: Vec<ReportPage> = []
+    pub custom_visuals: Vec<str> = []
+    pub field_refs: Vec<FieldRef> = []
+}

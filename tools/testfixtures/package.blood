@@ -1,0 +1,10 @@
+/// Shared binary test fixtures for workspace test suites. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.testfixtures"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

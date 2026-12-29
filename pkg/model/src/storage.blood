@@ -1,0 +1,57 @@
+/// VertiPaq storage footprints in bytes.
+namespace bloodpbi.model
+
+/// The storage one column uses. The encoding hint is the engine setting, such as Hash or Value.
+@derive(Eq, Show)
+pub struct ColumnFootprint {
+    pub column: str
+    pub encoding_hint: str = ""
+    pub distinct_count: u64 = 0
+    pub data_bytes: u64 = 0
+    pub dictionary_bytes: u64 = 0
+    pub hierarchy_bytes: u64 = 0
+}
+
+/// Data, dictionary and hierarchy bytes together, saturating at the u64 maximum.
+pub fn ColumnFootprint.total_bytes(footprint: ColumnFootprint) -> u64 {
+    footprint.data_bytes.saturating_add(footprint.dictionary_bytes).saturating_add(footprint.hierarchy_bytes)
+}
+
+/// The storage one table uses.
+@derive(Eq, Show)
+pub struct TableFootprint {
+    pub table: str
+    pub row_count: u64 = 0
+    pub relationship_bytes: u64 = 0
+    pub user_hierarchy_bytes: u64 = 0
+    pub columns: Vec<ColumnFootprint> = []
+}
+
+/// Column, relationship and user hierarchy bytes together, saturating at the u64 maximum.
+pub fn TableFootprint.total_bytes(footprint: TableFootprint) -> u64 {
+    let total = footprint.relationship_bytes.saturating_add(footprint.user_hierarchy_bytes)
+    for column in footprint.columns {
+        total = total.saturating_add(column.total_bytes())
+    }
+    total
+}
+
+/// The storage a whole model uses. The compressed and decompressed sizes describe the DataModel
+/// part and are not included in total_bytes.
+@derive(Eq, Show)
+pub struct StorageSummary {
+    pub compression: str = ""
+    pub compressed_bytes: u64 = 0
+    pub decompressed_abf_bytes: u64 = 0
+    pub metadata_sqlite_bytes: u64 = 0
+    pub tables: Vec<TableFootprint> = []
+}
+
+/// The bytes of every table together, saturating at the u64 maximum.
+pub fn StorageSummary.total_bytes(summary: StorageSummary) -> u64 {
+    let total: u64 = 0
+    for table in summary.tables {
+        total = total.saturating_add(table.total_bytes())
+    }
+    total
+}

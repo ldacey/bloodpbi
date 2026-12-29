@@ -1,0 +1,45 @@
+/// Typed failures of the frontend.
+namespace bloodpbi.frontend
+
+/// Input the frontend or one of its decoders refused.
+@derive(Eq, Show)
+pub enum Error {
+    /// The hint is not the name of an artifact kind.
+    UnknownHint { hint: str }
+    /// Nothing in the input is a part of a Power BI artifact.
+    UnknownFormat { path: str }
+    /// Two files hold the same part, such as the semantic models of two projects in one folder.
+    Ambiguous { first: str, second: str }
+    /// Two files have the same path.
+    DuplicatePath { path: str }
+    /// The JSON list of files is malformed. The path names the item, such as [2].base64.
+    FileList { fault: Error.FileListFault, path: str, at: u64 }
+    /// The archive, or the entry the path names, cannot be read.
+    Archive { path: str, cause: zip.Error }
+    /// The model.bim or DataModelSchema part is damaged.
+    Tmsl { cause: bloodpbi.tmsl.Error }
+    /// A .tmdl file is damaged.
+    Tmdl { cause: bloodpbi.tmdl.Error }
+    /// The report definition is damaged.
+    Report { cause: bloodpbi.pbir.Error }
+    /// The DataMashup part is damaged.
+    Mashup { cause: bloodpbi.mashup.Error }
+    /// The dataflow definition is damaged.
+    Dataflow { cause: bloodpbi.dataflow.Error }
+    /// The compressed stream of the DataModel part is damaged.
+    Compression { cause: bloodpbi.xpress9.Error }
+    /// The backup inside the DataModel part is damaged.
+    Backup { cause: bloodpbi.abf.Error }
+    /// The model metadata database is damaged.
+    Metadata { cause: bloodpbi.vertipaq.Error }
+}
+
+/// Why a JSON list of files was refused.
+@derive(Copy, Eq, Show)
+pub enum Error.FileListFault {
+    InvalidJson
+    WrongType
+    MissingPath
+    MissingContent
+    InvalidBase64
+}

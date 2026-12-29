@@ -1,0 +1,145 @@
+/// Text decoding, ASCII case-insensitive matching and path helpers.
+namespace bloodpbi.model
+
+/// Decodes UTF-16LE text and keeps a byte order mark as U+FEFF.
+pub fn decode_utf16le(bytes: [u8]) -> str fails { DecodeError } {
+    decode_utf16le_from(bytes, 0)?
+}
+
+/// Decodes a fixed-width UTF-16LE field, dropping a leading byte order mark and trailing NULs.
+pub fn decode_utf16le_trimmed(bytes: [u8]) -> str fails { DecodeError } {
+    if bytes.len() % 2 != 0 { fail DecodeError { kind: .OddLength, at: bytes.len() } }
+
+    let start: u64 = if starts_with_utf16le_mark(bytes) { 2 } else { 0 }
+    let end = bytes.len()
+    while end > start && bytes[end - 2] == 0 && bytes[end - 1] == 0 {
+        end -= 2
+    }
+    decode_utf16le_from(bytes[..end], start)?
+}
+
+/// Encodes text as UTF-16LE without a byte order mark.
+pub fn encode_utf16le(text: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(text)
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    for unit in units {
+        bytes.push_u16_le(unit)
+    }
+    bytes
+}
+
+/// Decodes UTF-8 or UTF-16LE text and drops a byte order mark. Without a mark, text whose second
+/// byte is NUL is UTF-16LE. Any other unmarked text is UTF-8, where a NUL byte is refused.
+pub fn decode_text_auto(bytes: [u8]) -> str fails { DecodeError } {
+    if starts_with_utf16le_mark(bytes) { return decode_utf16le_from(bytes, 2)? }
+    if bytes.starts_with(b"\xEF\xBB\xBF") { return decode_utf8_from(bytes, 3)? }
+    if bytes.len() >= 2 && bytes[0] != 0 && bytes[1] == 0 { return decode_utf16le_from(bytes, 0)? }
+
+    let nul_at = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    if nul_at < bytes.len() { fail DecodeError { kind: .EmbeddedNul, at: nul_at } }
+    decode_utf8_from(bytes, 0)?
+}
+
+priv fn starts_with_utf16le_mark(bytes: [u8]) -> bool {
+    bytes.starts_with(b"\xFF\xFE")
+}
+
+priv fn decode_utf16le_from(bytes: [u8], start: u64) -> str fails { DecodeError } {
+    if bytes.len() % 2 != 0 { fail DecodeError { kind: .OddLength, at: bytes.len() } }
+
+    let units = [std.bytes.load_u16_le(bytes, start + index * 2) for index in 0..(bytes.len() - start) / 2]
+    std.utf16.utf16_to_utf8_strict(units) catch {
+        std.Malformed { at } => fail DecodeError { kind: .UnpairedSurrogate, at: start + at * 2 }
+    }
+}
+
+priv fn decode_utf8_from(bytes: [u8], start: u64) -> str fails { DecodeError } {
+    std.text.from_utf8_slice(bytes[start..]) catch {
+        std.Malformed { at } => fail DecodeError { kind: .InvalidUtf8, at: start + at }
+    }
+}
+
+/// Whether two strings match when ASCII letters are compared without case.
+pub fn eq_ignore_ascii_case(left: str, right: str) -> bool {
+    std.text.eq_ignore_ascii_case(left, right)
+}
+
+/// Whether text holds needle when ASCII letters are compared without case.
+pub fn contains_ignore_ascii_case(text: str, needle: str) -> bool {
+    if needle.len() > text.len() { return false }
+    for start in 0..=text.len() - needle.len() {
+        if std.bytes.eq_ignore_ascii_case(text, start, start + needle.len(), needle) { return true }
+    }
+    false
+}
+
+/// Text with ASCII capital letters in lower case and every other character unchanged.
+pub fn to_ascii_lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+/// A path with forward slashes, no repeated or trailing slash, and dot segments folded. An empty
+/// path stays empty, and a parent segment that leaves the base is kept.
+pub fn normalize_slash_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    std.path.normalize(path.replace_ascii_byte('\\', '/'))
+}
+
+/// The last segment of a path that uses either slash, or an empty string when it has none.
+pub fn path_basename(path: str) -> str {
+    std.path.file_name(path.replace_ascii_byte('\\', '/')) ?? ""
+}
+
+/// The length in bytes at which a file name stem is cut, which leaves room for a suffix.
+pub const MAX_STEM_BYTES: u64 = 200
+
+/// The file names in use inside one folder, and the last suffix given to each repeated stem.
+pub struct StemPool {
+    priv used: std.BTreeSet<str>
+    priv suffixes: std.BTreeMap<str, u64>
+}
+
+/// Creates an empty pool for unique case-insensitive file stems.
+pub fn StemPool.new() -> StemPool {
+    StemPool { used: std.BTreeSet.new(), suffixes: std.BTreeMap.new() }
+}
+
+/// A file name for an object that no earlier object uses, even on a file system that ignores case.
+pub fn StemPool.unique_stem(mut pool: StemPool, name: str) -> str {
+    let stem = file_stem(name)
+    let key = to_ascii_lower(stem)
+    let candidate = stem.clone()
+    let suffix = pool.suffixes.get_cloned(key) ?? 1
+    while !pool.used.insert(to_ascii_lower(candidate)) {
+        suffix += 1
+        candidate = "$stem-$suffix"
+    }
+    pool.suffixes.insert(key, suffix)
+    candidate
+}
+
+/// An object name with the bytes a file name cannot hold written as percent escapes.
+pub fn file_stem(name: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for index in 0..name.len() {
+        if bytes.len() >= MAX_STEM_BYTES && name.is_char_boundary(index) { break }
+        let byte = name.byte(index)
+        let is_edge = index == 0 || index + 1 == name.len()
+        let is_hidden_edge = is_edge && (byte == '.' || byte == ' ')
+        if is_hidden_edge || !is_file_name_byte(byte) {
+            bytes.push_byte('%')
+            bytes.push_hex(byte.to_u64(), 2, .Upper)
+        } else {
+            bytes.push_byte(byte)
+        }
+    }
+    if bytes.is_empty() { bytes.push_str("unnamed") }
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+priv fn is_file_name_byte(byte: u8) -> bool {
+    match byte {
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '%' => false,
+        _ => byte >= 32 && byte != 127,
+    }
+}

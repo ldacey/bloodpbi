@@ -1,0 +1,24 @@
+/// Typed failures of the dataflow reader.
+namespace bloodpbi.dataflow
+
+/// Input the reader refused. The path names the file or JSON property, and the offset at counts
+/// bytes from the start of that text.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub path: str = ""
+    pub at: u64 = 0
+}
+
+/// Why the reader refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidText
+    InvalidJson
+    MissingDataflow
+    MissingPart
+    MissingValue
+    WrongType
+    UnknownValue
+    InvalidSection
+}

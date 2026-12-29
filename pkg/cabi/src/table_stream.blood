@@ -1,0 +1,216 @@
+/// Entry points that stream the rows of one table through a session handle.
+namespace bloodpbi.cabi
+
+/// The bytes that a handle takes in out_handle.
+priv const HANDLE_BYTES: u64 = 8
+
+/// Where a DataModel lies in the input, or its bytes when the input stores it compressed.
+priv struct ModelPlace {
+    offset: u64
+    size: u64
+    owned_bytes: Option<Vec<u8>> = .None
+}
+
+/// An open table. It never keeps a pointer to its input.
+priv struct TableSession {
+    stream: bloodpbi.export.TableStream
+    input_bytes: u64
+    model: ModelPlace
+    /// A chunk that did not fit the buffer of the last call.
+    pending: Option<Vec<u8>> = .None
+}
+
+/// Opens a table of a .pbix file or a DataModel, writes a handle to out_handle as a little-endian u64
+/// and returns 8. The columns are a JSON list of names, or empty for every column but the row number.
+/// The format is ipc or parquet for the pieces of one file, or ipc_batches or parquet_batches for a
+/// whole file in each chunk. A batch_rows of 0 stands for 65,536 rows.
+@export("bloodpbi_table_stream_open")
+pub fn table_stream_open(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    format: [u8],
+    batch_rows: u64,
+    mut out_handle: [u8],
+) -> i64 {
+    open_stream(name, kind_hint, input, table_name, columns_json, format, batch_rows, mut out_handle)
+}
+
+priv fn open_stream(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    format: [u8],
+    batch_rows: u64,
+    mut out_handle: [u8],
+) -> i64 {
+    if out_handle.len() < HANDLE_BYTES { return failure_code(.BadArgument) }
+
+    let session = open_session(name, kind_hint, input, table_name, columns_json, format, batch_rows) catch {
+        failure => return failure_code(failure)
+    }
+    let handle: Vec<u8> = []
+    handle.push_u64_le(std.hot.box_new(move session))
+    write_result(handle, mut out_handle)
+}
+
+/// The rows of the whole table, or -1 for a handle that names no open stream.
+@export("bloodpbi_table_stream_row_count")
+pub fn table_stream_row_count(handle: u64) -> i64 {
+    std.hot.try_with_box<TableSession, i64>(handle, { session => session.stream.row_count().to_i64() })
+        ?? failure_code(.BadArgument)
+}
+
+/// Writes the columns of the table as an Arrow IPC stream without rows.
+@export("bloodpbi_table_stream_schema_ipc_into")
+pub fn table_stream_schema_ipc_into(handle: u64, mut out: [u8]) -> i64 {
+    let schema = std.hot.try_with_box<TableSession, arrow.Schema>(handle, { session => session.stream.schema() })
+    let .Some(columns) = schema else { return failure_code(.BadArgument) }
+    let stream = encode_schema(columns) catch { failure => return failure_code(failure) }
+    write_result(stream, mut out)
+}
+
+/// Writes the next chunk of the table, or returns 0 at the end. The input has to be the one the stream
+/// was opened with. A chunk that does not fit is kept for the next call.
+@export("bloodpbi_table_stream_next_into")
+pub fn table_stream_next_into(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+    write_next(handle, input, mut out)
+}
+
+priv fn write_next(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+    let room = out.len()
+    let taken = std.hot.try_with_box_mut<TableSession, NextChunk>(handle, { mut session => take_next(mut session, input, room) })
+    match taken ?? .Refused(failure_code(.BadArgument)) {
+        .Ready(chunk) => write_result(chunk, mut out),
+        .Refused(code) => code,
+    }
+}
+
+/// Closes a stream and returns 0, or returns -1 for a handle that names no open stream.
+@export("bloodpbi_table_stream_close")
+pub fn table_stream_close(handle: u64) -> i32 {
+    if std.hot.try_box_drop<TableSession>(handle) { 0 } else { -1 }
+}
+
+priv fn open_session(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    format: [u8],
+    batch_rows: u64,
+) -> TableSession fails { Failure } {
+    let table = read_argument(table_name)?
+    let columns = read_column_names(columns_json)?
+    let .Some(stream_format) = bloodpbi.export.StreamFormat.from_name(read_argument(format)?) else { fail .BadArgument }
+
+    let model = locate_model(name, kind_hint, input)?
+    let stream = try {
+        let bytes = view_model(model, input)
+        bloodpbi.export.TableStream.open_at(bytes.len(), table, columns, stream_format, batch_rows, { at, count =>
+            bytes[at..at + count].to_vec()
+        })?
+    } catch {
+        bloodpbi.vertipaq.Error { kind, .. } => fail table_failure(kind),
+        bloodpbi.abf.Error { .. } | bloodpbi.xpress9.Error { .. } => fail .Decode,
+        _ => fail .Export,
+    }
+    TableSession { stream, input_bytes: input.len(), model }
+}
+
+priv fn table_failure(kind: bloodpbi.vertipaq.Error.Kind) -> Failure {
+    match kind {
+        .MissingTable => .UnknownTable,
+        .MissingColumn => .UnknownColumn,
+        _ => .Decode,
+    }
+}
+
+/// Reads a JSON list of at least one column name. Empty input names no column.
+priv fn read_column_names(columns_json: [u8]) -> Vec<str> fails { Failure } {
+    if columns_json.is_empty() { return [] }
+
+    let text = read_argument(columns_json)?
+    let names = std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail .BadArgument }
+    if names.is_empty() { fail .BadArgument }
+    names
+}
+
+/// Finds the DataModel of an input without reading its rows. An input that decodes but stores none
+/// has no model to stream.
+priv fn locate_model(name: [u8], kind_hint: [u8], input: [u8]) -> ModelPlace fails { Failure } {
+    let hint = read_argument(kind_hint)?
+    let path = bloodpbi.model.to_ascii_lower(read_argument(name)?)
+    let kind = bloodpbi.model.ArtifactKind.from_name(hint)
+    if kind.is_none() && !hint.is_empty() && hint != FILES_JSON_HINT { fail .BadArgument }
+
+    let can_be_model = hint.is_empty() || kind is .Some(.Abf)
+    if can_be_model && bloodpbi.abf.detect_compression(input).is_some() { return ModelPlace { offset: 0, size: input.len() } }
+
+    let is_named_archive = path.ends_with(".pbix") || path.ends_with(".pbit")
+    let is_archive = input.starts_with(b"PK\x03\x04") || input.starts_with(b"PK\x05\x06") || is_named_archive
+    if kind is .Some(.Pbix) || kind is .Some(.Pbit) || hint.is_empty() && is_archive {
+        if locate_archived_model(input)? is .Some(model) { return model }
+    }
+
+    let _ = decode_input(name, kind_hint, input)?
+    fail .NoModel
+}
+
+/// Finds the DataModel of an archive. One that is stored compressed is unpacked here, once.
+priv fn locate_archived_model(input: [u8]) -> Option<ModelPlace> fails { Failure } {
+    try {
+        let archive = bloodpbi.frontend.open_archive_at(input.len(), { at, count => input[at..at + count].to_vec() })?
+        let .Some(part) = archive.data_model else { return .None }
+        if part.method is .Stored { return .Some(ModelPlace { offset: part.offset, size: part.view_stored(input)?.len() }) }
+
+        let bytes = part.unpack_at({ at, count => input[at..at + count].to_vec() })?
+        .Some(ModelPlace { offset: 0, size: bytes.len(), owned_bytes: .Some(bytes) })
+    } catch {
+        _ => fail .Decode
+    }
+}
+
+priv fn view_model(model: ModelPlace, input: [u8]) -> [u8] from { model, input } {
+    if model.owned_bytes is .Some(bytes) { return bytes }
+    input[model.offset..model.offset + model.size]
+}
+
+priv fn encode_schema(schema: arrow.Schema) -> Vec<u8> fails { Failure } {
+    bloodpbi.export.encode_batch_ipc_stream(schema, .None) catch { _ => fail .Export }
+}
+
+/// What a session gives for one buffer.
+priv enum NextChunk {
+    /// The next chunk, which fits
+    Ready(Vec<u8>)
+    /// A failure code or a resize result
+    Refused(i64)
+}
+
+/// Takes the next chunk when it fits a number of bytes, and keeps it in the session when it does not.
+priv fn take_next(mut session: TableSession, input: [u8], room: u64) -> NextChunk {
+    if input.len() != session.input_bytes { return .Refused(failure_code(.BadArgument)) }
+
+    if session.pending.is_none() {
+        let encoded = encode_next(mut session.stream, view_model(session.model, input)) catch {
+            failure => return .Refused(failure_code(failure))
+        }
+        session.pending = .Some(encoded)
+    }
+    let needed: u64 = if session.pending is .Some(chunk) { chunk.len() } else { 0 }
+    if needed > room { return .Refused(resize_result(needed)) }
+    .Ready(session.pending.take() ?? [])
+}
+
+priv fn encode_next(mut stream: bloodpbi.export.TableStream, model: [u8]) -> Vec<u8> fails { Failure } {
+    stream.next_chunk({ at, count => model[at..at + count].to_vec() }) catch {
+        bloodpbi.vertipaq.Error { .. } | bloodpbi.abf.Error { .. } | bloodpbi.xpress9.Error { .. } => fail .Decode,
+        _ => fail .Export,
+    }
+}

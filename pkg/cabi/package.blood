@@ -1,0 +1,25 @@
+/// C ABI and WebAssembly exports. Pure Blood (caps: []) behind the bloodpbi_* symbols.
+Package {
+    name: "bloodpbi.cabi"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["bloodpbi_*", "bpbi_arrow_cb_*"]
+        common: Link { c_sources: ["src/arrow_c_abi.c"] }
+    }
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "bloodpbi.frontend" }
+        Dep { name: "bloodpbi.audit" }
+        Dep { name: "bloodpbi.export" }
+        Dep { name: "bloodpbi.tmdl" }
+        Dep { name: "bloodpbi.xpress9" }
+        Dep { name: "bloodpbi.abf" }
+        Dep { name: "bloodpbi.vertipaq" }
+        Dep { name: "arrow", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "bloodpbi.testfixtures" }
+    ]
+}

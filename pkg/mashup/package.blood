@@ -1,0 +1,11 @@
+/// DataMashup decoder for the [MS-QDEFF] format. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.mashup"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

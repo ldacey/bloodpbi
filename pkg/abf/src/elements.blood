@@ -1,0 +1,80 @@
+/// A flat list of the elements in the small XML manifests of a backup.
+namespace bloodpbi.abf
+
+const MAX_XML_DEPTH: u64 = 64
+
+/// One element in closing order. The root has depth 1, and the text is that of a leaf element.
+@derive(Eq, Show)
+pub struct Element {
+    pub depth: u64
+    pub name: str
+    pub text: str
+}
+
+/// Reads every element of a UTF-8 or UTF-16LE document. Names drop their namespace prefix, and the
+/// offset at is where the document starts.
+pub fn read_elements(document: [u8], at: u64) -> Vec<Element> fails { Error } {
+    let decoded = bloodpbi.model.decode_text_auto(document) catch {
+        bloodpbi.model.DecodeError { at: offset, .. } => fail Error { kind: .BadText, at: at + offset }
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(decoded)
+    scanner.finish()
+
+    let elements: Vec<Element> = []
+    let open_names: Vec<str> = []
+    let text = ""
+    let has_root = false
+    while true {
+        let step = scanner.next() catch { _ => fail Error { kind: .BadXml, at } }
+        let .Token { token } = step else { break }
+        let buffer = scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if open_names.is_empty() && has_root || open_names.len() >= MAX_XML_DEPTH { fail Error { kind: .BadXml, at } }
+                has_root = true
+                text = ""
+                let name = xml.decode(token.local(buffer))
+                if token.kind is .EmptyTag {
+                    elements.push(Element { depth: open_names.len() + 1, name, text: "" })
+                } else {
+                    open_names.push(name)
+                }
+            }
+            .EndTag => {
+                let depth = open_names.len()
+                let name = open_names.pop() catch { NotFound {} => fail Error { kind: .BadXml, at } }
+                if name != xml.decode(token.local(buffer)) { fail Error { kind: .BadXml, at } }
+                elements.push(Element { depth, name, text })
+                text = ""
+            }
+            .Text => { text.push(xml.decode(token.content(buffer))) }
+            .Cdata => { text.push(std.text.from_utf8_lossy(token.content(buffer))) }
+            .Comment | .Pi | .Declaration => {}
+        }
+    }
+    if !has_root || !open_names.is_empty() { fail Error { kind: .BadXml, at } }
+    elements
+}
+
+/// The text of the first element with this name, or None when the document has no such element.
+pub fn find_element_text(elements: Vec<Element>, name: str) -> Option<str> {
+    let index = elements.find_index({ element => element.name == name })?
+    .Some(elements[index].text.clone())
+}
+
+priv fn number_field(elements: Vec<Element>, name: str) -> u64 fails { Error } {
+    let .Some(text) = find_element_text(elements, name) else { fail Error { kind: .MissingField, at: HEADER_OFFSET } }
+    parse_number(text, HEADER_OFFSET)?
+}
+
+priv fn flag_field(elements: Vec<Element>, name: str) -> bool {
+    let text = find_element_text(elements, name) ?? ""
+    bloodpbi.model.eq_ignore_ascii_case(text.trim(), "true")
+}
+
+priv fn parse_number(text: str, at: u64) -> u64 fails { Error } {
+    std.num.parse_u64(text.trim()) catch {
+        std.Malformed { .. } | std.Overflow {} => fail Error { kind: .BadNumber, at }
+    }
+}

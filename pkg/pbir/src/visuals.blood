@@ -1,0 +1,91 @@
+/// Reads the parts of visuals, pages and reports that both report formats share.
+namespace bloodpbi.pbir
+
+/// The type name given to a visual that groups other visuals.
+priv const GROUP_TYPE: str = "group"
+
+/// Adds the fields of a filter list.
+priv fn add_filters(
+    mut list: RefList,
+    filters: Option<std.json.DocNode>,
+    path: str,
+    origin: bloodpbi.model.RefOrigin,
+) fails { Error } {
+    let .Some(node) = filters else { return }
+    if !node.is_array() { fail Error { kind: .WrongType, path: path.clone() } }
+    let names = new_query_names()
+    add_node(mut list, .Some(node), mut names, origin, "")
+}
+
+/// The text of the first title entry that holds a literal, or an empty string.
+priv fn read_title(container_objects: Option<std.json.DocNode>) -> str {
+    let .Some(objects) = container_objects else { return "" }
+    let .Some(titles) = property(objects, "title") else { return "" }
+    let entries = titles.elems()
+    while entries.next(titles) is .Some(entry) {
+        if property(entry, "properties") is .Some(properties)
+            && property(properties, "text") is .Some(text)
+            && property(text, "expr") is .Some(expression)
+            && property(expression, "Literal") is .Some(literal) {
+            let value = loose_text(literal, "Value")
+            if !value.is_empty() { return unquote_literal(value) }
+        }
+    }
+    ""
+}
+
+/// The text of a query literal without its single quotes.
+priv fn unquote_literal(value: str) -> str {
+    if value.len() < 2 || !value.starts_with("'") || !value.ends_with("'") { return value.clone() }
+    let inner = value[1..value.len() - 1].clone()
+    inner.replace("''", "'")
+}
+
+/// Sets the position and size of a visual from a node with x, y, width and height.
+priv fn place_visual(node: std.json.DocNode, path: str, mut visual: bloodpbi.model.Visual) fails { Error } {
+    visual.x = f64_or(node, "x", 0.0, path)?
+    visual.y = f64_or(node, "y", 0.0, path)?
+    visual.width = f64_or(node, "width", 0.0, path)?
+    visual.height = f64_or(node, "height", 0.0, path)?
+}
+
+/// Whether page settings hide the page from readers.
+priv fn is_hidden_page(settings: std.json.DocNode) -> bool {
+    let .Some(visibility) = property(settings, "visibility") else { return false }
+    visibility.as_u64() == .Some(1) || visibility.as_str() == .Some("HiddenInViewMode")
+}
+
+/// The custom visuals a report names or packages, in order and without repeats.
+priv fn read_custom_visuals(root: std.json.DocNode, path: str) -> Vec<str> fails { Error } {
+    let visuals: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    if array_of(root, "publicCustomVisuals", path)? is .Some(names) {
+        let entries = names.elems()
+        while entries.next(names) is .Some(entry) {
+            let .Some(name) = entry.as_str() else { fail property_error(.WrongType, "publicCustomVisuals", path) }
+            if seen.insert(name.clone()) { visuals.push(name) }
+        }
+    }
+    if array_of(root, "organizationCustomVisuals", path)? is .Some(packages) {
+        let entries = packages.elems()
+        while entries.next(packages) is .Some(entry) {
+            let name = loose_text(entry, "name")
+            if !name.is_empty() && seen.insert(name.clone()) { visuals.push(name) }
+        }
+    }
+    if array_of(root, "resourcePackages", path)? is .Some(packages) {
+        let entries = packages.elems()
+        while entries.next(packages) is .Some(entry) {
+            let package = property(entry, "resourcePackage") ?? entry
+            let name = loose_text(package, "name")
+            if is_visual_package(package) && !name.is_empty() && seen.insert(name.clone()) { visuals.push(name) }
+        }
+    }
+    visuals
+}
+
+/// Whether a resource package holds a custom visual. Older files store the type as the number 0.
+priv fn is_visual_package(package: std.json.DocNode) -> bool {
+    let .Some(kind) = property(package, "type") else { return false }
+    kind.as_u64() == .Some(0) || kind.as_str() == .Some("CustomVisual")
+}

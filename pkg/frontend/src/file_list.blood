@@ -1,0 +1,48 @@
+/// Reads the JSON form of a list of files, for callers that pass a folder in one buffer.
+namespace bloodpbi.frontend
+
+/// Reads an array of objects that each hold a path and either text or base64 content.
+pub fn decode_virtual_files_json(json_bytes: [u8]) -> Vec<bloodpbi.model.VirtualFile> fails { Error } {
+    let document = std.json.Doc.parse_bytes(json_bytes) catch {
+        std.json.Bad { at, .. } => fail .FileList { fault: .InvalidJson, path: "", at }
+    }
+    let root = document.root()
+    if !root.is_array() { fail .FileList { fault: .WrongType, path: "", at: 0 } }
+
+    let files: Vec<bloodpbi.model.VirtualFile> = []
+    let items = root.elems()
+    while items.next(root) is .Some(item) {
+        files.push(read_listed_file(item, "[${files.len()}]")?)
+    }
+    files
+}
+
+priv fn read_listed_file(item: std.json.DocNode, at_path: str) -> bloodpbi.model.VirtualFile fails { Error } {
+    if !item.is_object() { fail list_error(.WrongType, at_path) }
+    let .Some(path) = listed_text(item, "path", at_path)? else { fail list_error(.MissingPath, at_path) }
+    if path.is_empty() { fail list_error(.MissingPath, at_path) }
+
+    let text = listed_text(item, "text", at_path)?
+    let encoded = listed_text(item, "base64", at_path)?
+    if text is .Some(content) && encoded.is_none() {
+        return bloodpbi.model.VirtualFile { path, bytes: std.bytes.of_str(content) }
+    }
+    if encoded is .Some(content) && text.is_none() {
+        let bytes = std.enc.base64_decode_vec(content, .Standard) catch {
+            std.Malformed { at } => fail .FileList { fault: .InvalidBase64, path: "${at_path}.base64", at }
+        }
+        return bloodpbi.model.VirtualFile { path, bytes }
+    }
+    fail list_error(.MissingContent, at_path)
+}
+
+/// The text of a property, or None when it is absent.
+priv fn listed_text(item: std.json.DocNode, key: str, at_path: str) -> Option<str> fails { Error } {
+    let .Some(node) = item.get(key) else { return .None }
+    let .Some(text) = node.as_str() else { fail list_error(.WrongType, "$at_path.$key") }
+    .Some(text)
+}
+
+priv fn list_error(fault: Error.FileListFault, path: str) -> Error {
+    .FileList { fault, path: path.clone(), at: 0 }
+}

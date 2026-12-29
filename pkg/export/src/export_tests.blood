@@ -1,0 +1,266 @@
+/// Tests that Arrow and Parquet bytes read back as the catalog values that went in.
+namespace bloodpbi.export
+
+/// Why a round trip could not be read back.
+@derive(Eq, Show)
+priv enum RoundTripError {
+    Export { cause: Error }
+    Arrow { cause: arrow.Error }
+    Parquet { cause: parquet.Error }
+}
+
+priv fn check_arrow_values(array: arrow.Array, values: ColumnValues) fails { arrow.Error } {
+    match values {
+        .Text(texts) => {
+            let arrow.Array.Binary(read) = array else { fail .TypeMismatch }
+            for row in 0..texts.len() { assert read.get_str(row)? == .Some(texts[row].clone()) }
+        }
+        .Integer(integers) => {
+            let arrow.Array.Primitive(read) = array else { fail .TypeMismatch }
+            for row in 0..integers.len() { assert read.i64_at(row) == integers[row] }
+        }
+        .Real(reals) => {
+            let arrow.Array.Primitive(read) = array else { fail .TypeMismatch }
+            for row in 0..reals.len() { assert read.f64_at(row).to_bits() == reals[row].to_bits() }
+        }
+        .Flag(flags) => {
+            let arrow.Array.Boolean(read) = array else { fail .TypeMismatch }
+            for row in 0..flags.len() { assert read.value(row) == flags[row] }
+        }
+    }
+}
+
+priv fn check_arrow_stream(bytes: [u8], table: CatalogTable) fails { arrow.Error } {
+    let (schema, batches) = arrow.read_stream(bytes)?
+    assert schema.fields.len() == table.columns.len()
+    assert batches.len() == 1
+    assert batches[0].num_rows() == table.row_count
+    for position in 0..table.columns.len() {
+        assert schema.fields[position].name == table.columns[position].name
+        assert !schema.fields[position].nullable
+        check_arrow_values(batches[0].column(position), table.columns[position].values)?
+    }
+}
+
+/// Checks the footer, then the count, minimum and maximum the reader finds in the data pages. The
+/// reader does not decode BOOLEAN pages, so those are compared bit by bit.
+priv fn check_parquet_file(bytes: [u8], table: CatalogTable) fails { parquet.Error } {
+    let metadata = parquet.read_metadata_slice(bytes)?
+    assert metadata.num_rows == table.row_count.to_i64()
+    assert metadata.leaves.len() == table.columns.len()
+    assert metadata.row_groups.len() == if table.row_count == 0 { 0 } else { 1 }
+    for position in 0..table.columns.len() {
+        let leaf = metadata.leaves[position]
+        assert leaf.name == table.columns[position].name
+        assert leaf.repetition == .Required
+        match table.columns[position].values {
+            .Text(texts) => {
+                assert leaf.phys_type == .ByteArray
+                let stats = parquet.stats_column_slice(bytes, metadata, position)?
+                assert stats.count == texts.len()
+                assert stats.nulls == 0
+                let sorted = texts.clone()
+                sorted.sort()
+                if !sorted.is_empty() {
+                    assert stats.min_bytes == std.bytes.of_str(sorted[0])
+                    assert stats.max_bytes == std.bytes.of_str(sorted[sorted.len() - 1])
+                }
+            }
+            .Integer(integers) => {
+                assert leaf.phys_type == .Int64
+                let stats = parquet.stats_column_slice(bytes, metadata, position)?
+                assert stats.count == integers.len()
+                let sorted = integers.clone()
+                sorted.sort()
+                if !sorted.is_empty() {
+                    assert stats.min_int == sorted[0]
+                    assert stats.max_int == sorted[sorted.len() - 1]
+                }
+                let sum: i64 = 0
+                for value in integers { sum += value }
+                assert parquet.sum_column_slice(bytes, metadata, position)?.sum.lo == sum.to_u64()
+            }
+            .Real(reals) => {
+                assert leaf.phys_type == .Double
+                let stats = parquet.stats_column_slice(bytes, metadata, position)?
+                assert stats.count == reals.len()
+                if !reals.is_empty() {
+                    assert reals.contains(stats.min_float)
+                    assert reals.all({ value => value >= stats.min_float && value <= stats.max_float })
+                    assert reals.contains(stats.max_float)
+                }
+            }
+            .Flag(flags) => {
+                assert leaf.phys_type == .Boolean
+                if !flags.is_empty() { check_flag_page(bytes, metadata, position, flags) }
+            }
+        }
+    }
+}
+
+/// Decodes the compressed DATA_PAGE_V2 boolean payload and compares every flag bit.
+priv fn check_flag_page(bytes: [u8], metadata: parquet.FileMetaData, position: u64, flags: Vec<bool>) {
+    let .Some(chunk) = metadata.row_groups[0].columns[position].meta_data else { return assert false }
+    assert metadata.version == 2
+    assert chunk.codec == .Zstd
+    let start = chunk.data_page_offset.to_u64()
+    let end = start + chunk.total_compressed_size.to_u64()
+    let page = bytes[start..end]
+    let header_end = find_v2_header_end(page)
+    let raw = std.compress.zstd.decompress(page[header_end..page.len()], 1_048_576) catch {
+        _ => return assert false
+    }
+    assert raw.len() == (flags.len() + 7) / 8
+    for row in 0..flags.len() { assert ((raw[row / 8] >> (row % 8).to_u8()) & 1 == 1) == flags[row] }
+}
+
+/// Scans past a DATA_PAGE_V2 PageHeader (outer struct + nested DataPageHeaderV2 struct).
+priv fn find_v2_header_end(page: [u8]) -> u64 {
+    let pos: u64 = 0
+    let stops: u64 = 0
+    while pos < page.len() && stops < 2 {
+        let byte = page[pos]
+        pos += 1
+        if byte == 0 {
+            stops += 1
+            continue
+        }
+        let wire = byte & 0x0F
+        if wire == THRIFT_I32 || wire == THRIFT_I64 {
+            while pos < page.len() && (page[pos] & 0x80) != 0 { pos += 1 }
+            if pos < page.len() { pos += 1 }
+        }
+    }
+    pos
+}
+
+priv fn check_round_trip(artifact: bloodpbi.model.Artifact, table_name: str) fails { RoundTripError } {
+    let report = bloodpbi.audit.run(artifact)
+    let table = build_catalog_table(artifact, report, table_name) catch { cause => fail .Export { cause } }
+    let stream = export_table_ipc(artifact, report, table_name) catch { cause => fail .Export { cause } }
+    check_arrow_stream(stream, table) catch { cause => fail .Arrow { cause } }
+    let file = export_table_parquet(artifact, report, table_name) catch { cause => fail .Export { cause } }
+    check_parquet_file(file, table) catch { cause => fail .Parquet { cause } }
+}
+
+priv fn row_count_of(table_name: str) -> u64 fails { Error } {
+    let artifact = full_artifact()
+    build_catalog_table(artifact, bloodpbi.audit.run(artifact), table_name)?.row_count
+}
+
+test "every catalog table reads back from Arrow and Parquet" {
+    for table_name in CATALOG_TABLE_NAMES { check_round_trip(full_artifact(), table_name)? }
+}
+
+test "every catalog table keeps its columns when the artifact is empty" {
+    for table_name in CATALOG_TABLE_NAMES { check_round_trip(bloodpbi.model.Artifact { kind: .Pbix }, table_name)? }
+}
+
+test "catalog tables hold one row for each object" {
+    assert row_count_of("tables")? == 2
+    assert row_count_of("columns")? == 4
+    assert row_count_of("measures")? == 1
+    assert row_count_of("relationships")? == 1
+    assert row_count_of("partitions")? == 2
+    assert row_count_of("roles")? == 2
+    assert row_count_of("mashup_queries")? == 1
+    assert row_count_of("visuals")? == 2
+    assert row_count_of("field_refs")? == 3
+    assert row_count_of("storage_footprints")? == 3
+    assert row_count_of("audit_findings")? > 0
+    assert row_count_of("expressions")? == 8
+}
+
+test "stored bytes add up to the size of the model" {
+    let artifact = full_artifact()
+    let table = build_catalog_table(artifact, bloodpbi.audit.run(artifact), "storage_footprints")?
+    let total = table.columns[table.columns.len() - 1]
+    assert total.name == "total_bytes"
+    assert total.values == .Integer([12, 120, 430])
+    assert full_storage().total_bytes() == 562
+}
+
+test "an unknown table name is refused" {
+    let artifact = full_artifact()
+    let report = bloodpbi.audit.run(artifact)
+    assert (try export_table_ipc(artifact, report, "Tables")).err() == .Some(.UnknownTable { name: "Tables" })
+    assert (try export_table_parquet(artifact, report, "")).err() == .Some(.UnknownTable { name: "" })
+}
+
+test "a column larger than one page is split and read back whole" {
+    let texts: Vec<str> = []
+    let numbers: Vec<i64> = []
+    let flags: Vec<bool> = []
+    let filler = "x".repeat(1_000)
+    for row in 0u64..3_001 {
+        texts.push("$row-$filler")
+        numbers.push(row.to_i64() - 1_500)
+        flags.push(row % 3 == 0)
+    }
+    let table = CatalogTable {
+        row_count: 3_001
+        columns: [
+            CatalogColumn { name: "text", values: .Text(texts) },
+            CatalogColumn { name: "number", values: .Integer(numbers) },
+            CatalogColumn { name: "flag", values: .Flag(flags) },
+        ]
+    }
+    let file = encode_parquet(table) catch { cause => fail RoundTripError.Export { cause } }
+    check_parquet_file(file, table) catch { cause => fail RoundTripError.Parquet { cause } }
+
+    let body = std.bytes.Bytes.new()
+    let tracker = StatTracker {}
+    let first_end = push_page_values(mut body, table.columns[0].values, 0, table.row_count, mut tracker) catch {
+        cause => fail RoundTripError.Export { cause }
+    }
+    assert first_end < table.row_count
+    assert body.len() >= PAGE_TARGET_BYTES
+}
+
+test "extreme numbers survive and oversized counts stop at the signed maximum" {
+    let sizes: Vec<u64> = [0, std.u64.MAX]
+    let counts = count_column("count", sizes, { value => value })
+    assert counts.values == .Integer([0, std.i64.MAX])
+
+    let table = CatalogTable {
+        row_count: 2
+        columns: [
+            CatalogColumn { name: "integer", values: .Integer([std.i64.MIN, -1]) },
+            CatalogColumn { name: "real", values: .Real([-0.5, 1.7976931348623157e308]) },
+            CatalogColumn { name: "text", values: .Text(["", "Größe \u{1F600}"]) },
+        ]
+    }
+    let file = encode_parquet(table) catch { cause => fail RoundTripError.Export { cause } }
+    let metadata = parquet.read_metadata_slice(file) catch { cause => fail RoundTripError.Parquet { cause } }
+    let integers = parquet.stats_column_slice(file, metadata, 0) catch { cause => fail RoundTripError.Parquet { cause } }
+    assert integers.min_int == std.i64.MIN
+    assert integers.max_int == -1
+    let stream = encode_arrow_stream(table) catch { cause => fail RoundTripError.Arrow { cause } }
+    check_arrow_stream(stream, table) catch { cause => fail RoundTripError.Arrow { cause } }
+}
+
+test "a text too long for its length prefix is refused" {
+    let limit = std.i32.MAX.to_u64()
+    assert (try text_length_prefix(limit)).ok() == .Some(2_147_483_647)
+    assert (try text_length_prefix(limit + 1)).err() == .Some(.SizeLimit)
+    assert (try text_length_prefix(std.u32.MAX.to_u64() + 5)).err() == .Some(.SizeLimit)
+}
+
+test "the expressions table carries the mode of each expression" {
+    let artifact = full_artifact()
+    let table = build_catalog_table(artifact, bloodpbi.audit.run(artifact), "expressions")?
+    let position = table.columns.find_index { column => column.name == "mode" }
+    let modes = [expression.mode.clone() for expression in bloodpbi.audit.extract_expressions(artifact)]
+    assert modes.contains("stmt") && modes.contains("expr")
+    assert table.columns[position ?? 0].values == .Text(modes)
+}
+
+test "a page header is a Thrift compact struct" {
+    let v2 = encode_data_page_v2_header(10, 2, ENCODING_RLE_DICTIONARY, 4, 150, 90, true)
+    assert v2.view_of().starts_with(b"\x15\x06")
+    let dict = encode_dictionary_page_header(5, 40, 25)
+    assert dict.view_of().starts_with(b"\x15\x04")
+    assert zigzag(-1) == 1
+    assert zigzag(std.i64.MAX) == std.u64.MAX - 1
+    assert zigzag(std.i64.MIN) == std.u64.MAX
+}

@@ -1,0 +1,134 @@
+/// Decodes the QueryGroups metadata entry.
+namespace bloodpbi.mashup
+
+/// The deepest group nesting that a group path spells out.
+priv const MAX_GROUP_DEPTH: u64 = 64
+
+/// The longest group path in bytes. A longer path is left out, so its queries keep the group GUID.
+priv const MAX_GROUP_PATH_BYTES: u64 = 4096
+
+/// One way a client writes the group array.
+@derive(Copy)
+priv struct GroupLayout {
+    has_text_ids: bool
+    order_bytes: u64
+}
+
+priv const GROUP_LAYOUTS: [GroupLayout; 4] = [
+    GroupLayout { has_text_ids: false, order_bytes: 4 },
+    GroupLayout { has_text_ids: false, order_bytes: 8 },
+    GroupLayout { has_text_ids: true, order_bytes: 4 },
+    GroupLayout { has_text_ids: true, order_bytes: 8 },
+]
+
+/// One folder in a Power Query group hierarchy.
+@derive(Eq, Show)
+pub struct QueryGroup {
+    pub id: str
+    pub name: str
+    pub parent_id: str = ""
+}
+
+/// The path of every query group by lowercase GUID, with a backslash between nested groups. The map
+/// is empty when the entry does not match a known layout.
+priv fn decode_query_groups(encoded: str) -> std.BTreeMap<str, str> {
+    let paths = std.BTreeMap.new<str, str>()
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) catch {
+        std.Malformed { .. } => return paths
+    }
+    for layout in GROUP_LAYOUTS {
+        if (try read_groups(bytes, layout)).ok() is .Some(groups) {
+            return group_paths(groups)
+        }
+    }
+    paths
+}
+
+priv fn read_groups(bytes: [u8], layout: GroupLayout) -> Vec<QueryGroup> fails { Error } {
+    let at: u64 = 0
+    let count = take_u32(bytes, mut at, .Metadata)?
+    let groups: Vec<QueryGroup> = []
+    for _ in 0..count {
+        let _ = take_u32(bytes, mut at, .Metadata)?
+        let id = take_group_id(bytes, mut at, layout)?
+        let name = take_prefixed_text(bytes, mut at)?
+        let _ = take_prefixed_text(bytes, mut at)?
+        let has_parent = take_bytes(bytes, mut at, 1)?[0]
+        if has_parent > 1 { fail Error { kind: .InvalidValue, part: .Metadata, at } }
+        let parent_id = if has_parent == 1 { take_group_id(bytes, mut at, layout)? } else { "" }
+        let _ = take_bytes(bytes, mut at, layout.order_bytes)?
+        groups.push(QueryGroup { id, name, parent_id })
+    }
+    if at != bytes.len() { fail Error { kind: .TrailingData, part: .Metadata, at } }
+    groups
+}
+
+/// The path of every query group by lowercase identifier, with a backslash between nested groups.
+pub fn group_paths(groups: [QueryGroup]) -> std.BTreeMap<str, str> {
+    let indexes = std.BTreeMap.new<str, u64>()
+    for index in 0..groups.len() {
+        indexes.insert(bloodpbi.model.to_ascii_lower(groups[index].id), index)
+    }
+
+    let paths = std.BTreeMap.new<str, str>()
+    for group in groups {
+        let key = bloodpbi.model.to_ascii_lower(group.id)
+        let path = group.name.clone()
+        let parent_id = bloodpbi.model.to_ascii_lower(group.parent_id)
+        for _ in 0..MAX_GROUP_DEPTH {
+            if parent_id.is_empty() { break }
+            let .Some(index) = indexes.get_cloned(parent_id) else { break }
+            if path.len() + groups[index].name.len() >= MAX_GROUP_PATH_BYTES { break }
+            path = "${groups[index].name}\\$path"
+            parent_id = bloodpbi.model.to_ascii_lower(groups[index].parent_id)
+        }
+        if !key.is_empty() && path.len() <= MAX_GROUP_PATH_BYTES { paths.insert(key, path) }
+    }
+    paths
+}
+
+priv fn take_group_id(bytes: [u8], mut at: u64, layout: GroupLayout) -> str fails { Error } {
+    if layout.has_text_ids {
+        let id = take_prefixed_text(bytes, mut at)?
+        if id.len() != 36 { fail Error { kind: .InvalidValue, part: .Metadata, at } }
+        return bloodpbi.model.to_ascii_lower(id)
+    }
+    guid_text(take_bytes(bytes, mut at, 16)?)
+}
+
+/// The lowercase text of a GUID whose first three fields are little-endian.
+priv fn guid_text(bytes: [u8]) -> str {
+    let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    let text = ""
+    for position in 0..order.len() {
+        if position == 4 || position == 6 || position == 8 || position == 10 { text.push("-") }
+        text.push_hex_u64(bytes[order[position]].to_u64(), 2)
+    }
+    text
+}
+
+/// Reads UTF-8 text that follows its length, which is stored seven bits to a byte.
+priv fn take_prefixed_text(bytes: [u8], mut at: u64) -> str fails { Error } {
+    let length: u64 = 0
+    let shift: u64 = 0
+    while true {
+        if shift > 28 { fail Error { kind: .InvalidValue, part: .Metadata, at } }
+        let byte = take_bytes(bytes, mut at, 1)?[0]
+        length |= (byte & 127).to_u64() << shift
+        shift += 7
+        if byte < 128 { break }
+    }
+    let start = at
+    let encoded = take_bytes(bytes, mut at, length)?
+    std.text.from_utf8_slice(encoded) catch {
+        std.Malformed { .. } => fail Error { kind: .InvalidText, part: .Metadata, at: start }
+    }
+}
+
+priv fn take_bytes(bytes: [u8], mut at: u64, count: u64) -> [u8] from { bytes } fails { Error } {
+    if count > bytes.len() - at { fail Error { kind: .Truncated, part: .Metadata, at } }
+
+    let start = at
+    at += count
+    bytes[start..at]
+}

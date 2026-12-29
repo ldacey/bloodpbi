@@ -1,0 +1,41 @@
+/// Writes record batches as Arrow IPC streams, one message at a time.
+namespace bloodpbi.export
+
+/// The bytes that end an Arrow IPC stream: a continuation marker and a length of zero.
+priv const IPC_END_OF_STREAM: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
+
+/// Encodes the message that starts an Arrow IPC stream.
+pub fn encode_ipc_schema(schema: arrow.Schema) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut out, schema, arrow.IpcWriteOptions {}) catch { cause => fail .Arrow { cause } }
+    out.into_vec()
+}
+
+/// Encodes the message of one record batch. A stream holds any number of them after its schema.
+pub fn encode_ipc_batch(batch: arrow.RecordBatch) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let scratch = arrow.IpcCompressScratch.new()
+    let _ = arrow.write_record_batch_message(mut out, batch, arrow.IpcWriteOptions {}, mut scratch) catch {
+        cause => fail .Arrow { cause }
+    }
+    out.into_vec()
+}
+
+/// The marker that ends an Arrow IPC stream.
+pub fn encode_ipc_end() -> Vec<u8> {
+    IPC_END_OF_STREAM.to_vec()
+}
+
+/// Encodes a whole Arrow IPC stream with one record batch, or with none.
+pub fn encode_batch_ipc_stream(
+    schema: arrow.Schema,
+    batch: Option<arrow.RecordBatch>,
+) -> Vec<u8> fails { Error } {
+    let stream = encode_ipc_schema(schema)?
+    if batch is .Some(rows) {
+        if rows.schema() != schema { fail .SchemaMismatch }
+        stream.push_bytes(encode_ipc_batch(rows)?)
+    }
+    stream.push_bytes(IPC_END_OF_STREAM)
+    stream
+}

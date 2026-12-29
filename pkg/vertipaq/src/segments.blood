@@ -1,0 +1,137 @@
+/// Reads the .idfmeta files that describe the segments of one column partition.
+namespace bloodpbi.vertipaq
+
+const HYBRID_RUN_LENGTH_CLASS: u64 = 0xABA5A
+/// A bit-packing class is this number plus its bit width.
+const PACKED_CLASS_BASE: u64 = 0xABA36
+/// The packed rows count up by one from the base data ID, so the segment stores no words for them.
+const SEQUENCE_CLASS: u64 = 0xABA5B
+const RUN_LENGTH_FIELD_BYTES: u64 = 25
+
+/// One segment of a column partition: how it stores its rows and which data IDs they hold.
+@derive(Eq, Show)
+pub struct Segment {
+    pub row_count: u64
+    /// The rows that are bit-packed. The other rows are stored as runs of one data ID.
+    pub packed_row_count: u64 = 0
+    /// The bits of one packed data ID, or 0 when the segment packs none or uses an unknown class.
+    pub bit_width: u64 = 0
+    pub compression_class: u64
+    /// The class of the packed rows in a segment that uses hybrid run-length compression.
+    pub packed_class: u64
+    pub distinct_count: u64
+    /// The smallest and largest data ID, not counting the one that stands for NULL.
+    pub min_data_id: u64
+    pub max_data_id: u64
+    pub has_nulls: bool
+}
+
+/// The segments of one column partition taken together.
+@derive(Copy, Eq, Show)
+pub struct SegmentSummary {
+    pub segment_count: u64
+    pub row_count: u64
+    pub distinct_count: u64
+    pub min_data_id: u64
+    pub max_data_id: u64
+}
+
+/// Reads the header and every segment of an .idfmeta file. The distinct count is that of the
+/// segment with the most values, because segments share a dictionary.
+pub fn read_segments(bytes: [u8]) -> SegmentSummary fails { Error } {
+    let segments = list_segments(bytes)?
+    let summary = SegmentSummary { segment_count: segments.len(), row_count: 0, distinct_count: 0, min_data_id: std.u64.MAX, max_data_id: 0 }
+    for segment in segments {
+        summary.row_count = summary.row_count.checked_add(segment.row_count) catch { _ => fail Error { kind: .BadSegments, at: 0 } }
+        summary.distinct_count = std.num.max(summary.distinct_count, segment.distinct_count)
+        summary.min_data_id = std.num.min(summary.min_data_id, segment.min_data_id)
+        summary.max_data_id = std.num.max(summary.max_data_id, segment.max_data_id)
+    }
+    if segments.is_empty() { summary.min_data_id = 0 }
+    summary
+}
+
+/// Reads every segment of an .idfmeta file in row order.
+pub fn list_segments(bytes: [u8]) -> Vec<Segment> fails { Error } {
+    let at: u64 = 0
+    take_tag(bytes, mut at, b"<1:CP\x00")?
+    let segment_count = take_field(bytes, mut at, 8)?
+    let segments: Vec<Segment> = []
+    for _ in 0..segment_count {
+        segments.push(take_segment(bytes, mut at)?)
+    }
+    take_tag(bytes, mut at, b"CP:1>\x00")?
+    segments
+}
+
+priv fn take_segment(bytes: [u8], mut at: u64) -> Segment fails { Error } {
+    take_tag(bytes, mut at, b"<1:CS\x00")?
+    let start = at
+    let row_count = take_field(bytes, mut at, 8)?
+    skip_bytes(bytes, mut at, 8)?
+    let compression_class = take_field(bytes, mut at, 4)?
+    let packed_class = take_field(bytes, mut at, 4)?
+    let is_hybrid = compression_class == HYBRID_RUN_LENGTH_CLASS
+    if is_hybrid { skip_bytes(bytes, mut at, RUN_LENGTH_FIELD_BYTES)? }
+    skip_bytes(bytes, mut at, 4)?
+
+    take_tag(bytes, mut at, b"<1:SS\x00")?
+    let distinct_count = take_field(bytes, mut at, 8)?
+    let min_data_id = take_field(bytes, mut at, 4)?
+    let max_data_id = take_field(bytes, mut at, 4)?
+    skip_bytes(bytes, mut at, 20)?
+    let has_nulls = take_field(bytes, mut at, 1)? != 0
+    skip_bytes(bytes, mut at, 16)?
+    take_tag(bytes, mut at, b"SS:1>\x00")?
+
+    let packed_row_count: u64 = 0
+    if take_field(bytes, mut at, 1)? != 0 {
+        take_tag(bytes, mut at, b"<1:CS\x00")?
+        packed_row_count = take_field(bytes, mut at, 8)?
+        skip_bytes(bytes, mut at, 9)?
+        take_tag(bytes, mut at, b"CS:1>\x00")?
+    }
+    take_tag(bytes, mut at, b"CS:1>\x00")?
+    if packed_row_count > row_count { fail Error { kind: .BadSegments, at: start } }
+
+    Segment {
+        row_count
+        packed_row_count
+        bit_width: packed_bit_width(if is_hybrid { packed_class } else { compression_class })
+        compression_class
+        packed_class
+        distinct_count
+        min_data_id
+        max_data_id
+        has_nulls
+    }
+}
+
+/// The bit width a bit-packing class stands for, or 0 for every other class.
+priv fn packed_bit_width(class: u64) -> u64 {
+    let width = class.saturating_sub(PACKED_CLASS_BASE)
+    match width {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 16 | 21 | 32 => width,
+        _ => 0,
+    }
+}
+
+priv fn take_tag(bytes: [u8], mut at: u64, tag: [u8]) fails { Error } {
+    if !bytes[at..].starts_with(tag) { fail Error { kind: .BadSegments, at } }
+    at += tag.len()
+}
+
+priv fn take_field(bytes: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    let start = at
+    skip_bytes(bytes, mut at, count)?
+    let value: u64 = 0
+    for index in 0..count {
+        value |= bytes[start + index].to_u64() << (index * 8)
+    }
+    value
+}
+
+priv fn skip_bytes(bytes: [u8], mut at: u64, count: u64) fails { Error } {
+    if bytes.len() - at < count { fail Error { kind: .Truncated, at } }
+    at += count
+}

@@ -1,0 +1,13 @@
+/// VertiPaq metadata, storage and table row reader. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.vertipaq"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "bloodpbi.abf" }
+        Dep { name: "bloodpbi.xpress9" }
+        Dep { name: "arrow", source: .Blood }
+    ]
+    test_deps: [Dep { name: "bloodpbi.testfixtures" }]
+}

@@ -1,0 +1,73 @@
+/// The 32-byte header in front of every XPress9 block.
+namespace bloodpbi.xpress9
+
+/// The first four bytes of a block, read as a little-endian u32.
+pub const BLOCK_MAGIC: u32 = 0x4E86_D72A
+
+/// The size of a block header in bytes.
+pub const BLOCK_HEADER_BYTES: u64 = 32
+
+const CHECKED_HEADER_BYTES: u64 = 28
+
+/// The match settings every block of a session shares.
+@derive(Copy, Eq, Show)
+pub struct Profile {
+    pub window_bytes: u64
+    pub recent_distances: u64
+    pub min_match: u64
+    pub min_recent_match: u64
+}
+
+/// One decoded block header. The encoded size counts bits and includes the header.
+@derive(Copy, Eq, Show)
+pub struct BlockHeader {
+    pub original_bytes: u64
+    pub encoded_bits: u64
+    pub table_bits: u64
+    pub profile: Profile
+    pub session: u32
+    pub index: u32
+}
+
+/// The bytes a block takes in the stream, header included.
+pub fn BlockHeader.encoded_bytes(header: BlockHeader) -> u64 {
+    (header.encoded_bits + 7) >> 3
+}
+
+/// Reads and checks the block header at a byte offset.
+pub fn read_block_header(bytes: [u8], at: u64) -> BlockHeader fails { Error } {
+    if at > bytes.len() { fail Error { kind: .Truncated, at } }
+    parse_block_header(bytes[at..], at)?
+}
+
+/// Reads and checks the header in the first bytes of a block that lies at an offset of the stream.
+priv fn parse_block_header(block: [u8], at: u64) -> BlockHeader fails { Error } {
+    if block.len() < BLOCK_HEADER_BYTES { fail Error { kind: .Truncated, at } }
+
+    let words = [std.bytes.load_u32_le(block, index * 4) for index in 0..8]
+    if words[0] != BLOCK_MAGIC { fail Error { kind: .BadMagic, at } }
+    if std.hash.crc32c(block[..CHECKED_HEADER_BYTES]) != words[7] { fail Error { kind: .BadHeaderChecksum, at } }
+
+    let flags = words[3].to_u64()
+    let recent_distances = ((flags >> 16) & 3) * 2
+    if words[4] != 0 || flags >> 20 != 0 || recent_distances > 4 { fail Error { kind: .BadHeader, at } }
+
+    let encoded_bits = words[2].to_u64()
+    let table_bits = flags & 0x1FFF
+    if encoded_bits <= table_bits + BLOCK_HEADER_BYTES * 8 { fail Error { kind: .BadHeader, at } }
+
+    let one: u64 = 1
+    BlockHeader {
+        original_bytes: words[1].to_u64()
+        encoded_bits
+        table_bits
+        profile: Profile {
+            window_bytes: one << (((flags >> 13) & 7) + 16)
+            recent_distances
+            min_match: ((flags >> 18) & 1) + 3
+            min_recent_match: ((flags >> 19) & 1) + 2
+        }
+        session: words[5]
+        index: words[6]
+    }
+}

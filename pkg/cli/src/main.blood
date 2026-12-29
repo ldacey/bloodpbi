@@ -1,0 +1,29 @@
+/// The bloodpbi command line program.
+namespace bloodpbi.cli
+
+priv const STATUS_OK: u8 = 0
+
+/// The exit status of an audit that found errors and was asked to fail on them.
+priv const STATUS_FINDINGS: u8 = 1
+
+/// The exit status for a refused command line, input or output.
+priv const STATUS_REFUSED: u8 = 2
+
+/// Runs the command that the program arguments name.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run(std.os.args())
+}
+
+/// Runs one command line and returns the exit status. Failures are printed to standard error.
+priv fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let command = cli.parse<Command>(arguments) catch { usage => return cli.report(move usage) }
+    run_command(command) catch {
+        std.sys.IoError { kind, path } => report_failure("$path: ${kind.message()}"),
+        error => report_failure(error_message(error)),
+    }
+}
+
+priv fn report_failure(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodpbi: $message")
+    STATUS_REFUSED
+}

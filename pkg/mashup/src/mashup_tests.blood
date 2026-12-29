@@ -1,0 +1,290 @@
+/// Tests for the DataMashup decoder and the M section parser.
+namespace bloodpbi.mashup
+
+priv const PERMISSIONS: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><PermissionList><CanEvaluateFuturePackages>true</CanEvaluateFuturePackages><FirewallEnabled>false</FirewallEnabled><WorkbookGroupType xsi:nil=\"true\" /></PermissionList>"
+
+priv const SECTION: str = "section Section1;\r\n\r\nshared #\"Net Sales\" = let\r\n    Source = 1\r\nin\r\n    Source;\r\n\r\nshared Region = \"EU\";\r\n"
+
+priv fn metadata_xml(groups: str) -> str {
+    let xml = "<LocalPackageMetadataFile><Items>"
+    xml.push("<Item><ItemLocation><ItemType>AllFormulas</ItemType><ItemPath /></ItemLocation>")
+    xml.push("<StableEntries><Entry Type=\"QueryGroups\" Value=\"s$groups\" /></StableEntries></Item>")
+    xml.push("<Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Net%20Sales</ItemPath></ItemLocation>")
+    xml.push("<StableEntries><Entry Type=\"ResultType\" Value=\"sTable\" />")
+    xml.push("<Entry Type=\"QueryGroupID\" Value=\"s03020100-0504-0706-0809-0A0B0C0D0E0F\" />")
+    xml.push("<Entry Type=\"Description\" Value=\"sSales &amp; returns\" />")
+    xml.push("<Entry Type=\"LoadToReportDisabled\" Value=\"l1\" /></StableEntries></Item>")
+    xml.push("<Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Net%20Sales/Source</ItemPath></ItemLocation>")
+    xml.push("<StableEntries><Entry Type=\"ResultType\" Value=\"sNumber\" /></StableEntries></Item>")
+    xml.push("<Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Region</ItemPath></ItemLocation>")
+    xml.push("<StableEntries><Entry Type=\"ResultType\" Value=\"sText\" /></StableEntries></Item>")
+    xml.push("</Items></LocalPackageMetadataFile>")
+    xml
+}
+
+/// Two groups in the binary layout with GUIDs as 16 raw bytes. The first is a child of the second.
+priv fn query_groups() -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(2)
+    bytes.push_u32_le(0)
+    for value in 0..16 {
+        bytes.push_byte(value.to_u8())
+    }
+    bytes.push_byte(5)
+    bytes.push_str("Facts")
+    bytes.push_byte(0)
+    bytes.push_byte(1)
+    for _ in 0..16 {
+        bytes.push_byte(170)
+    }
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(0)
+    for _ in 0..16 {
+        bytes.push_byte(170)
+    }
+    bytes.push_byte(4)
+    bytes.push_str("Load")
+    bytes.push_byte(3)
+    bytes.push_str("all")
+    bytes.push_byte(0)
+    bytes.push_u32_le(1)
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn package_parts(path: str, section: str) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("Config/Package.xml", "<Package />", .Stored)?
+    archive.put(path, section, .Deflated)?
+    archive.to_bytes()
+}
+
+priv fn metadata_stream(xml: str) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0)
+    push_block(mut bytes, xml)
+    push_block(mut bytes, "")
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn push_block(mut bytes: std.bytes.Bytes, content: [u8]) {
+    bytes.push_u32_le(content.len().to_u32())
+    bytes.push_bytes(content)
+}
+
+/// A stream without its permission bindings block.
+priv fn stream_of(parts: [u8], permissions: [u8], metadata: [u8]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0)
+    push_block(mut bytes, parts)
+    push_block(mut bytes, permissions)
+    push_block(mut bytes, metadata)
+    bytes
+}
+
+priv fn sample_stream() -> std.bytes.Bytes fails { zip.Error } {
+    let parts = package_parts("Formulas/Section1.m", SECTION)?
+    let bytes = stream_of(parts, PERMISSIONS, metadata_stream(metadata_xml(query_groups())))
+    push_block(mut bytes, b"\x00")
+    bytes
+}
+
+priv fn decode_failure(bytes: [u8]) -> Option<Error> {
+    (try decode(bytes)).err()
+}
+
+priv fn section_failure(text: str) -> Option<Error> {
+    (try parse_section_m(text)).err()
+}
+
+priv fn kind_of(failure: Option<Error>) -> Option<Error.Kind> {
+    if failure is .Some(error) { .Some(error.kind) } else { .None }
+}
+
+test "decodes every part of a binary stream" {
+    let package = decode(sample_stream()?)?
+    assert package.version == 0
+    assert package.section_document == SECTION
+    assert package.permissions_xml == PERMISSIONS
+    assert package.metadata_xml == metadata_xml(query_groups())
+    assert package.can_evaluate_future_packages
+    assert !package.is_firewall_enabled
+    assert package.queries == [
+        bloodpbi.model.MashupQuery {
+            name: "Net Sales"
+            expression: "let\r\n    Source = 1\r\nin\r\n    Source"
+            description: "Sales & returns"
+            query_group: "Load\\Facts"
+            result_type: "Table"
+            is_load_enabled: false
+        },
+        bloodpbi.model.MashupQuery { name: "Region", expression: "\"EU\"", result_type: "Text" },
+    ]
+}
+
+test "decodes a base64 wrapper in UTF-8 and UTF-16" {
+    let stream = sample_stream()?
+    let encoded = std.enc.base64_str(stream, .Standard)
+    let wrapper = "<?xml version=\"1.0\"?>\n<DataMashup sqmid=\"x\" xmlns=\"http://schemas.microsoft.com/DataMashup\">${encoded[..40]}\r\n${encoded[40..]}</DataMashup>"
+    let expected = decode(stream)?
+    assert decode(wrapper)? == expected
+
+    let wide: Vec<u8> = [255, 254]
+    wide.append_copy(bloodpbi.model.encode_utf16le(wrapper))
+    assert decode(wide)? == expected
+}
+
+test "finds the section document without regard to case" {
+    let parts = package_parts("formulas/SECTION1.M", SECTION)?
+    let package = decode(stream_of(parts, "", ""))?
+    assert package.queries.len() == 2
+    assert package.is_firewall_enabled
+    assert !package.can_evaluate_future_packages
+    assert package.metadata_xml == ""
+}
+
+test "an unknown group layout keeps the group GUID" {
+    let parts = package_parts("Formulas/Section1.m", SECTION)?
+    let package = decode(stream_of(parts, "", metadata_stream(metadata_xml("AAAA"))))?
+    assert package.queries[0].query_group == "03020100-0504-0706-0809-0A0B0C0D0E0F"
+}
+
+test "query groups with text ids decode" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(1)
+    bytes.push_u32_le(0)
+    bytes.push_byte(36)
+    bytes.push_str("ABCDEF00-0000-0000-0000-000000000001")
+    bytes.push_byte(1)
+    bytes.push_str("G")
+    bytes.push_byte(0)
+    bytes.push_byte(0)
+    bytes.push_u64_le(3)
+    let groups = decode_query_groups(std.enc.base64_str(bytes, .Standard))
+    assert groups.get_cloned("abcdef00-0000-0000-0000-000000000001") == .Some("G")
+}
+
+test "a group that is its own parent ends" {
+    let groups = [QueryGroup { id: "a", name: "A", parent_id: "a" }]
+    let path = group_paths(groups).get_cloned("a") ?? ""
+    assert path.len() == 2 * MAX_GROUP_DEPTH + 1
+
+    let long = [QueryGroup { id: "b", name: std.text.repeat("B", MAX_GROUP_PATH_BYTES + 1), parent_id: "" }]
+    assert group_paths(long).get_cloned("b") is .None
+}
+
+test "every truncated stream is refused" {
+    let bytes = sample_stream()?
+    let bindings_at = bytes.len() - 5
+    for length in 0..bytes.len() {
+        if length != bindings_at {
+            assert kind_of(decode_failure(bytes.view_of()[..length])) == .Some(.Truncated)
+        }
+    }
+    assert decode_failure(bytes.view_of()[..bindings_at]) is .None
+}
+
+test "corrupt streams are refused with their cause" {
+    let trailing = sample_stream()?
+    trailing.push_byte(0)
+    assert kind_of(decode_failure(trailing)) == .Some(.TrailingData)
+
+    let versioned = sample_stream()?
+    versioned.set(0, 1)
+    assert kind_of(decode_failure(versioned)) == .Some(.UnsupportedVersion)
+
+    let oversized = sample_stream()?
+    oversized.put_u32_le(4, std.u32.MAX)
+    assert decode_failure(oversized) == .Some(Error { kind: .Truncated, part: .Stream, at: 8 })
+
+    assert kind_of(decode_failure(stream_of("not a zip", "", ""))) == .Some(.InvalidArchive)
+    let other = package_parts("Formulas/Section2.m", SECTION)?
+    assert kind_of(decode_failure(stream_of(other, "", ""))) == .Some(.MissingSection)
+}
+
+test "corrupt permissions and metadata are refused" {
+    let parts = package_parts("Formulas/Section1.m", SECTION)?
+    let maybe = "<PermissionList><FirewallEnabled>maybe</FirewallEnabled></PermissionList>"
+    assert kind_of(decode_failure(stream_of(parts, maybe, ""))) == .Some(.InvalidValue)
+    assert kind_of(decode_failure(stream_of(parts, "<PermissionList>", ""))) == .Some(.Truncated)
+    assert kind_of(decode_failure(stream_of(parts, "<A><B></A></B>", ""))) == .Some(.InvalidXml)
+    assert kind_of(decode_failure(stream_of(parts, b"\xFFx", ""))) == .Some(.InvalidText)
+
+    assert kind_of(decode_failure(stream_of(parts, "", b"\x00\x00"))) == .Some(.Truncated)
+    assert kind_of(decode_failure(stream_of(parts, "", b"\x01\x00\x00\x00\x00\x00\x00\x00"))) == .Some(.UnsupportedVersion)
+    let trailing = metadata_stream("<LocalPackageMetadataFile />")
+    trailing.push(0)
+    assert kind_of(decode_failure(stream_of(parts, "", trailing))) == .Some(.TrailingData)
+}
+
+test "deep XML nesting is refused" {
+    let parts = package_parts("Formulas/Section1.m", SECTION)?
+    let deep = std.text.repeat("<A>", MAX_XML_DEPTH + 1)
+    assert kind_of(decode_failure(stream_of(parts, deep, ""))) == .Some(.InvalidXml)
+}
+
+test "corrupt wrappers are refused" {
+    assert kind_of(decode_failure("<Other>AAAA</Other>")) == .Some(.InvalidXml)
+    assert kind_of(decode_failure("<DataMashup>A*AA</DataMashup>")) == .Some(.InvalidBase64)
+    assert kind_of(decode_failure("<DataMashup>AAAA")) == .Some(.Truncated)
+    assert kind_of(decode_failure("<DataMashup />")) == .Some(.Truncated)
+    assert kind_of(decode_failure(b"\xFF\xFE<")) == .Some(.InvalidText)
+    assert kind_of(decode_failure(b"\xEF\xBB\xBF")) == .Some(.InvalidXml)
+}
+
+test "section members keep comments, strings and nested brackets" {
+    let text = """
+        // header; with a semicolon
+        [Version = "1.0"]
+        section Section1;
+        /* shared Hidden = 1; */
+        shared Query.One = let a = [x = "a;b""c", y = {1, (2)}], /* ; */ b = 2 // tail ;
+        in a;
+        shared #"Q ""2""#(tab)" = #"Query.One"[x];
+        Private = 3;
+        """
+    let queries = parse_section_m(text)?
+    assert queries.len() == 3
+    assert queries[0].name == "Query.One"
+    assert queries[0].expression == "let a = [x = \"a;b\"\"c\", y = {1, (2)}], /* ; */ b = 2 // tail ;\nin a"
+    assert queries[1].name == "Q \"2\"\t"
+    assert queries[1].expression == "#\"Query.One\"[x]"
+    assert queries[2].name == "Private"
+}
+
+test "a metadata record before a member sets its description" {
+    let text = "section S;[Description = \"Line 1#(cr,lf)Line \"\"2\"\"\", IsParameterQuery = true, List = {1, \"]\"}] shared A = 1;[#\"Description\" = \"a\" & \"b\"] shared B = 2;[] shared C = 3;"
+    let queries = parse_section_m(text)?
+    assert queries[0].description == "Line 1\r\nLine \"2\""
+    assert queries[1].description == ""
+    assert queries[2].name == "C"
+}
+
+test "text escapes decode scalars" {
+    assert parse_section_m("section;shared #\"#(#)(00E9)#(0001F600)\" = 1;")?[0].name == "#(00E9)\u{1F600}"
+    assert section_failure("section;shared #\"#(zz)\" = 1;") is .Some(_)
+    assert section_failure("section;shared #\"#(00110000)\" = 1;") is .Some(_)
+    assert section_failure("section;shared #\"#(lf\" = 1;") is .Some(_)
+}
+
+test "an empty section has no queries" {
+    assert parse_section_m("section Section1;")? == []
+    assert parse_section_m("\u{FEFF}section Section1; // end")? == []
+}
+
+test "malformed sections are refused at the fault" {
+    assert section_failure("") == .Some(section_error(0))
+    assert section_failure("sections S;") == .Some(section_error(0))
+    assert section_failure("section S") == .Some(section_error(9))
+    assert section_failure("section S; shared A = 1") == .Some(section_error(21))
+    assert section_failure("section S; shared A = ;") == .Some(section_error(21))
+    assert section_failure("section S; shared A 1;") == .Some(section_error(20))
+    assert section_failure("section S; shared = 1;") == .Some(section_error(18))
+    assert section_failure("section S; shared 1A = 1;") == .Some(section_error(18))
+    assert section_failure("section S; shared A = (1;") == .Some(section_error(21))
+    assert section_failure("section S; shared A = 1);") == .Some(section_error(23))
+    assert section_failure("section S; shared A = \"x;") == .Some(section_error(22))
+    assert section_failure("section S; /* open") == .Some(section_error(11))
+    assert section_failure("section S; shared #\"A = 1;") == .Some(section_error(19))
+    assert section_failure("section S; [A = 1") is .Some(_)
+    assert section_failure("section S; [= 1] shared A = 1;") is .Some(_)
+}

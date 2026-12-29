@@ -1,0 +1,297 @@
+/// Tests for the backup reader.
+namespace bloodpbi.abf
+
+const CAP: u64 = 1_000_000
+
+/// The sample backup after its banner, compressed as one chunk by Microsoft's encoder.
+const SINGLE_THREADED_BODY: str = """
+    dd1c00003f0300002ad7864edd1c0000f5190000c003060000000000ef6cb6c600000000de2eb230000020151b6c1200
+    002aeb7ca3490f6aa303545b63b9c3ae3f9bdb6d776b8abdb9eae9dad90158eef84bff6aff71ed72fefd7bf0364992e4
+    ed56477c08fc5ee7fade6c0e30efc360d4b430aaf44047a7c5377e8abd87085dc2dac202944e0b0702ecdc826fb8fd1c
+    1ad8bb1647448055857d489b244992045d9d5e9a68c4819dd3b4f0c01e1ab1e3c431082e9cd463a789b3a3a88572f672
+    9c7dece700e729e52065089c4024c0453a88e1264a2bb617d688441c95280a125e12b413a0190985383251dab161c642
+    250215060117a843a483302a364288848923a59ce72a0cf22307881244c23669f7030b385050527ecd137b0d1a806204
+    a7510a0962a837ea0823e641de0806249b02664e219178c7eb071e17027662c40893c88822c4f24cf18f40ef21063c14
+    88d042003f1e428446b5ca4924c4bc806ec34a1516aa539201efba6b115111f12273356f64e6c8570ac39ea397096734
+    dd9659f6e463d13df8b98044001517b5d888dc0ddfa93000401618fb8ad7d38e6aaafab2c0d40975bb08a8f1deb3e3bc
+    67dcb22aeddabda7ab730d74f8dee5cd5ebeaf1e25da63a386a3f8f0131e942031fcc8f87eedf3673e0d60fd37b2f588
+    449693bb065ed909f2bbbdcee5b6a7552be51dc6016be8db0c81f51e485393c9d58d37dc5269cb22387d331e13959808
+    e2cfa0a650c569917b8cfdff8871d09ba5d5e839986bc1316422ce25c2c8a84833be699097a4aef4b4223dd33a5cb871
+    609ea536808d801b31833d8732693621cfe2aef4de801469c0eaf457b2fe67fc7a0154a5202ee4dd6888f52228a16ce3
+    52ca31a1a6141f564c3d0a2abe516a00bbcdbe28a1745e58f7314a70111c23d6eb235e2648a880277948d338acb938f2
+    446a5eaab7eae6083280455b1eec8a46f0d6ae29be741aeabf6ff9aec4535b1428b9042ad30e70a6083423cf63eb9897
+    56fbd0fa02623983cd252ac0932fdaf0c9ae088e7e073e847660f766fb893e1b19d0edd91a62819a8c3aad5a10694e35
+    27f6c5f71caa018fd6db2a4060eba5c6f11015e9811429092f12510006fd665f43365339696977cc07420df4870d1aba
+    55bb4bdc787016203817bcb76c3d62e14e13ad58424015
+    """
+
+/// The sample backup after its banner, compressed as one prefix and one main chunk.
+const MULTI_THREADED_BODY: str = """
+    01000000000000000100000000000000010000000000000001000000000000006e0e0000000000006e0e00007a010000
+    2ad7864e6e0e0000cd0b0000cb02060000000000e427555200000000305c0f5b000020151b36090000eaeaf24b185451
+    017a1abc1e1a7e2a57e3a9738cdaa03e578fffeafd3df4586d89da405d9224c96e6d80c9e5e9cee600b31f2662681841
+    108c07873b0a1917116c810110a05f318059dc639224499224383a2c51a648069d752a5cb940119d1c991ee4c9b1814e
+    99cd3eaa30c3188b8c33c124db4c31cb3482252406fbb4b059c36217edde8a285c3c2c1c14257c9a186ca17070a963d1
+    44234e823904b180800bb2485a987868d49098b8a8d0b953d1e36b1b58eca0d05eec2eb020838313facbb7f6060680e2
+    110f500e3e36de7116131981bc0b0124fb00665651f89fbc2ef09310e8d8d898f84351033b62727f81be20013c1434a8
+    6050a5408d5a5f7baca090914047639e240952a114c0bb761a8987a4449d83c828cec21f8507ffa6af630e35edc40ffb
+    c98d740a54d94361e091278d46e3c23c8f050060048c7de53b03478ae4e90898faaccefe01355e3ef3076f0e00004802
+    00002ad7864e6f0e00003a1200001e03060000000000d183848100000000a0e4398b000020151b76930000505997df68
+    529741014a1dcb86d5c386b1f7e934bb4cf55a83022c0c47b5da7f7ccea959ff1eec4d9224b95bdbf12af0bfddd43349
+    30766a615050a0d7aebdebcce26d00ec03437bb59c16f07666f73e5f2b2050409b2449922401a87b4ce9962ea47beaf4
+    9917cf35ae6162f390796ae878cc9247a3848bcf930fdec6c34392679ccb18585456c5a18685c0a08089c44423158268
+    8d22160f70b191dcc4a48a4b9e6a0771a9b478084c162711547099c2c78b54c1f21a20366ca6c30708026444b52390c0
+    e31133efea73cbdbb04e63cb93244d12072b42fd421537457a9b35684fee3b78bf4dab79d38379e9b4519280c7541048
+    dc2ddf26a884c4c3c76416f78b4e328dce04991dea10d868e89811f61e7ed7bc83d8c14db7780829360082672b1cebaa
+    9fe0a3635095585ca884d97102129c234396f324911dc52047921a3e12a345436077039705129c1d08ab718504d3386d
+    927bd5f40287728c277941695c542e137d22d9977a3bf6ba89426031d7077baa087edb95e2ba53a8a91320253edb48a0
+    35403c94e9a77804df5dc492647e20adb0e243c47a060b310af9c886fa9edd101c7d95fbd858142953263820e63aeed2
+    5f073e79b2a4b9d4d68b21acd3280c8c34f487588ea84d554f7d638df148bda1da176957b527f6cff72e6a088f34ae62
+    63af5acf6d1d7fa5213d902125e111113130e87ffb0a3943ba6ba93be60fa1023db641a1e7d45da253642a86e0dcf73e
+    4b36befb44532708a802
+    """
+
+priv fn push_hex_lines(mut bytes: Vec<u8>, text: str) fails { std.Malformed } {
+    for line in text.lines() {
+        bytes.push_hex_decoded(line.trim())?
+    }
+}
+
+/// Three files of a small model.
+priv fn sample_files() -> Vec<bloodpbi.model.VirtualFile> {
+    [
+        bloodpbi.model.VirtualFile { path: "metadata.sqlitedb", bytes: b"SQLite" },
+        bloodpbi.model.VirtualFile { path: "Sales (14).tbl/5.prt/0.Sales (14).Key & Id (15).0.idf", bytes: b"\x01\x02\x03" },
+        bloodpbi.model.VirtualFile { path: "Empty (16).tbl/0.Empty (16).hidx" },
+    ]
+}
+
+priv fn failure_with_cap(bytes: [u8], cap: u64) -> Option<Error> {
+    try {
+        open(bytes, cap)?
+        .None
+    } catch {
+        Error { kind, at } => .Some(Error { kind, at })
+        bloodpbi.xpress9.Error { .. } => .None
+    }
+}
+
+priv fn failure_of(bytes: [u8]) -> Option<Error> {
+    failure_with_cap(bytes, CAP)
+}
+
+priv fn failure_kind_of(bytes: [u8]) -> Option<Error.Kind> {
+    if failure_of(bytes) is .Some(error) { .Some(error.kind) } else { .None }
+}
+
+/// Replaces UTF-16LE text in a backup with text of the same length.
+priv fn patch(image: [u8], from: str, to: str) -> Vec<u8> fails { NotFound } {
+    let old = bloodpbi.model.encode_utf16le(from)
+    let new = bloodpbi.model.encode_utf16le(to)
+    let patched = image.to_vec()
+    let at = std.bytes.find(image, 0, image.len(), old)
+    if at == image.len() || old.len() != new.len() { fail NotFound {} }
+    patched.copy_from_slice(at, new, 0, new.len())
+    patched
+}
+
+test "a built backup round trips" {
+    let files = sample_files()
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    assert read_files(image, CAP)? == files
+    assert bloodpbi.testfixtures.build_uncompressed_abf(files) == image
+
+    let backup = open(image, CAP)?
+    assert backup.compression is .None
+    assert backup.compression.as_str() == "none"
+    assert backup.compressed_bytes == 0
+    assert backup.image_bytes() == image.len()
+    assert backup.object_name == "model"
+    assert backup.entries[0] == Entry { path: "metadata.sqlitedb", storage_path: "FILE1", offset: 4096, stored_bytes: 6, size: 6 }
+}
+
+test "a backup without files opens" {
+    assert open(bloodpbi.testfixtures.build_uncompressed_abf([]), CAP)?.entries.is_empty()
+}
+
+test "entries are found by path and by name" {
+    let backup = open(bloodpbi.testfixtures.build_uncompressed_abf(sample_files()), CAP)?
+    assert backup.find_entry("METADATA.sqlitedb") == .Some(0)
+    assert backup.find_entry("sales (14).tbl/5.prt/0.sales (14).key & id (15).0.idf") == .Some(1)
+    assert backup.find_entry("0.Empty (16).hidx") == .Some(2)
+    assert backup.find_entry("5.prt/0.Empty (16).hidx") is .None
+    assert backup.find_entry("missing") is .None
+    assert backup.read_entry(1)? == b"\x01\x02\x03"
+    assert backup.read_entry(2)? == b""
+    assert (try backup.read_entry(3)).err() == .Some(Error { kind: .MissingEntry, at: 0 })
+}
+
+test "compressed backups open to the same files" {
+    let single = bloodpbi.model.encode_utf16le("This backup was created using XPress9 compression.\u{0}")
+    push_hex_lines(mut single, SINGLE_THREADED_BODY)?
+    let backup = open(single, CAP)?
+    assert backup.compression is .Xpress9
+    assert backup.compressed_bytes == single.len()
+    assert backup.image_bytes() == bloodpbi.testfixtures.build_uncompressed_abf(sample_files()).len()
+    assert read_files(single, CAP)? == sample_files()
+
+    let multi = bloodpbi.model.encode_utf16le("This backup was created using multithreaded XPrs9.\u{0}")
+    push_hex_lines(mut multi, MULTI_THREADED_BODY)?
+    assert open(multi, CAP)?.compression is .Xpress9Multithreaded
+    assert read_files(multi, CAP)? == sample_files()
+}
+
+test "the three signatures are told apart" {
+    assert detect_compression(bloodpbi.testfixtures.build_uncompressed_abf([])) == .Some(.None)
+    assert detect_compression(bloodpbi.model.encode_utf16le("This backup was created using XPress9 compression.\u{0}")) == .Some(.Xpress9)
+    assert detect_compression(bloodpbi.model.encode_utf16le("This backup was created using multithreaded XPrs9.\u{0}")) == .Some(.Xpress9Multithreaded)
+    assert detect_compression(b"SQLite format 3\x00") is .None
+    assert detect_compression(b"") is .None
+    assert Compression.Xpress9.as_str() == "xpress9"
+    assert Compression.Xpress9Multithreaded.as_str() == "xpress9-multithreaded"
+    assert failure_of(b"PK\x03\x04") == .Some(Error { kind: .UnknownFormat, at: 0 })
+}
+
+test "a truncated backup is refused at every length" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    for length in [0u64, 71, 72, 4095, 4096, 5000, image.len() - 1] {
+        assert failure_of(image[..length]) is .Some(_)
+    }
+}
+
+test "the output cap also bounds an uncompressed backup" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf([])
+    assert open(image, image.len())?.entries.is_empty()
+    assert failure_with_cap(image, image.len() - 1) == .Some(Error { kind: .TooLarge, at: 0 })
+}
+
+test "encrypted backups are refused" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    let encrypted = patch(image, "<EncryptionFlag>false", "<EncryptionFlag>true ")?
+    assert failure_of(encrypted) == .Some(Error { kind: .Encrypted, at: 72 })
+    let flagged = patch(image, "<EncryptionFlag>false</EncryptionFlag>", "<EncryptionFlag>true</EncryptionFlag> ")?
+    assert failure_of(flagged) == .Some(Error { kind: .Encrypted, at: 72 })
+}
+
+test "a backup can compress each entry" {
+    let stored: Vec<u8> = b"\x18\x00\x0A\x00\xFF\xFF\xFF\x7Fa\x07\x00\x21\x07\x00"
+    let image = bloodpbi.testfixtures.build_uncompressed_abf([bloodpbi.model.VirtualFile { path: "a.xml", bytes: stored }])
+    let flagged = patch(image, "<ApplyCompression>false</ApplyCompression>", "<ApplyCompression>true</ApplyCompression> ")?
+    let backup = open(patch(flagged, "</LastWriteTime><Size>14<", "</LastWriteTime><Size>24<")?, CAP)?
+    assert backup.has_compressed_entries
+    assert backup.entries[0].stored_bytes == 14
+    assert backup.entries[0].size == 24
+    assert backup.read_entry(0)?.len() == 24
+}
+
+test "entries with their own compression decode" {
+    let alphabet = b"\x1A\x00\x1A\x00abcdefghijklmnopqrstuvwxyz"
+    let repeated = b"\x2C\x01\x0D\x00\xFF\xFF\xFF\x1Fabc\x17\x00\x0F\xFF\x26\x01"
+    assert decode_entry(alphabet, 26, 0)?.to_str()? == "abcdefghijklmnopqrstuvwxyz"
+    assert decode_entry(b"\x1A\x00\x1E\x00\x3F\x00\x00\x00abcdefghijklmnopqrstuvwxyz", 26, 0)?.to_str()? == "abcdefghijklmnopqrstuvwxyz"
+
+    let both: Vec<u8> = []
+    both.push_bytes(repeated)
+    both.push_bytes(alphabet)
+    let text = decode_entry(both, 326, 0)?.to_str()?
+    assert text.len() == 326
+    assert text[..300] == std.text.join(["abc" for _ in 0..100], "")
+    assert text.ends_with("abcabcdefghijklmnopqrstuvwxyz")
+}
+
+test "two matches share one length byte" {
+    let chunk = b"\x18\x00\x0A\x00\xFF\xFF\xFF\x7Fa\x07\x00\x21\x07\x00"
+    assert decode_entry(chunk, 24, 0)?.to_str()? == "aaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+test "damaged entry chunks are refused" {
+    let repeated = b"\x2C\x01\x0D\x00\xFF\xFF\xFF\x1Fabc\x17\x00\x0F\xFF\x26\x01"
+    for length in 1..repeated.len() {
+        assert (try decode_entry(repeated[..length], 300, 0)).is_err()
+    }
+    assert (try decode_entry(repeated, 299, 0)).err() == .Some(Error { kind: .BadEntryData, at: 4 })
+    assert (try decode_entry(repeated, 301, 9)).err() == .Some(Error { kind: .SizeMismatch, at: 9 })
+    assert (try decode_entry(b"\x05\x00\x07\x00\xFF\xFF\xFF\x7Fa\x09\x00", 5, 0)).err() == .Some(Error { kind: .BadEntryData, at: 4 })
+}
+
+
+test "a checksum is not part of the content" {
+    let files = [bloodpbi.model.VirtualFile { path: "a.bin", bytes: b"datasum!" }]
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let flagged = patch(image, "<ErrorCode>false</ErrorCode>", "<ErrorCode>true</ErrorCode> ")?
+    assert failure_of(flagged) is .Some(_)
+
+    let logged = patch(flagged, "</LastWriteTime><Size>8</Size>", "</LastWriteTime><Size>4</Size>")?
+    let log_at = 4096 + 8
+    let log_end = std.bytes.find(logged, log_at, logged.len(), bloodpbi.model.encode_utf16le("<VirtualDirectory>"))
+    let log_bytes = log_end - log_at
+    assert logged[log_end - 2..log_end] == b">\x00"
+
+    let padded: Vec<u8> = []
+    padded.push_bytes(logged[..log_end])
+    padded.push_bytes(b"\x11\x22\x33\x44")
+    padded.push_bytes(logged[log_end..])
+    let resized = patch(padded, "<Path>LOG</Path><Size>$log_bytes<", "<Path>LOG</Path><Size>${log_bytes + 4}<")?
+    let moved = patch(resized, "<m_cbOffsetHeader>$log_end<", "<m_cbOffsetHeader>${log_end + 4}<")?
+    assert read_files(moved, CAP)?[0].bytes == b"data"
+}
+
+test "overlapping and misplaced entries are refused" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    let overlapping = patch(image, "<Size>3</Size><m_cbOffsetHeader>4102<", "<Size>3</Size><m_cbOffsetHeader>4101<")?
+    assert failure_of(overlapping) == .Some(Error { kind: .OverlappingEntries, at: 4101 })
+
+    let in_header = patch(image, "<Size>6</Size><m_cbOffsetHeader>4096<", "<Size>6</Size><m_cbOffsetHeader>4000<")?
+    assert failure_of(in_header) == .Some(Error { kind: .BadRange, at: 4000 })
+
+    let far = patch(image, "<Size>6</Size><m_cbOffsetHeader>4096<", "<Size>6</Size><m_cbOffsetHeader>9999<")?
+    assert failure_of(far) == .Some(Error { kind: .BadRange, at: 9999 })
+}
+
+test "log and directory have to agree" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    let renamed = patch(image, "<StoragePath>FILE2<", "<StoragePath>FILE9<")?
+    assert failure_kind_of(renamed) == .Some(.MissingEntry)
+
+    let resized = patch(image, "<Path>FILE2</Path><Size>3<", "<Path>FILE2</Path><Size>2<")?
+    assert failure_of(resized) == .Some(Error { kind: .SizeMismatch, at: 4102 })
+
+    let doubled = patch(image, "<Path>FILE2</Path>", "<Path>FILE1</Path>")?
+    assert failure_kind_of(doubled) == .Some(.DuplicateEntry)
+
+    let without_log = patch(image, "<Path>LOG</Path>", "<Path>GOL</Path>")?
+    assert failure_kind_of(without_log) == .Some(.MissingEntry)
+}
+
+test "damaged manifests are refused" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    assert failure_of(patch(image, "<DataSize>", "<DataSIZE>")?) == .Some(Error { kind: .BadXml, at: 72 })
+    assert failure_of(patch(image, "<m_cbOffsetHeader>", "<m_cbOffsetHEADER>")?) == .Some(Error { kind: .BadXml, at: 72 })
+    assert failure_kind_of(patch(image, "<Path>FILE1</Path><Size>6</Size>", "<Path>FILE1</Path><Size>x</Size>")?) == .Some(.BadNumber)
+    assert failure_kind_of(patch(image, "<Path>FILE1</Path>", "<Name>FILE1</Name>")?) == .Some(.MissingField)
+}
+
+test "elements list depth, name and text" {
+    let elements = read_elements(b"<?xml version='1.0'?><a><x:b>1 &amp; 2</x:b><!-- c --><d/><e><![CDATA[<3>]]></e></a>", 0)?
+    assert elements == [
+        Element { depth: 2, name: "b", text: "1 & 2" },
+        Element { depth: 2, name: "d", text: "" },
+        Element { depth: 2, name: "e", text: "<3>" },
+        Element { depth: 1, name: "a", text: "" },
+    ]
+    assert find_element_text(elements, "e") == .Some("<3>")
+    assert find_element_text(elements, "z") is .None
+}
+
+test "elements have to nest under one root" {
+    for document in ["", "text", "<a>", "<a></b>", "</a>", "<a/><b/>", "<a><b></a></b>", "<a"] {
+        assert (try read_elements(document, 7)).err() == .Some(Error { kind: .BadXml, at: 7 })
+    }
+
+    let deep = ""
+    for _ in 0..70 {
+        deep.push("<a>")
+    }
+    assert (try read_elements(deep, 7)).err() == .Some(Error { kind: .BadXml, at: 7 })
+    assert (try read_elements(b"<\x00a", 7)).err() == .Some(Error { kind: .BadText, at: 10 })
+}

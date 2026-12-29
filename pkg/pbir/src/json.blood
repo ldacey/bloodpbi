@@ -1,0 +1,99 @@
+/// Typed access to JSON properties, including documents stored as JSON strings.
+namespace bloodpbi.pbir
+
+/// Parses a document into a reusable buffer.
+priv fn load_document(bytes: [u8], path: str, mut document: std.json.Doc) fails { Error } {
+    document.parse_bytes_into(bytes) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: path.clone(), at }
+    }
+}
+
+/// Parses UTF-8 or UTF-16LE bytes as one document.
+priv fn load_encoded_document(bytes: [u8], path: str, mut document: std.json.Doc) fails { Error } {
+    let text = bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail Error { kind: .InvalidText, path: path.clone(), at }
+    }
+    load_document(text, path, mut document)?
+}
+
+/// Parses the document a property holds as a JSON string or as a plain value. An absent, null or
+/// blank property gives a null document.
+priv fn load_embedded(
+    object: std.json.DocNode,
+    key: str,
+    path: str,
+    mut document: std.json.Doc,
+) fails { Error } {
+    let own_path = join_path(path, key)
+    let .Some(node) = property(object, key) else {
+        load_document("null", own_path, mut document)?
+        return
+    }
+    if node.is_object() || node.is_array() {
+        load_document(node.raw_bytes(), own_path, mut document)?
+        return
+    }
+
+    let .Some(text) = node.as_str() else { fail Error { kind: .WrongType, path: own_path } }
+    if text.trim().is_empty() { text = "null" }
+    load_document(text, own_path, mut document)?
+}
+
+/// The property of an object, or None when it is absent or null.
+priv fn property(object: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { object } {
+    let .Some(node) = object.get(key) else { return .None }
+    if node.is_null() { .None } else { .Some(node) }
+}
+
+/// The text of a string property, or an empty string for any other value.
+priv fn loose_text(object: std.json.DocNode, key: str) -> str {
+    let .Some(node) = property(object, key) else { return "" }
+    node.as_str() ?? ""
+}
+
+priv fn text_or(object: std.json.DocNode, key: str, fallback: str, path: str) -> str fails { Error } {
+    let .Some(node) = property(object, key) else { return fallback.clone() }
+    let .Some(value) = node.as_str() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
+priv fn f64_or(object: std.json.DocNode, key: str, fallback: f64, path: str) -> f64 fails { Error } {
+    let .Some(node) = property(object, key) else { return fallback }
+    let .Some(value) = node.as_f64() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
+priv fn u64_or(object: std.json.DocNode, key: str, fallback: u64, path: str) -> u64 fails { Error } {
+    let .Some(node) = property(object, key) else { return fallback }
+    let .Some(value) = node.as_u64() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
+priv fn bool_or(object: std.json.DocNode, key: str, fallback: bool, path: str) -> bool fails { Error } {
+    let .Some(node) = property(object, key) else { return fallback }
+    let .Some(value) = node.as_bool() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
+/// The array a property holds, or None when it is absent.
+priv fn array_of(
+    object: std.json.DocNode,
+    key: str,
+    path: str,
+) -> Option<std.json.DocNode> from { object } fails { Error } {
+    let .Some(node) = property(object, key) else { return .None }
+    if !node.is_array() { fail property_error(.WrongType, key, path) }
+    .Some(node)
+}
+
+priv fn require_object(node: std.json.DocNode, path: str) fails { Error } {
+    if !node.is_object() { fail Error { kind: .WrongType, path: path.clone() } }
+}
+
+priv fn property_error(kind: Error.Kind, key: str, path: str) -> Error {
+    Error { kind, path: join_path(path, key) }
+}
+
+priv fn join_path(path: str, key: str) -> str {
+    if path.is_empty() || path.ends_with("#") { "$path$key" } else { "$path.$key" }
+}

@@ -1,0 +1,406 @@
+/// Page and column chunk statistics, UTF-8 64-byte truncation and ColumnIndex boundary ordering.
+namespace bloodpbi.export
+
+priv const NEG_ZERO_BITS: u64 = 0x8000000000000000
+priv const POS_ZERO_BITS: u64 = 0x0000000000000000
+
+/// Accumulates exact min, max, NULL count and NaN presence for a page or column chunk.
+priv struct StatTracker {
+    null_count: u64 = 0
+    has_value: bool = false
+    has_nan: bool = false
+    min_bool: bool = false
+    max_bool: bool = false
+    min_i64: i64 = 0
+    max_i64: i64 = 0
+    min_f64: f64 = 0.0
+    max_f64: f64 = 0.0
+    min_dec_hi: i64 = 0
+    min_dec_lo: u64 = 0
+    max_dec_hi: i64 = 0
+    max_dec_lo: u64 = 0
+    min_bytes: Vec<u8> = []
+    max_bytes: Vec<u8> = []
+}
+
+/// Records a NULL value.
+priv fn stat_add_null(mut tracker: StatTracker) {
+    tracker.null_count += 1
+}
+
+/// Records a non-null boolean value.
+priv fn stat_add_bool(mut tracker: StatTracker, value: bool) {
+    if !tracker.has_value {
+        tracker.has_value = true
+        tracker.min_bool = value
+        tracker.max_bool = value
+        return
+    }
+    if !value { tracker.min_bool = false }
+    if value { tracker.max_bool = true }
+}
+
+/// Records a non-null signed 64-bit integer value.
+priv fn stat_add_i64(mut tracker: StatTracker, value: i64) {
+    if !tracker.has_value {
+        tracker.has_value = true
+        tracker.min_i64 = value
+        tracker.max_i64 = value
+        return
+    }
+    if value < tracker.min_i64 { tracker.min_i64 = value }
+    if value > tracker.max_i64 { tracker.max_i64 = value }
+}
+
+/// Records a non-null IEEE-754 double value, flagging NaN to omit min and max bounds.
+priv fn stat_add_f64(mut tracker: StatTracker, value: f64) {
+    if value != value {
+        tracker.has_nan = true
+        tracker.has_value = true
+        return
+    }
+    if !tracker.has_value {
+        tracker.has_value = true
+        tracker.min_f64 = value
+        tracker.max_f64 = value
+        return
+    }
+    if value < tracker.min_f64 { tracker.min_f64 = value }
+    if value > tracker.max_f64 { tracker.max_f64 = value }
+}
+
+/// Compares two signed 128-bit integers stored as `(high: i64, low: u64)`.
+priv fn cmp_decimal128(a_hi: i64, a_lo: u64, b_hi: i64, b_lo: u64) -> Ordering {
+    if a_hi < b_hi { return .Less }
+    if a_hi > b_hi { return .Greater }
+    if a_lo < b_lo { return .Less }
+    if a_lo > b_lo { return .Greater }
+    .Equal
+}
+
+/// Records a non-null signed 128-bit decimal value.
+priv fn stat_add_decimal(mut tracker: StatTracker, low: u64, high: i64) {
+    if !tracker.has_value {
+        tracker.has_value = true
+        tracker.min_dec_hi = high
+        tracker.min_dec_lo = low
+        tracker.max_dec_hi = high
+        tracker.max_dec_lo = low
+        return
+    }
+    if cmp_decimal128(high, low, tracker.min_dec_hi, tracker.min_dec_lo) is .Less {
+        tracker.min_dec_hi = high
+        tracker.min_dec_lo = low
+    }
+    if cmp_decimal128(high, low, tracker.max_dec_hi, tracker.max_dec_lo) is .Greater {
+        tracker.max_dec_hi = high
+        tracker.max_dec_lo = low
+    }
+}
+
+/// Compares two byte slices in unsigned lexicographical order.
+priv fn cmp_bytes_unsigned(a: [u8], b: [u8]) -> Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+/// Records a non-null byte array value.
+priv fn stat_add_bytes(mut tracker: StatTracker, value: [u8]) {
+    if !tracker.has_value {
+        tracker.has_value = true
+        tracker.min_bytes = value.to_vec()
+        tracker.max_bytes = value.to_vec()
+        return
+    }
+    if cmp_bytes_unsigned(value, tracker.min_bytes) is .Less {
+        tracker.min_bytes = value.to_vec()
+    }
+    if cmp_bytes_unsigned(value, tracker.max_bytes) is .Greater {
+        tracker.max_bytes = value.to_vec()
+    }
+}
+
+/// Merges a page tracker into a column chunk tracker.
+priv fn stat_merge(mut chunk: StatTracker, kind: StatKind, page: StatTracker) {
+    chunk.null_count += page.null_count
+    if page.has_nan { chunk.has_nan = true }
+    if !page.has_value { return }
+
+    match kind {
+        .Boolean => {
+            stat_add_bool(mut chunk, page.min_bool)
+            stat_add_bool(mut chunk, page.max_bool)
+        }
+        .Int64 => {
+            stat_add_i64(mut chunk, page.min_i64)
+            stat_add_i64(mut chunk, page.max_i64)
+        }
+        .Double => {
+            if !page.has_nan {
+                stat_add_f64(mut chunk, page.min_f64)
+                stat_add_f64(mut chunk, page.max_f64)
+            } else {
+                chunk.has_value = true
+            }
+        }
+        .Decimal128 => {
+            stat_add_decimal(mut chunk, page.min_dec_lo, page.min_dec_hi)
+            stat_add_decimal(mut chunk, page.max_dec_lo, page.max_dec_hi)
+        }
+        .ByteArray => {
+            stat_add_bytes(mut chunk, page.min_bytes)
+            stat_add_bytes(mut chunk, page.max_bytes)
+        }
+    }
+}
+
+/// Encodes one signed 64-bit integer as 8 little-endian bytes.
+priv fn encode_i64_stat(value: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_le(value.to_u64())
+    out.into_vec()
+}
+
+/// Encodes one IEEE-754 double bound as 8 little-endian bytes with signed-zero normalization.
+priv fn encode_f64_stat(value: f64, is_min: bool) -> Vec<u8> {
+    let bits = if value == 0.0 {
+        if is_min { NEG_ZERO_BITS } else { POS_ZERO_BITS }
+    } else {
+        value.to_bits()
+    }
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_le(bits)
+    out.into_vec()
+}
+
+/// Encodes one signed 128-bit decimal as 16 big-endian bytes.
+priv fn encode_decimal_stat(high: i64, low: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(high.to_u64())
+    out.push_u64_be(low)
+    out.into_vec()
+}
+
+/// Truncates a UTF-8 byte sequence to at most 64 bytes on a valid character boundary for a lower bound.
+priv fn truncate_utf8_min(bytes: [u8]) -> (Vec<u8>, bool) {
+    if bytes.len() <= STAT_TRUNCATE_BYTES { return (bytes.to_vec(), true) }
+
+    let cut = STAT_TRUNCATE_BYTES
+    while cut > 0 && (bytes[cut] & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    (bytes[0..cut].to_vec(), false)
+}
+
+/// Decodes one UTF-8 scalar from `bytes[pos..end]`, returning `.None` if malformed.
+priv fn decode_utf8_scalar(bytes: [u8], pos: u64, end: u64) -> Option<u32> {
+    let span = end - pos
+    if span == 1 && bytes[pos] < 0x80 {
+        return .Some(bytes[pos].to_u32())
+    }
+    if span == 2 && bytes[pos] >= 0xC2 && bytes[pos] <= 0xDF {
+        let cp = ((bytes[pos] & 0x1F).to_u32() << 6) | (bytes[pos + 1] & 0x3F).to_u32()
+        return .Some(cp)
+    }
+    if span == 3 && bytes[pos] >= 0xE0 && bytes[pos] <= 0xEF {
+        let cp = ((bytes[pos] & 0x0F).to_u32() << 12)
+            | ((bytes[pos + 1] & 0x3F).to_u32() << 6)
+            | (bytes[pos + 2] & 0x3F).to_u32()
+        return .Some(cp)
+    }
+    if span == 4 && bytes[pos] >= 0xF0 && bytes[pos] <= 0xF4 {
+        let cp = ((bytes[pos] & 0x07).to_u32() << 18)
+            | ((bytes[pos + 1] & 0x3F).to_u32() << 12)
+            | ((bytes[pos + 2] & 0x3F).to_u32() << 6)
+            | (bytes[pos + 3] & 0x3F).to_u32()
+        if cp <= 0x10FFFF { return .Some(cp) }
+    }
+    .None
+}
+
+/// Encoded UTF-8 byte length of a Unicode scalar value.
+priv fn utf8_scalar_len(cp: u32) -> u64 {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    4
+}
+
+/// Appends the UTF-8 encoding of a valid Unicode scalar value.
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7F {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Truncates a UTF-8 byte sequence to at most 64 bytes as a strict upper bound on a valid scalar boundary.
+priv fn truncate_utf8_max(bytes: [u8]) -> Option<(Vec<u8>, bool)> {
+    if bytes.len() <= STAT_TRUNCATE_BYTES { return .Some((bytes.to_vec(), true)) }
+
+    let end = STAT_TRUNCATE_BYTES
+    while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1
+    }
+    while end > 0 {
+        let pos = end - 1
+        while pos > 0 && (bytes[pos] & 0xC0) == 0x80 {
+            pos -= 1
+        }
+        let .Some(cp) = decode_utf8_scalar(bytes, pos, end) else { return .None }
+        if cp < 0x10FFFF {
+            let next_cp = if cp == 0xD7FF { 0xE000 } else { cp + 1 }
+            if pos + utf8_scalar_len(next_cp) <= STAT_TRUNCATE_BYTES {
+                let out = bytes[0..pos].to_vec()
+                push_utf8_scalar(mut out, next_cp)
+                return .Some((out, false))
+            }
+        }
+        end = pos
+    }
+    .None
+}
+
+/// Encodes min and max stat byte bounds and exactness flags for a non-empty tracker without NaN.
+priv fn encode_stat_bounds(
+    kind: StatKind,
+    tracker: StatTracker,
+) -> Option<(Vec<u8>, Vec<u8>, bool, bool)> {
+    match kind {
+        .Boolean => .Some(([if tracker.min_bool { 1 } else { 0 }], [if tracker.max_bool { 1 } else { 0 }], true, true)),
+        .Int64 => .Some((encode_i64_stat(tracker.min_i64), encode_i64_stat(tracker.max_i64), true, true)),
+        .Double => .Some((encode_f64_stat(tracker.min_f64, true), encode_f64_stat(tracker.max_f64, false), true, true)),
+        .Decimal128 => .Some((
+            encode_decimal_stat(tracker.min_dec_hi, tracker.min_dec_lo),
+            encode_decimal_stat(tracker.max_dec_hi, tracker.max_dec_lo),
+            true,
+            true,
+        )),
+        .ByteArray => {
+            let (min_bytes, min_exact) = truncate_utf8_min(tracker.min_bytes)
+            let .Some((max_bytes, max_exact)) = truncate_utf8_max(tracker.max_bytes) else { return .None }
+            .Some((min_bytes, max_bytes, min_exact, max_exact))
+        }
+    }
+}
+
+/// Converts a page tracker into a ColumnIndex entry and reports whether ColumnIndex remains valid.
+priv fn finalize_page_stat(kind: StatKind, tracker: StatTracker) -> (PageIndexEntry, bool) {
+    if tracker.has_nan {
+        return (PageIndexEntry { is_null_page: false, null_count: tracker.null_count, min_value: [], max_value: [] }, false)
+    }
+    if !tracker.has_value {
+        return (PageIndexEntry { is_null_page: true, null_count: tracker.null_count, min_value: [], max_value: [] }, true)
+    }
+    let .Some((min_value, max_value, _, _)) = encode_stat_bounds(kind, tracker) else {
+        return (PageIndexEntry { is_null_page: false, null_count: tracker.null_count, min_value: [], max_value: [] }, false)
+    }
+    (PageIndexEntry { is_null_page: false, null_count: tracker.null_count, min_value, max_value }, true)
+}
+
+/// Converts a merged chunk tracker into ColumnMetaData statistics.
+priv fn finalize_chunk_stats(
+    kind: StatKind,
+    tracker: StatTracker,
+    distinct_count: Option<u64>,
+) -> ChunkStatistics {
+    if tracker.has_nan || !tracker.has_value {
+        return ChunkStatistics {
+            null_count: tracker.null_count,
+            distinct_count,
+            has_bounds: false,
+            min_value: [],
+            max_value: [],
+            is_min_exact: false,
+            is_max_exact: false,
+        }
+    }
+    let .Some((min_value, max_value, is_min_exact, is_max_exact)) = encode_stat_bounds(kind, tracker) else {
+        return ChunkStatistics {
+            null_count: tracker.null_count,
+            distinct_count,
+            has_bounds: false,
+            min_value: [],
+            max_value: [],
+            is_min_exact: false,
+            is_max_exact: false,
+        }
+    }
+    ChunkStatistics {
+        null_count: tracker.null_count,
+        distinct_count,
+        has_bounds: true,
+        min_value,
+        max_value,
+        is_min_exact,
+        is_max_exact,
+    }
+}
+
+/// Compares two serialized statistic byte values according to the column's sort order.
+priv fn cmp_stat_bytes(kind: StatKind, a: [u8], b: [u8]) -> Ordering {
+    match kind {
+        .Boolean => {
+            if a[0] < b[0] { .Less } else if a[0] > b[0] { .Greater } else { .Equal }
+        }
+        .Int64 => {
+            let va = std.bytes.load_i64_le(a, 0)
+            let vb = std.bytes.load_i64_le(b, 0)
+            if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+        }
+        .Double => {
+            let va = std.f64.from_bits(std.bytes.load_u64_le(a, 0))
+            let vb = std.f64.from_bits(std.bytes.load_u64_le(b, 0))
+            if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+        }
+        .Decimal128 => {
+            cmp_decimal128(
+                std.bytes.load_i64_be(a, 0),
+                std.bytes.load_u64_be(a, 8),
+                std.bytes.load_i64_be(b, 0),
+                std.bytes.load_u64_be(b, 8),
+            )
+        }
+        .ByteArray => cmp_bytes_unsigned(a, b),
+    }
+}
+
+/// Computes the Parquet ColumnIndex BoundaryOrder across all non-null pages.
+priv fn compute_boundary_order(kind: StatKind, pages: [PageIndexEntry]) -> i64 {
+    let seen_non_null: u64 = 0
+    let prev_index: u64 = 0
+    let is_asc = true
+    let is_desc = true
+    for i in 0..pages.len() {
+        if pages[i].is_null_page { continue }
+        if seen_non_null > 0 {
+            let min_cmp = cmp_stat_bytes(kind, pages[prev_index].min_value, pages[i].min_value)
+            let max_cmp = cmp_stat_bytes(kind, pages[prev_index].max_value, pages[i].max_value)
+            if min_cmp is .Greater || max_cmp is .Greater { is_asc = false }
+            if min_cmp is .Less || max_cmp is .Less { is_desc = false }
+        }
+        prev_index = i
+        seen_non_null += 1
+    }
+    if seen_non_null == 0 { return BOUNDARY_UNORDERED }
+    if is_asc { return BOUNDARY_ASCENDING }
+    if is_desc { return BOUNDARY_DESCENDING }
+    BOUNDARY_UNORDERED
+}

@@ -1,0 +1,1117 @@
+"""Judges the program, the C ABI and the WebAssembly module against independently built files."""
+
+from __future__ import annotations
+
+import json
+import mmap
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import fixture_builders
+import pytest
+from cabi_harness import (
+    CATALOG_TABLE_NAMES,
+    BloodPbiError,
+    BloodPbiLibrary,
+    audit_artifact,
+    convert_to_tmdl,
+    diff_artifacts,
+    export_catalog,
+    export_catalog_table,
+    extract_expressions,
+    inspect_artifact,
+)
+from fixture_builders import (
+    BROKEN_MEASURE_NAME,
+    COLUMN_STORAGES,
+    DATE_TABLE_NAME,
+    ROW_NUMBER_COLUMN_NAME,
+    UNUSED_COLUMN_STORAGE,
+)
+from table_readers import assert_same_rows, read_ipc
+
+CONTAINER_KINDS = ("pbix", "pbit", "pbip")
+COMPRESSIONS = ("none", "xpress9", "xpress9-multithreaded")
+WEBASSEMBLY_MAGIC = b"\0asm\x01\0\0\0"
+WEBASSEMBLY_SECTION_ORDER = (1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11)
+IMPORT_SECTION = 2
+EXPORT_SECTION = 7
+FUNCTION_EXPORT = 0
+LARGE_OUTPUT_BYTES = 150 * 1024
+LARGE_MEASURE_COUNT = 1_500
+ABI_SYMBOLS = {
+    "bloodpbi_abi_version",
+    "bloodpbi_inspect_bytes_into",
+    "bloodpbi_audit_bytes_into",
+    "bloodpbi_expressions_jsonl_into",
+    "bloodpbi_export_ipc_into",
+    "bloodpbi_export_parquet_into",
+    "bloodpbi_export_all_catalog_into",
+    "bloodpbi_convert_tmdl_json_into",
+    "bloodpbi_diff_bytes_into",
+    "bloodpbi_table_stream_open",
+    "bloodpbi_table_stream_row_count",
+    "bloodpbi_table_stream_schema_ipc_into",
+    "bloodpbi_table_stream_next_into",
+    "bloodpbi_table_stream_close",
+    "bloodpbi_model_open",
+    "bloodpbi_model_tables_json_into",
+    "bloodpbi_model_open_table",
+    "bloodpbi_model_schema_ipc_into",
+    "bloodpbi_model_next_into",
+    "bloodpbi_model_close",
+    "bloodpbi_catalog_arrow_stream_open",
+    "bloodpbi_table_arrow_stream_open",
+    "bloodpbi_model_arrow_stream_open",
+}
+
+
+def run_program(program_path: Path, *arguments: str | Path) -> subprocess.CompletedProcess[bytes]:
+    """Runs the command line program and keeps its output.
+
+    Args:
+        program_path: The program.
+        arguments: The command line arguments.
+    """
+    return subprocess.run([program_path, *arguments], capture_output=True, check=False, timeout=60)
+
+
+def read_program_json(program_path: Path, *arguments: str | Path) -> dict[str, Any]:
+    """Runs a command that has to succeed and parses its JSON output.
+
+    Args:
+        program_path: The program.
+        arguments: The command line arguments.
+    """
+    result = run_program(program_path, *arguments)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def run_webassembly_host(
+    module_path: Path, artifact_path: Path, *stream_arguments: str
+) -> subprocess.CompletedProcess[bytes]:
+    """Runs the WebAssembly module on an artifact in Node.js, or skips the test without Node.js.
+
+    Args:
+        module_path: The WebAssembly module.
+        artifact_path: The artifact to read.
+        stream_arguments: The table and the format to stream, or nothing to inspect the artifact.
+    """
+    node_path = shutil.which("node")
+    if node_path is None:
+        pytest.skip("Install Node.js to run the WebAssembly module.")
+
+    host_path = Path(__file__).with_name("webassembly_host.mjs")
+    command = [node_path, host_path, module_path, artifact_path, *stream_arguments]
+    return subprocess.run(command, capture_output=True, check=False, timeout=60)
+
+
+def read_folder(directory: Path) -> dict[str, bytes]:
+    """Reads every file below a folder by relative path.
+
+    Args:
+        directory: The folder to read.
+    """
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes() for path in directory.rglob("*") if path.is_file()
+    }
+
+
+def read_json_lines(output: bytes) -> list[dict[str, Any]]:
+    """Parses JSON Lines.
+
+    Args:
+        output: One JSON object on each line.
+    """
+    return [json.loads(line) for line in output.split(b"\n") if line]
+
+
+def describe_definition() -> dict[str, Any]:
+    """Describes the TMSL source of the fixtures in the form of describe_model."""
+    model = fixture_builders.build_database_definition()["model"]
+    join_lines = fixture_builders.join_lines
+    return {
+        "culture": model["culture"],
+        "compatibility_level": fixture_builders.COMPATIBILITY_LEVEL,
+        "tables": [
+            {
+                "name": table["name"],
+                "description": table.get("description", ""),
+                "is_hidden": table.get("isHidden", False),
+                "lineage_tag": table["lineageTag"],
+                "columns": [
+                    {
+                        "name": column["name"],
+                        "kind": column.get("type", "data"),
+                        "data_type": column["dataType"],
+                        "source_column": column.get("sourceColumn", ""),
+                        "expression": column.get("expression", ""),
+                        "format_string": column.get("formatString", ""),
+                        "data_category": column.get("dataCategory", ""),
+                        "summarize_by": column["summarizeBy"],
+                        "lineage_tag": column["lineageTag"],
+                        "is_hidden": column.get("isHidden", False),
+                        "is_key": column.get("isKey", False),
+                    }
+                    for column in table["columns"]
+                ],
+                "measures": [
+                    {
+                        "name": measure["name"],
+                        "expression": join_lines(measure["expression"]),
+                        "description": measure.get("description", ""),
+                        "format_string": measure["formatString"],
+                        "display_folder": measure.get("displayFolder", ""),
+                        "lineage_tag": measure["lineageTag"],
+                    }
+                    for measure in table.get("measures", [])
+                ],
+                "partitions": [
+                    {
+                        "name": partition["name"],
+                        "kind": partition["source"]["type"],
+                        "mode": partition["mode"],
+                        "expression": join_lines(partition["source"]["expression"]),
+                    }
+                    for partition in table["partitions"]
+                ],
+                "hierarchies": [
+                    {
+                        "name": hierarchy["name"],
+                        "levels": [(level["ordinal"], level["name"], level["column"]) for level in hierarchy["levels"]],
+                    }
+                    for hierarchy in table.get("hierarchies", [])
+                ],
+            }
+            for table in model["tables"]
+        ],
+        "relationships": [
+            {
+                "name": relationship["name"],
+                "ends": (
+                    (relationship["fromTable"], relationship["fromColumn"], "many"),
+                    (relationship["toTable"], relationship["toColumn"], "one"),
+                ),
+                "cross_filter": "oneDirection",
+                "is_active": True,
+            }
+            for relationship in model["relationships"]
+        ],
+        "roles": [
+            {
+                "name": role["name"],
+                "model_permission": role["modelPermission"],
+                "filters": [
+                    (permission["name"], permission["filterExpression"]) for permission in role["tablePermissions"]
+                ],
+            }
+            for role in model["roles"]
+        ],
+        "expressions": [
+            (expression["name"], join_lines(expression["expression"])) for expression in model["expressions"]
+        ],
+    }
+
+
+def describe_model(model: dict[str, Any]) -> dict[str, Any]:
+    """Describes a decoded model without row number columns and inferred measure types.
+
+    Args:
+        model: The semantic model of an inspected artifact.
+    """
+    column_keys = (
+        "name",
+        "kind",
+        "data_type",
+        "source_column",
+        "expression",
+        "format_string",
+        "data_category",
+        "summarize_by",
+        "lineage_tag",
+        "is_hidden",
+        "is_key",
+    )
+    measure_keys = ("name", "expression", "description", "format_string", "display_folder", "lineage_tag")
+    return {
+        "culture": model["culture"],
+        "compatibility_level": model["compatibility_level"],
+        "tables": [
+            {
+                "name": table["name"],
+                "description": table["description"],
+                "is_hidden": table["is_hidden"],
+                "lineage_tag": table["lineage_tag"],
+                "columns": [
+                    {key: column[key] for key in column_keys}
+                    for column in table["columns"]
+                    if column["kind"] != "rowNumber"
+                ],
+                "measures": [{key: measure[key] for key in measure_keys} for measure in table["measures"]],
+                "partitions": [
+                    {key: partition[key] for key in ("name", "kind", "mode", "expression")}
+                    for partition in table["partitions"]
+                ],
+                "hierarchies": [
+                    {
+                        "name": hierarchy["name"],
+                        "levels": [(level["ordinal"], level["name"], level["column"]) for level in hierarchy["levels"]],
+                    }
+                    for hierarchy in table["hierarchies"]
+                ],
+            }
+            for table in model["tables"]
+        ],
+        "relationships": [
+            {
+                "name": relationship["name"],
+                "ends": (
+                    (relationship["from_table"], relationship["from_column"], relationship["from_cardinality"]),
+                    (relationship["to_table"], relationship["to_column"], relationship["to_cardinality"]),
+                ),
+                "cross_filter": relationship["cross_filter"],
+                "is_active": relationship["is_active"],
+            }
+            for relationship in model["relationships"]
+        ],
+        "roles": [
+            {
+                "name": role["name"],
+                "model_permission": role["model_permission"],
+                "filters": [
+                    (permission["table"], permission["filter_expression"]) for permission in role["table_permissions"]
+                ],
+            }
+            for role in model["roles"]
+        ],
+        "expressions": [(expression["name"], expression["expression"]) for expression in model["expressions"]],
+    }
+
+
+def write_converted_project(directory: Path, texts: dict[str, str]) -> Path:
+    """Writes converted TMDL as a Power BI project without a report.
+
+    Args:
+        directory: The project folder.
+        texts: The TMDL text of each file by path.
+    """
+    files = {f"Converted.SemanticModel/{path}": text.encode("utf-8") for path, text in texts.items()}
+    files["Converted.SemanticModel/definition.pbism"] = b'{"version": "4.2", "settings": {}}'
+    files["Converted.pbip"] = b'{"version": "1.0", "artifacts": []}'
+    fixture_builders.write_files(directory, files)
+    return directory / "Converted.pbip"
+
+
+@pytest.mark.parametrize("kind", CONTAINER_KINDS)
+def test_model_matches_its_source(kind: str, artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """Every container gives the model that its fixture was built from.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    artifact = inspect_artifact(library, artifact_paths[kind])
+
+    assert artifact["kind"] == kind
+    assert artifact["name"] == artifact_paths[kind].name
+    assert artifact["diagnostics"] == []
+    assert describe_model(artifact["semantic_model"]) == describe_definition()
+
+
+@pytest.mark.parametrize("kind", CONTAINER_KINDS)
+def test_converted_tmdl_keeps_the_model(
+    kind: str, artifact_paths: dict[str, Path], library: BloodPbiLibrary, tmp_path: Path
+) -> None:
+    """A project written from converted TMDL holds the same model as its source.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    texts = convert_to_tmdl(library, artifact_paths[kind])
+    project_path = write_converted_project(tmp_path, texts)
+
+    converted = inspect_artifact(library, project_path)
+    differences = diff_artifacts(library, artifact_paths[kind], project_path)
+
+    assert describe_model(converted["semantic_model"]) == describe_definition()
+    assert {change["object_type"] for change in differences["changes"]} == {"visual"}
+
+
+def test_report_matches_across_formats(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """The legacy layout and the PBIR folder give the same pages and field references.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    artifacts = [inspect_artifact(library, artifact_paths[kind]) for kind in CONTAINER_KINDS]
+    pages = [artifact["report"]["pages"] for artifact in artifacts]
+    chart, card = pages[0][0]["visuals"]
+    field_keys = ("origin", "role", "kind", "table", "name")
+
+    assert pages[0] == pages[1] == pages[2]
+    assert (pages[0][0]["id"], pages[0][0]["display_name"], pages[0][0]["width"]) == ("Page1", "Overview", 1280)
+    assert (chart["visual_type"], chart["title"], chart["height"]) == ("clusteredColumnChart", "Sales by region", 320.5)
+    assert [tuple(field[key] for key in field_keys) for field in chart["field_refs"]] == [
+        ("projection", "Category", "column", "Region", "Region Name"),
+        ("projection", "Y", "measure", "Sales", "Total Sales"),
+        ("sort", "", "measure", "Sales", "Total Sales"),
+    ]
+    assert [(field["table"], field["name"]) for field in card["field_refs"]] == [("Sales", BROKEN_MEASURE_NAME)]
+
+
+@pytest.mark.parametrize("kind", ("pbix", "pbit"))
+def test_mashup_matches_its_source(kind: str, artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """The binary DataMashup gives its queries, load flags and permissions.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    mashup = inspect_artifact(library, artifact_paths[kind])["mashup"]
+    queries = {query["name"]: query for query in mashup["queries"]}
+
+    assert list(queries) == ["SourceFolder", "Sales", "Staging Orders"]
+    assert queries["Sales"]["expression"] == fixture_builders.SALES_QUERY.replace("\n", "\r\n")
+    assert [query["is_load_enabled"] for query in mashup["queries"]] == [True, True, False]
+    assert queries["Staging Orders"]["description"] == "Orders & returns"
+    assert mashup["is_firewall_enabled"]
+    assert not mashup["can_evaluate_future_packages"]
+
+
+@pytest.mark.parametrize("compression", COMPRESSIONS)
+def test_storage_matches_every_file(compression: str, library: BloodPbiLibrary) -> None:
+    """The footprint of each column adds up the files that were stored for it.
+
+    Args:
+        compression: How the data model is stored.
+        library: The open library.
+    """
+    if compression != "none":
+        pytest.importorskip("xpress9")
+
+    source = fixture_builders.build_pbix(compression)
+    storage = inspect_artifact(library, source, name="Sales.pbix")["storage"]
+    footprints = {
+        (table["table"], column["column"]): (
+            table["row_count"],
+            column["distinct_count"],
+            column["data_bytes"],
+            column["dictionary_bytes"],
+            column["hierarchy_bytes"],
+        )
+        for table in storage["tables"]
+        for column in table["columns"]
+        if column["column"] != ROW_NUMBER_COLUMN_NAME
+    }
+
+    assert storage["compression"] == compression
+    assert (storage["compressed_bytes"] > 0) == (compression != "none")
+    assert footprints == {
+        (entry.table_name, entry.column_name): (
+            entry.row_count,
+            entry.distinct_count,
+            entry.data_bytes,
+            entry.dictionary_bytes,
+            entry.hierarchy_bytes,
+        )
+        for entry in COLUMN_STORAGES
+    }
+    assert storage["total_bytes"] == sum(
+        entry.data_bytes + entry.dictionary_bytes + entry.hierarchy_bytes for entry in COLUMN_STORAGES
+    )
+
+
+def test_audit_finds_the_planted_problems(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """The audit reports the broken card, the unused 5 MB column and the auto date table, and nothing else.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    report = audit_artifact(library, artifact_paths["pbix"])
+    findings = {finding["rule_id"]: finding for finding in report["findings"]}
+    unused_bytes = 5 * 1024 * 1024
+    date_table_bytes = sum(
+        entry.data_bytes + entry.dictionary_bytes + entry.hierarchy_bytes
+        for entry in COLUMN_STORAGES
+        if entry.table_name == DATE_TABLE_NAME
+    )
+
+    assert {rule_id: (finding["object_name"], finding["wasted_bytes"]) for rule_id, finding in findings.items()} == {
+        "broken-visual-ref": (f"Sales[{BROKEN_MEASURE_NAME}]", 0),
+        "unused-column": ("Sales[Order Comment]", unused_bytes),
+        "high-cardinality-column": ("Sales[Order Comment]", UNUSED_COLUMN_STORAGE.dictionary_bytes),
+        "auto-date-table-bloat": (DATE_TABLE_NAME, date_table_bytes),
+    }
+    assert len(report["findings"]) == len(findings)
+    assert findings["broken-visual-ref"]["path"] == "report/pages/Page1/visuals/v2"
+    assert report["counts"]["errors"] == 1
+    assert report["reclaimable_bytes"] == unused_bytes + date_table_bytes
+
+
+def test_formats_agree_on_every_change(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """The three formats of one model have no differences, and only the .pbix file adds stored bytes.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    template_to_report = diff_artifacts(library, artifact_paths["pbit"], artifact_paths["pbix"])
+    template_to_project = diff_artifacts(library, artifact_paths["pbit"], artifact_paths["pbip"])
+    report_to_project = diff_artifacts(library, artifact_paths["pbix"], artifact_paths["pbip"])
+
+    assert template_to_report["changes"] == []
+    assert template_to_project["changes"] == []
+    assert report_to_project["changes"] == []
+    assert template_to_report["storage"]["delta_bytes"] > 0
+    assert template_to_project["storage"]["delta_bytes"] == 0
+
+
+@pytest.mark.parametrize("kind", CONTAINER_KINDS)
+def test_program_matches_the_library(
+    kind: str, artifact_paths: dict[str, Path], command_line_path: Path, library: BloodPbiLibrary
+) -> None:
+    """The inspect, audit and expressions commands print what the C ABI returns.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+    """
+    path = artifact_paths[kind]
+    extracted = run_program(command_line_path, "expressions", path)
+    inspected = read_program_json(command_line_path, "inspect", path)
+    expected = inspect_artifact(library, path)
+
+    for part in ("kind", "name", "semantic_model", "report", "mashup", "storage", "diagnostics"):
+        assert inspected[part] == expected[part]
+    assert read_program_json(command_line_path, "audit", path) == audit_artifact(library, path)
+    assert extracted.returncode == 0
+    assert read_json_lines(extracted.stdout) == extract_expressions(library, path)
+
+
+def test_program_loads_a_project_folder(artifact_paths: dict[str, Path], command_line_path: Path) -> None:
+    """The folder around a .pbip file gives the same model as the file.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+    """
+    project_path = artifact_paths["pbip"]
+    from_folder = read_program_json(command_line_path, "inspect", project_path.parent)
+    from_file = read_program_json(command_line_path, "inspect", project_path)
+
+    assert from_folder["semantic_model"] == from_file["semantic_model"]
+    assert from_folder["report"] == from_file["report"]
+
+
+def test_program_fails_on_an_audit_error(artifact_paths: dict[str, Path], command_line_path: Path) -> None:
+    """The --fail-on-error option changes the exit status only when a finding is an error.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+    """
+    broken = run_program(command_line_path, "audit", "--fail-on-error", artifact_paths["pbit"])
+    tolerated = run_program(command_line_path, "audit", artifact_paths["pbit"])
+    healthy = run_program(command_line_path, "audit", "--fail-on-error", artifact_paths["healthy"])
+
+    assert broken.returncode == 1
+    assert broken.stdout == tolerated.stdout
+    assert tolerated.returncode == 0
+    assert healthy.returncode == 0
+    assert json.loads(healthy.stdout)["counts"]["errors"] == 0
+
+
+def test_program_prints_findings_as_lines(artifact_paths: dict[str, Path], command_line_path: Path) -> None:
+    """The --jsonl option prints the findings of the JSON report.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+    """
+    report = read_program_json(command_line_path, "audit", artifact_paths["pbix"])
+    result = run_program(command_line_path, "audit", "--jsonl", artifact_paths["pbix"])
+    expected = [{"artifact_name": report["artifact_name"], **finding} for finding in report["findings"]]
+
+    assert result.returncode == 0
+    assert read_json_lines(result.stdout) == expected
+
+
+def test_program_extracts_every_expression(artifact_paths: dict[str, Path], command_line_path: Path) -> None:
+    """The expressions output holds each M and DAX text of the fixture once, with its own identifier.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+    """
+    result = run_program(command_line_path, "expressions", artifact_paths["pbit"])
+    expressions = read_json_lines(result.stdout)
+
+    assert sorted((entry["source_lang"], entry["kind"], entry["table"], entry["name"]) for entry in expressions) == [
+        ("dax", "calculatedColumn", DATE_TABLE_NAME, "Year"),
+        ("dax", "calculatedColumn", "Sales", "Margin"),
+        ("dax", "calculatedTable", DATE_TABLE_NAME, DATE_TABLE_NAME),
+        ("dax", "measure", "Sales", "Margin %"),
+        ("dax", "measure", "Sales", "Order Count"),
+        ("dax", "measure", "Sales", "Total Sales"),
+        ("dax", "rlsFilter", "Region", "Core Europe"),
+        ("m_query", "mashupQuery", "", "Sales"),
+        ("m_query", "mashupQuery", "", "SourceFolder"),
+        ("m_query", "mashupQuery", "", "Staging Orders"),
+        ("m_query", "partition", "Region", "Region"),
+        ("m_query", "partition", "Sales", "Sales"),
+        ("m_query", "sharedExpression", "", "SourceFolder"),
+    ]
+    assert len({entry["id"] for entry in expressions}) == len(expressions)
+    assert all(entry["text"] == entry["expression"] for entry in expressions)
+
+
+@pytest.mark.parametrize("file_format", ("parquet", "ipc"))
+def test_program_exports_the_catalog(
+    file_format: str,
+    artifact_paths: dict[str, Path],
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """The export-catalog command writes the twelve tables that the C ABI returns.
+
+    Args:
+        file_format: The format of the files.
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    source = artifact_paths["pbix"]
+    result = run_program(command_line_path, "export-catalog", "--out-dir", tmp_path, "--format", file_format, source)
+
+    assert result.returncode == 0, result.stderr
+    assert {path.name for path in tmp_path.iterdir()} == {f"{name}.{file_format}" for name in CATALOG_TABLE_NAMES}
+    for table_name in CATALOG_TABLE_NAMES:
+        exported_bytes = (tmp_path / f"{table_name}.{file_format}").read_bytes()
+        assert exported_bytes == export_catalog_table(library, source, table_name, file_format)
+
+
+def test_program_converts_to_tmdl(
+    artifact_paths: dict[str, Path], command_line_path: Path, library: BloodPbiLibrary, tmp_path: Path
+) -> None:
+    """The convert-tmdl command writes the files that the C ABI returns.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmp_path, artifact_paths["pbix"])
+    written = {
+        path.relative_to(tmp_path).as_posix(): path.read_bytes().decode("utf-8")
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    }
+
+    assert result.returncode == 0, result.stderr
+    assert written == convert_to_tmdl(library, artifact_paths["pbix"])
+
+
+def test_program_compares_two_artifacts(
+    artifact_paths: dict[str, Path], command_line_path: Path, library: BloodPbiLibrary
+) -> None:
+    """The diff command reports the one visual that changed.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+    """
+    before_path = artifact_paths["pbit"]
+    after_path = artifact_paths["healthy"]
+    differences = read_program_json(command_line_path, "diff", before_path, after_path)
+
+    assert differences == diff_artifacts(library, before_path, after_path)
+    assert differences["changes"] == [
+        {
+            "kind": "modified",
+            "object_type": "visual",
+            "object_name": "v2",
+            "path": "report/pages/Page1/visuals/v2",
+            "changed_properties": ["field_refs"],
+        }
+    ]
+
+
+def test_program_refuses_a_damaged_file(command_line_path: Path, tmp_path: Path) -> None:
+    """A truncated .pbix file gives an error message and no output.
+
+    Args:
+        command_line_path: The command line program.
+        tmp_path: The folder of this test.
+    """
+    damaged_path = tmp_path / "Damaged.pbix"
+    damaged_path.write_bytes(fixture_builders.build_pbix()[:100_000])
+    result = run_program(command_line_path, "inspect", damaged_path)
+
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert result.stderr
+
+
+@pytest.mark.parametrize("kind", CONTAINER_KINDS)
+def test_catalog_reads_alike_in_both_formats(
+    kind: str, artifact_paths: dict[str, Path], library: BloodPbiLibrary
+) -> None:
+    """Arrow finds the rows in the IPC streams that DuckDB finds in the Parquet files, without NULLs.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    streams = export_catalog(library, artifact_paths[kind], "ipc")
+    files = export_catalog(library, artifact_paths[kind], "parquet")
+
+    assert tuple(streams) == tuple(files) == CATALOG_TABLE_NAMES
+    for table_name, stream in streams.items():
+        table = read_ipc(stream)
+        assert_same_rows(files[table_name], table)
+        assert not any(field.nullable for field in table.schema)
+        assert stream == export_catalog_table(library, artifact_paths[kind], table_name, "ipc")
+        assert files[table_name] == export_catalog_table(library, artifact_paths[kind], table_name, "parquet")
+
+
+def test_catalog_holds_the_fixture(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """The catalog tables of the .pbix file hold the rows that the fixture stored.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    tables = {
+        table_name: read_ipc(stream).to_pylist()
+        for table_name, stream in export_catalog(library, artifact_paths["pbix"], "ipc").items()
+    }
+
+    assert all(tables.values())
+    assert [(row["table_name"], row["column_name"]) for row in tables["columns"] if row["kind"] != "rowNumber"] == [
+        (table["name"], column["name"])
+        for table in fixture_builders.build_database_definition()["model"]["tables"]
+        for column in table["columns"]
+    ]
+    assert [
+        (row["distinct_count"], row["total_bytes"])
+        for row in tables["storage_footprints"]
+        if row["column_name"] == "Order Comment"
+    ] == [(UNUSED_COLUMN_STORAGE.distinct_count, 5 * 1024 * 1024)]
+    assert [(row["visual_id"], row["height"]) for row in tables["visuals"]] == [("v1", 320.5), ("v2", 120.0)]
+
+
+def test_duckdb_queries_exported_files(
+    artifact_paths: dict[str, Path], command_line_path: Path, tmp_path: Path
+) -> None:
+    """DuckDB joins the findings and footprints that the program exported.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        tmp_path: The folder of this test.
+    """
+    result = run_program(command_line_path, "export-catalog", "--out-dir", tmp_path, artifact_paths["pbix"])
+    assert result.returncode == 0, result.stderr
+
+    query = """
+        SELECT finding.object_name, footprint.total_bytes, footprint.row_count
+        FROM read_parquet($findings) AS finding
+        JOIN read_parquet($footprints) AS footprint
+            ON finding.object_name = footprint.table_name || '[' || footprint.column_name || ']'
+        WHERE finding.rule_id = 'unused-column' AND finding.wasted_bytes = footprint.total_bytes
+    """
+    parameters = {
+        "findings": str(tmp_path / "audit_findings.parquet"),
+        "footprints": str(tmp_path / "storage_footprints.parquet"),
+    }
+    with duckdb.connect() as connection:
+        rows = connection.execute(query, parameters).fetchall()
+    assert rows == [("Sales[Order Comment]", 5 * 1024 * 1024, UNUSED_COLUMN_STORAGE.row_count)]
+
+
+@pytest.mark.parametrize("access", [mmap.ACCESS_COPY, mmap.ACCESS_READ], ids=["copy-on-write", "read-only"])
+def test_library_reads_borrowed_memory(access: int, artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """A mapped file, a bytearray and memoryviews decode like bytes and stay unchanged.
+
+    Args:
+        access: The access mode of the mapping.
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    path = artifact_paths["pbix"]
+    content = path.read_bytes()
+    expected = library.inspect_bytes(path.name, "", content)
+
+    with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=access) as mapping:
+        assert library.inspect_bytes(path.name, "", mapping) == expected
+        with memoryview(mapping) as view:
+            assert library.inspect_bytes(path.name, "", view) == expected
+        assert mapping[:] == content
+
+    source = bytearray(content)
+    assert library.inspect_bytes(path.name, "", source) == expected
+    assert library.inspect_bytes(path.name, "", memoryview(source)) == expected
+    assert library.inspect_bytes(path.name, "", memoryview(b"head" + content)[4:]) == expected
+    assert source == content
+
+
+@pytest.mark.parametrize("file_format", ["parquet", "ipc"])
+@pytest.mark.parametrize("kind", CONTAINER_KINDS)
+def test_exported_catalog_matches_the_program(
+    kind: str,
+    file_format: str,
+    artifact_paths: dict[str, Path],
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """One library call gives the twelve files that the export-catalog command writes.
+
+    Args:
+        kind: The container format.
+        file_format: The format of the files.
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    source = artifact_paths[kind]
+    result = run_program(command_line_path, "export-catalog", "--out-dir", tmp_path, "--format", file_format, source)
+    contents = export_catalog(library, source, file_format)
+
+    assert result.returncode == 0, result.stderr
+    assert read_folder(tmp_path) == {f"{name}.{file_format}": content for name, content in contents.items()}
+
+
+@pytest.mark.parametrize("kind", CONTAINER_KINDS)
+def test_written_tmdl_is_not_overwritten(
+    kind: str, artifact_paths: dict[str, Path], command_line_path: Path, library: BloodPbiLibrary, tmp_path: Path
+) -> None:
+    """The convert-tmdl command writes the texts of the C ABI once and refuses to write them twice.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    arguments = ("convert-tmdl", "--out-dir", tmp_path, artifact_paths[kind])
+    first_result = run_program(command_line_path, *arguments)
+    written_files = read_folder(tmp_path)
+    second_result = run_program(command_line_path, *arguments)
+
+    assert first_result.returncode == 0, first_result.stderr
+    assert {path: content.decode("utf-8") for path, content in written_files.items()} == convert_to_tmdl(
+        library, artifact_paths[kind]
+    )
+    assert second_result.returncode == 2
+    assert b"already exists" in second_result.stderr
+    assert read_folder(tmp_path) == written_files
+
+
+def test_library_reports_typed_errors(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """Each kind of refused input gives its own return code.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    with pytest.raises(BloodPbiError) as unknown_kind:
+        inspect_artifact(library, b"{}", kind_hint="spreadsheet")
+    with pytest.raises(BloodPbiError) as damaged_input:
+        inspect_artifact(library, b"not a Power BI file")
+    with pytest.raises(BloodPbiError) as unknown_table:
+        export_catalog_table(library, artifact_paths["pbit"], "calendars")
+    with pytest.raises(BloodPbiError) as unknown_format:
+        export_catalog(library, artifact_paths["pbix"], "csv")
+    with pytest.raises(BloodPbiError) as missing_model:
+        convert_to_tmdl(library, fixture_builders.build_data_mashup(), kind_hint="dataMashup")
+
+    errors = (unknown_kind, damaged_input, unknown_table, unknown_format, missing_model)
+    assert [error.value.return_code for error in errors] == [-1, -2, -3, -1, -5]
+
+
+def test_library_grows_a_small_buffer(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
+    """A one-byte first buffer gives the same output as a large one.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        library: The open library.
+    """
+    source = artifact_paths["pbix"]
+    with BloodPbiLibrary(library.library_path, initial_buffer_bytes=1) as small_library:
+        small_output = export_catalog_table(small_library, source, "expressions")
+
+    assert small_output == export_catalog_table(library, source, "expressions")
+
+
+def read_variable_integer(content: bytes, position: int) -> tuple[int, int]:
+    """Reads an unsigned LEB128 integer and gives the position after it.
+
+    Args:
+        content: The bytes to read from.
+        position: The position of the first byte.
+    """
+    value = 0
+    shift = 0
+    while True:
+        byte = content[position]
+        position += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80:
+            return value, position
+
+
+def read_webassembly_sections(module: bytes) -> list[tuple[int, bytes]]:
+    """Splits a WebAssembly binary into its sections.
+
+    Args:
+        module: The bytes of the module.
+    """
+    sections = []
+    position = len(WEBASSEMBLY_MAGIC)
+    while position < len(module):
+        section_identifier = module[position]
+        section_size, position = read_variable_integer(module, position + 1)
+        assert position + section_size <= len(module)
+        sections.append((section_identifier, module[position : position + section_size]))
+        position += section_size
+    return sections
+
+
+def read_function_exports(section: bytes) -> set[str]:
+    """Lists the functions of a WebAssembly export section.
+
+    Args:
+        section: The content of the section.
+    """
+    names = set()
+    export_count, position = read_variable_integer(section, 0)
+    for _ in range(export_count):
+        name_size, position = read_variable_integer(section, position)
+        name = section[position : position + name_size].decode("utf-8")
+        export_kind = section[position + name_size]
+        _, position = read_variable_integer(section, position + name_size + 1)
+        if export_kind == FUNCTION_EXPORT:
+            names.add(name)
+
+    assert position == len(section)
+    return names
+
+
+def test_webassembly_module_is_freestanding(webassembly_path: Path) -> None:
+    """The module is well formed, imports nothing and exports the whole C ABI.
+
+    Args:
+        webassembly_path: The WebAssembly module.
+    """
+    module = webassembly_path.read_bytes()
+    assert module.startswith(WEBASSEMBLY_MAGIC)
+
+    sections = [section for section in read_webassembly_sections(module) if section[0] != 0]
+    section_places = [WEBASSEMBLY_SECTION_ORDER.index(identifier) for identifier, _ in sections]
+    sections_by_identifier = dict(sections)
+
+    assert section_places == sorted(set(section_places))
+    assert read_variable_integer(sections_by_identifier.get(IMPORT_SECTION, b"\0"), 0)[0] == 0
+    assert ABI_SYMBOLS <= read_function_exports(sections_by_identifier[EXPORT_SECTION])
+
+
+@pytest.mark.parametrize("kind", ("pbix", "pbit"))
+def test_webassembly_matches_the_library(
+    kind: str, artifact_paths: dict[str, Path], library: BloodPbiLibrary, webassembly_path: Path
+) -> None:
+    """The module runs without imports and decodes a file to the same JSON as the shared library.
+
+    Args:
+        kind: The container format.
+        artifact_paths: The artifact of each format.
+        library: The open library.
+        webassembly_path: The WebAssembly module.
+    """
+    path = artifact_paths[kind]
+    result = run_webassembly_host(webassembly_path, path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == library.inspect_bytes(path.name, "", path.read_bytes())
+
+
+def test_webassembly_host_writes_large_output(library: BloodPbiLibrary, webassembly_path: Path, tmp_path: Path) -> None:
+    """The host writes every byte of a JSON document that is larger than a pipe buffer.
+
+    Args:
+        library: The open library.
+        webassembly_path: The WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    measure_names = [f"Large Measure {index}" for index in range(LARGE_MEASURE_COUNT)]
+    definition = fixture_builders.build_database_definition()
+    definition["model"]["tables"][0]["measures"] = [
+        {"name": name, "expression": f"SUM ( Sales[Net Amount] ) + {index}"} for index, name in enumerate(measure_names)
+    ]
+    path = tmp_path / "model.bim"
+    path.write_text(fixture_builders.encode_json(definition), encoding="utf-8")
+
+    expected = library.inspect_bytes(path.name, "", path.read_bytes())
+    result = run_webassembly_host(webassembly_path, path)
+
+    assert len(expected) > LARGE_OUTPUT_BYTES
+    assert result.returncode == 0, result.stderr
+    assert len(result.stdout) == len(expected)
+    assert result.stdout == expected
+
+    sales_table = json.loads(result.stdout)["semantic_model"]["tables"][0]
+    assert [measure["name"] for measure in sales_table["measures"]] == measure_names
+
+
+def test_dataflow_model_json_matches_across_cli_library_webassembly_and_tmdl(
+    artifact_paths: dict[str, Path],
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Gen1 model.json decodes identically across CLI, C ABI, WebAssembly, catalog export and TMDL round-trip.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    source = artifact_paths["dataflow"]
+    raw_bytes = source.read_bytes()
+    inspected = read_program_json(command_line_path, "inspect", source)
+
+    assert inspected["kind"] == "dataflow"
+    assert inspected == inspect_artifact(library, source)
+    assert inspected == inspect_artifact(library, raw_bytes, name="model.json", kind_hint="PBI_DATAFLOW")
+    wasm_result = run_webassembly_host(webassembly_path, source)
+    assert wasm_result.returncode == 0, wasm_result.stderr
+    assert json.loads(wasm_result.stdout) == inspected
+
+    tables = inspected["semantic_model"]["tables"]
+    assert [(table["name"], len(table["columns"]), len(table["partitions"])) for table in tables] == [
+        ("Sales", 5, 1),
+        ("Region", 3, 1),
+    ]
+    assert tables[0]["columns"][1]["data_type"] == "dateTime"
+    assert tables[1]["partitions"][0]["kind"] == "entity"
+    assert inspected["semantic_model"]["relationships"][0]["from_table"] == "Sales"
+    assert inspected["mashup"]["is_firewall_enabled"] is True
+    assert [
+        (query["name"], query["query_group"], query["is_load_enabled"]) for query in inspected["mashup"]["queries"]
+    ] == [
+        ("SourceFolder", "", False),
+        ("Staging Orders", "Transform", False),
+        ("Sales", "Transform\\Facts", True),
+    ]
+
+    expressions_result = run_program(command_line_path, "expressions", source)
+    assert expressions_result.returncode == 0, expressions_result.stderr
+    expressions = read_json_lines(expressions_result.stdout)
+    assert expressions == extract_expressions(library, source)
+    assert [(entry["source_lang"], entry["kind"], entry["name"]) for entry in expressions] == [
+        ("m_query", "mashupQuery", "SourceFolder"),
+        ("m_query", "mashupQuery", "Staging Orders"),
+        ("m_query", "mashupQuery", "Sales"),
+    ]
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_result = run_program(
+        command_line_path, "export-catalog", "--out-dir", catalog_dir, "--format", "parquet", source
+    )
+    assert catalog_result.returncode == 0, catalog_result.stderr
+    library_catalog = export_catalog(library, source, "parquet")
+    assert read_folder(catalog_dir) == {f"{name}.parquet": content for name, content in library_catalog.items()}
+
+    with duckdb.connect() as connection:
+        mashup_rows = connection.execute(
+            "SELECT query_name, query_group, is_load_enabled FROM read_parquet(?) ORDER BY query_name",
+            [str(catalog_dir / "mashup_queries.parquet")],
+        ).fetchall()
+        assert mashup_rows == [
+            ("Sales", "Transform\\Facts", True),
+            ("SourceFolder", "", False),
+            ("Staging Orders", "Transform", False),
+        ]
+
+    tmdl_dir = tmp_path / "tmdl"
+    tmdl_result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_dir, source)
+    assert tmdl_result.returncode == 0, tmdl_result.stderr
+    assert {path: content.decode("utf-8") for path, content in read_folder(tmdl_dir).items()} == convert_to_tmdl(
+        library, source
+    )
+    diff_report = read_program_json(command_line_path, "diff", source, tmdl_dir)
+    assert diff_report["changes"] == []
+    assert diff_report == diff_artifacts(library, source, tmdl_dir)
+
+
+def test_dataflow_gen2_folder_and_standalone_pq_extract_queries(
+    artifact_paths: dict[str, Path],
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Fabric Dataflow Gen2 folders and standalone .pq files decode queries across CLI, C ABI and WebAssembly.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    gen2_folder = artifact_paths["dataflow_gen2"]
+    cli_inspected = read_program_json(command_line_path, "inspect", gen2_folder)
+    cabi_inspected = inspect_artifact(library, gen2_folder)
+
+    assert cli_inspected["kind"] == "dataflow"
+    assert cli_inspected["semantic_model"] is None
+    assert cli_inspected["mashup"] == cabi_inspected["mashup"]
+    assert cli_inspected["mashup"]["is_firewall_enabled"] is False
+    assert [
+        (query["name"], query["query_group"], query["is_load_enabled"])
+        for query in cli_inspected["mashup"]["queries"]
+    ] == [
+        ("SourceFolder", "", False),
+        ("Staging Orders", "Curated", False),
+        ("Sales", "Curated", True),
+    ]
+
+    refused_tmdl = run_program(command_line_path, "convert-tmdl", "--out-dir", tmp_path / "no-model", gen2_folder)
+    assert refused_tmdl.returncode == 2
+    assert b"holds no semantic model" in refused_tmdl.stderr
+
+    standalone_pq = gen2_folder / "mashup.pq"
+    pq_inspected = read_program_json(command_line_path, "inspect", standalone_pq)
+    wasm_result = run_webassembly_host(webassembly_path, standalone_pq)
+    assert wasm_result.returncode == 0, wasm_result.stderr
+    assert json.loads(wasm_result.stdout) == pq_inspected
+    assert [query["name"] for query in pq_inspected["mashup"]["queries"]] == [
+        "SourceFolder",
+        "Staging Orders",
+        "Sales",
+    ]

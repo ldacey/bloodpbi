@@ -1,0 +1,19 @@
+/// Typed failures shared by the decoders.
+namespace bloodpbi.model
+
+/// Input that a decoder refused. The offset at counts bytes from the start of the input.
+@derive(Copy, Eq, Show)
+pub struct DecodeError {
+    pub kind: DecodeError.Kind
+    pub at: u64
+}
+
+/// Why a decoder refused its input.
+@derive(Copy, Eq, Show)
+pub enum DecodeError.Kind {
+    Truncated
+    OddLength
+    UnpairedSurrogate
+    InvalidUtf8
+    EmbeddedNul
+}

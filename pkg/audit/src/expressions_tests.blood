@@ -1,0 +1,94 @@
+/// Tests for extracting M, DAX and native SQL code.
+namespace bloodpbi.audit
+
+priv fn expression_artifact() -> bloodpbi.model.Artifact {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [bloodpbi.model.Table {
+            name: "Sales"
+            columns: [
+                bloodpbi.model.Column { name: "Amount" },
+                bloodpbi.model.Column { name: "Margin", kind: .Calculated, expression: "[Amount] * 0.2" },
+            ]
+            measures: [
+                bloodpbi.model.Measure { name: "Total", expression: "SUM(Sales[Amount])" },
+                bloodpbi.model.Measure { name: "Blank", expression: "  " },
+            ]
+            partitions: [
+                bloodpbi.model.Partition { name: "Sales-m", kind: .M, expression: "let Source = 1 in Source" },
+                bloodpbi.model.Partition { name: "Sales-dax", kind: .Calculated, expression: "ROW(\"x\", 1)" },
+                bloodpbi.model.Partition { name: "Sales-sql", kind: .Query, expression: "select 1" },
+                bloodpbi.model.Partition { name: "Sales-blank", kind: .Query, expression: " \n" },
+                bloodpbi.model.Partition { name: "Sales-entity", kind: .Entity, expression: "ignored" },
+            ]
+            calculation_items: [bloodpbi.model.CalculationItem { name: "YTD", expression: "SELECTEDMEASURE()" }]
+        }]
+        expressions: [bloodpbi.model.SharedExpression { name: "Server", expression: "\"db\"" }]
+        roles: [bloodpbi.model.Role {
+            name: "Region"
+            table_permissions: [bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Amount] > 0" }]
+        }]
+    }
+    bloodpbi.model.Artifact {
+        kind: .Pbix
+        semantic_model: .Some(model)
+        mashup: .Some(bloodpbi.model.MashupPackage {
+            queries: [bloodpbi.model.MashupQuery { name: "Sales", expression: "let Source = 2 in Source" }]
+        })
+    }
+}
+
+test "extract_expressions covers every kind with its language and mode" {
+    let extracted = extract_expressions(expression_artifact())
+    let labels = [
+        "${expression.source_lang} ${expression.mode} ${expression.kind} ${expression.path}" for expression in extracted
+    ]
+    assert labels == [
+        "m_query expr partition tables/Sales/partitions/Sales-m",
+        "dax expr calculatedTable tables/Sales/partitions/Sales-dax",
+        "tsql stmt nativeQuery tables/Sales/partitions/Sales-sql",
+        "dax expr calculatedColumn tables/Sales/columns/Margin",
+        "dax expr measure tables/Sales/measures/Total",
+        "dax expr calculationItem tables/Sales/calculationItems/YTD",
+        "m_query expr sharedExpression expressions/Server",
+        "dax expr rlsFilter roles/Region/tables/Sales",
+        "m_query expr mashupQuery mashup/queries/Sales",
+    ]
+    assert extracted[2].expression == "select 1"
+    assert extracted[4].expression == "SUM(Sales[Amount])"
+    assert extracted[4].table == "Sales"
+}
+
+test "identifiers are repeatable, distinct and independent of the text" {
+    let first = extract_expressions(expression_artifact())
+    let edited = expression_artifact()
+    if edited.semantic_model is .Some(model) {
+        let changed = model.clone()
+        changed.tables[0].measures[0].expression = "SUM(Sales[Margin])"
+        changed.tables[0].name = "SALES"
+        edited.semantic_model = .Some(changed)
+    }
+    let second = extract_expressions(edited)
+    assert [expression.id.clone() for expression in first] == [expression.id.clone() for expression in second]
+
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for expression in first {
+        assert expression.id.starts_with("${expression.kind}-")
+        assert ids.insert(expression.id.clone())
+    }
+}
+
+test "identifiers cannot be confused across a table and name boundary" {
+    assert expression_id(.Measure, "ab", "c") != expression_id(.Measure, "a", "bc")
+    assert expression_id(.Measure, "a", "b") != expression_id(.CalculatedColumn, "a", "b")
+}
+
+test "objects that share a name get numbered identifiers" {
+    let model = bloodpbi.model.SemanticModel {
+        expressions: [
+            bloodpbi.model.SharedExpression { name: "P", expression: "1" },
+            bloodpbi.model.SharedExpression { name: "p", expression: "2" },
+        ]
+    }
+    let extracted = extract_expressions(bloodpbi.model.Artifact { kind: .Bim, semantic_model: .Some(model) })
+    assert extracted[1].id == "${extracted[0].id}-2"
+}

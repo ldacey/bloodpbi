@@ -1,0 +1,547 @@
+/// Compares two artifacts by meaning, ignoring order, lineage tags and generated relationship names.
+namespace bloodpbi.export
+
+/// What happened to an object between two artifacts.
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    Added
+    Removed
+    Modified
+}
+
+/// The stable name used in exported diffs.
+pub fn ChangeKind.as_str(kind: ChangeKind) -> str {
+    match kind {
+        .Added => "added",
+        .Removed => "removed",
+        .Modified => "modified",
+    }
+}
+
+/// The kind of object a change is about.
+@derive(Copy, Eq, Show)
+pub enum DiffObject {
+    Table
+    Column
+    Measure
+    Relationship
+    Role
+    Visual
+}
+
+/// Every DiffObject in the order a diff lists them.
+pub const DiffObject.ALL: [DiffObject; 6] = [
+    DiffObject.Table,
+    DiffObject.Column,
+    DiffObject.Measure,
+    DiffObject.Relationship,
+    DiffObject.Role,
+    DiffObject.Visual,
+]
+
+/// The stable name used in exported diffs.
+pub fn DiffObject.as_str(object: DiffObject) -> str {
+    match object {
+        .Table => "table",
+        .Column => "column",
+        .Measure => "measure",
+        .Relationship => "relationship",
+        .Role => "role",
+        .Visual => "visual",
+    }
+}
+
+/// One added, removed or modified object. Only a modified one lists changed properties.
+@derive(Eq, Show)
+pub struct ModelChange {
+    pub kind: ChangeKind
+    pub object: DiffObject
+    pub object_name: str
+    pub path: str
+    pub changed_properties: Vec<str> = []
+}
+
+/// The stored size of a table or column in both artifacts. A whole table has an empty column.
+@derive(Eq, Show)
+pub struct ByteDelta {
+    pub table: str
+    pub column: str = ""
+    pub before_bytes: u64 = 0
+    pub after_bytes: u64 = 0
+    pub delta_bytes: i64 = 0
+}
+
+/// The differences between two artifacts. Tables and columns of equal size have no byte delta.
+@derive(Eq, Show)
+pub struct ModelDiff {
+    pub before_name: str = ""
+    pub after_name: str = ""
+    pub changes: Vec<ModelChange> = []
+    pub before_bytes: u64 = 0
+    pub after_bytes: u64 = 0
+    pub delta_bytes: i64 = 0
+    pub byte_deltas: Vec<ByteDelta> = []
+}
+
+/// How many objects of one kind changed in one way.
+pub fn ModelDiff.count(diff: ModelDiff, object: DiffObject, kind: ChangeKind) -> u64 {
+    diff.changes.count { change => change.object == object && change.kind == kind }
+}
+
+/// The matching positions of one object in two lists. A missing side is None.
+@derive(Copy, Eq, Show)
+priv struct Pairing {
+    before: Option<u64>
+    after: Option<u64>
+}
+
+/// An object with the names that identify it.
+priv struct Named<T> {
+    key: str
+    label: str
+    path: str
+    item: T
+}
+
+/// A measure with the table that holds it.
+priv struct OwnedMeasure {
+    table: str
+    measure: bloodpbi.model.Measure
+}
+
+/// Compares two artifacts. A part that one side does not hold counts as empty. A measure is matched
+/// by name across tables, and a relationship by its two ends.
+pub fn diff_artifacts(before: bloodpbi.model.Artifact, after: bloodpbi.model.Artifact) -> ModelDiff {
+    let diff = ModelDiff { before_name: before.name.clone(), after_name: after.name.clone() }
+    let before_model = before.semantic_model ?? bloodpbi.model.SemanticModel {}
+    let after_model = after.semantic_model ?? bloodpbi.model.SemanticModel {}
+
+    let tables = compare_objects(.Table, named_tables(before_model), named_tables(after_model), changed_table_properties)
+    let columns = compare_objects(
+        .Column,
+        named_columns(before_model),
+        named_columns(after_model),
+        changed_column_properties,
+    )
+    let measures = compare_objects(
+        .Measure,
+        named_measures(before_model),
+        named_measures(after_model),
+        changed_measure_properties,
+    )
+    let relationships = compare_objects(
+        .Relationship,
+        named_relationships(before_model),
+        named_relationships(after_model),
+        changed_relationship_properties,
+    )
+    let roles = compare_objects(.Role, named_roles(before_model), named_roles(after_model), changed_role_properties)
+    let visuals = compare_objects(.Visual, named_visuals(before), named_visuals(after), changed_visual_properties)
+    diff.changes.append_move(move tables)
+    diff.changes.append_move(move columns)
+    diff.changes.append_move(move measures)
+    diff.changes.append_move(move relationships)
+    diff.changes.append_move(move roles)
+    diff.changes.append_move(move visuals)
+
+    let before_storage = before.storage ?? bloodpbi.model.StorageSummary {}
+    let after_storage = after.storage ?? bloodpbi.model.StorageSummary {}
+    diff.before_bytes = before_storage.total_bytes()
+    diff.after_bytes = after_storage.total_bytes()
+    diff.delta_bytes = signed_difference(diff.before_bytes, diff.after_bytes)
+    diff.byte_deltas = compare_storage(before_storage, after_storage)
+    diff
+}
+
+/// Encodes a diff as one JSON object with a summary, the changes and the byte deltas.
+pub fn to_diff_json(diff: ModelDiff) -> str {
+    let json = new_json()
+    open_json(mut json, '{')
+    put_text(mut json, "before_name", diff.before_name)
+    put_text(mut json, "after_name", diff.after_name)
+    put_object(mut json, "summary") { mut json =>
+        for object in DiffObject.ALL {
+            put_object(mut json, object.as_str()) { mut json =>
+                put_count(mut json, "added", diff.count(object, .Added))
+                put_count(mut json, "removed", diff.count(object, .Removed))
+                put_count(mut json, "modified", diff.count(object, .Modified))
+            }
+        }
+    }
+    put_objects(mut json, "changes", diff.changes) { mut json, change =>
+        put_text(mut json, "kind", change.kind.as_str())
+        put_text(mut json, "object_type", change.object.as_str())
+        put_text(mut json, "object_name", change.object_name)
+        put_text(mut json, "path", change.path)
+        put_texts(mut json, "changed_properties", change.changed_properties)
+    }
+    put_object(mut json, "storage") { mut json =>
+        put_count(mut json, "before_bytes", diff.before_bytes)
+        put_count(mut json, "after_bytes", diff.after_bytes)
+        put_integer(mut json, "delta_bytes", diff.delta_bytes)
+        put_objects(mut json, "deltas", diff.byte_deltas) { mut json, delta =>
+            put_text(mut json, "table", delta.table)
+            put_text(mut json, "column", delta.column)
+            put_count(mut json, "before_bytes", delta.before_bytes)
+            put_count(mut json, "after_bytes", delta.after_bytes)
+            put_integer(mut json, "delta_bytes", delta.delta_bytes)
+        }
+    }
+    close_json(mut json, '}')
+    finish_json(json)
+}
+
+/// Pairs equal keys without ASCII case, in the order of the first list, then the additions. The
+/// second use of a key pairs with the second use on the other side.
+priv fn pair_keys(before: Vec<str>, after: Vec<str>) -> Vec<Pairing> {
+    let before_keys = bloodpbi.audit.number_repeats([bloodpbi.model.to_ascii_lower(key) for key in before], "\0")
+    let after_keys = bloodpbi.audit.number_repeats([bloodpbi.model.to_ascii_lower(key) for key in after], "\0")
+    let before_index = bloodpbi.audit.NameIndex.from_names(before_keys)
+    let after_index = bloodpbi.audit.NameIndex.from_names(after_keys)
+
+    let pairs = [
+        Pairing { before: .Some(position), after: after_index.find(before_keys[position]) } for position in 0..before.len()
+    ]
+    for position in 0..after.len() {
+        if !before_index.contains(after_keys[position]) { pairs.push(Pairing { before: .None, after: .Some(position) }) }
+    }
+    pairs
+}
+
+priv fn compare_objects<T>(
+    object: DiffObject,
+    before: Vec<Named<T>>,
+    after: Vec<Named<T>>,
+    changed_properties: (T, T) -> Vec<str>,
+) -> Vec<ModelChange> {
+    let changes: Vec<ModelChange> = []
+    for pair in pair_keys([named.key.clone() for named in before], [named.key.clone() for named in after]) {
+        if pair.before is .Some(left) {
+            if pair.after is .Some(right) {
+                let properties = changed_properties(before[left].item, after[right].item)
+                if !properties.is_empty() {
+                    let change = new_change(.Modified, object, after[right].label, after[right].path)
+                    change.changed_properties = properties
+                    changes.push(change)
+                }
+            } else {
+                changes.push(new_change(.Removed, object, before[left].label, before[left].path))
+            }
+        } else if pair.after is .Some(right) {
+            changes.push(new_change(.Added, object, after[right].label, after[right].path))
+        }
+    }
+    changes
+}
+
+priv fn new_change(kind: ChangeKind, object: DiffObject, object_name: str, path: str) -> ModelChange {
+    ModelChange { kind, object, object_name: object_name.clone(), path: path.clone() }
+}
+
+priv fn named_tables(model: bloodpbi.model.SemanticModel) -> Vec<Named<bloodpbi.model.Table>> {
+    [
+        Named {
+            key: table.name.clone()
+            label: table.name.clone()
+            path: "tables/${table.name}"
+            item: table.clone()
+        } for table in model.tables
+    ]
+}
+
+/// Leaves out the row-number columns, which only the engine writes.
+priv fn named_columns(model: bloodpbi.model.SemanticModel) -> Vec<Named<bloodpbi.model.Column>> {
+    let columns: Vec<Named<bloodpbi.model.Column>> = []
+    for table in model.tables {
+        for column in table.columns {
+            if column.kind == .RowNumber { continue }
+            columns.push(Named {
+                key: "${table.name}\n${column.name}"
+                label: "${table.name}[${column.name}]"
+                path: "tables/${table.name}/columns/${column.name}"
+                item: column.clone()
+            })
+        }
+    }
+    columns
+}
+
+priv fn named_measures(model: bloodpbi.model.SemanticModel) -> Vec<Named<OwnedMeasure>> {
+    let measures: Vec<Named<OwnedMeasure>> = []
+    for table in model.tables {
+        for measure in table.measures {
+            measures.push(Named {
+                key: measure.name.clone()
+                label: "${table.name}[${measure.name}]"
+                path: "tables/${table.name}/measures/${measure.name}"
+                item: OwnedMeasure { table: table.name.clone(), measure: measure.clone() }
+            })
+        }
+    }
+    measures
+}
+
+priv fn named_relationships(model: bloodpbi.model.SemanticModel) -> Vec<Named<bloodpbi.model.Relationship>> {
+    [
+        Named {
+            key: bloodpbi.audit.relationship_label(relationship)
+            label: bloodpbi.audit.relationship_label(relationship)
+            path: "relationships/${relationship.name}"
+            item: relationship.clone()
+        } for relationship in model.relationships
+    ]
+}
+
+priv fn named_roles(model: bloodpbi.model.SemanticModel) -> Vec<Named<bloodpbi.model.Role>> {
+    [
+        Named {
+            key: role.name.clone()
+            label: role.name.clone()
+            path: "roles/${role.name}"
+            item: role.clone()
+        } for role in model.roles
+    ]
+}
+
+priv fn named_visuals(artifact: bloodpbi.model.Artifact) -> Vec<Named<bloodpbi.model.Visual>> {
+    let visuals: Vec<Named<bloodpbi.model.Visual>> = []
+    if artifact.report is .Some(report) {
+        for page in report.pages {
+            for visual in page.visuals {
+                visuals.push(Named {
+                    key: "${page.id}\n${visual.id}"
+                    label: visual.id.clone()
+                    path: bloodpbi.audit.visual_path(page, visual)
+                    item: visual.clone()
+                })
+            }
+        }
+    }
+    visuals
+}
+
+/// Lists the names whose comparison failed.
+priv fn list_changed(comparisons: Vec<(str, bool)>) -> Vec<str> {
+    [comparison.0.clone() for comparison in comparisons if !comparison.1]
+}
+
+/// Compares a table without its columns and measures, which are compared as objects of their own.
+priv fn changed_table_properties(before: bloodpbi.model.Table, after: bloodpbi.model.Table) -> Vec<str> {
+    let same_partitions = same_named_items(
+        before.partitions,
+        after.partitions,
+        { partition => partition.name.clone() },
+        same_partition,
+    )
+    let same_hierarchies = same_named_items(
+        before.hierarchies,
+        after.hierarchies,
+        { hierarchy => hierarchy.name.clone() },
+        same_hierarchy,
+    )
+    let same_calculation_items = same_named_items(
+        before.calculation_items,
+        after.calculation_items,
+        { item => item.name.clone() },
+        same_calculation_item,
+    )
+    list_changed([
+        ("name", before.name == after.name),
+        ("description", before.description == after.description),
+        ("data_category", before.data_category == after.data_category),
+        ("is_hidden", before.is_hidden == after.is_hidden),
+        ("is_private", before.is_private == after.is_private),
+        ("partitions", same_partitions),
+        ("hierarchies", same_hierarchies),
+        ("calculation_items", same_calculation_items),
+    ])
+}
+
+priv fn same_partition(before: bloodpbi.model.Partition, after: bloodpbi.model.Partition) -> bool {
+    before.name == after.name
+        && before.kind == after.kind
+        && before.mode == after.mode
+        && same_code(before.expression, after.expression)
+        && before.data_source == after.data_source
+        && before.entity_name == after.entity_name
+        && before.schema_name == after.schema_name
+        && before.expression_source == after.expression_source
+}
+
+priv fn same_hierarchy(before: bloodpbi.model.Hierarchy, after: bloodpbi.model.Hierarchy) -> bool {
+    before.name == after.name
+        && before.levels == after.levels
+        && before.description == after.description
+        && before.display_folder == after.display_folder
+        && before.is_hidden == after.is_hidden
+}
+
+priv fn same_calculation_item(before: bloodpbi.model.CalculationItem, after: bloodpbi.model.CalculationItem) -> bool {
+    before.name == after.name
+        && same_code(before.expression, after.expression)
+        && same_code(before.format_string_expression, after.format_string_expression)
+        && before.description == after.description
+        && before.ordinal == after.ordinal
+}
+
+priv fn changed_column_properties(before: bloodpbi.model.Column, after: bloodpbi.model.Column) -> Vec<str> {
+    list_changed([
+        ("name", before.name == after.name),
+        ("kind", before.kind == after.kind),
+        ("data_type", before.data_type == after.data_type),
+        ("source_column", before.source_column == after.source_column),
+        ("expression", same_code(before.expression, after.expression)),
+        ("description", before.description == after.description),
+        ("format_string", before.format_string == after.format_string),
+        ("display_folder", before.display_folder == after.display_folder),
+        ("data_category", before.data_category == after.data_category),
+        ("summarize_by", before.summarize_by == after.summarize_by),
+        ("sort_by_column", before.sort_by_column == after.sort_by_column),
+        ("is_hidden", before.is_hidden == after.is_hidden),
+        ("is_key", before.is_key == after.is_key),
+        ("is_nullable", before.is_nullable == after.is_nullable),
+    ])
+}
+
+/// Compares two measures. An unknown data type equals any other, because only some formats store it.
+priv fn changed_measure_properties(before: OwnedMeasure, after: OwnedMeasure) -> Vec<str> {
+    let left = before.measure
+    let right = after.measure
+    let same_data_type = left.data_type == right.data_type || left.data_type == .Unknown || right.data_type == .Unknown
+    list_changed([
+        ("name", left.name == right.name),
+        ("table", bloodpbi.model.eq_ignore_ascii_case(before.table, after.table)),
+        ("expression", same_code(left.expression, right.expression)),
+        ("description", left.description == right.description),
+        ("format_string", left.format_string == right.format_string),
+        ("format_string_expression", same_code(left.format_string_expression, right.format_string_expression)),
+        ("display_folder", left.display_folder == right.display_folder),
+        ("data_type", same_data_type),
+        ("is_hidden", left.is_hidden == right.is_hidden),
+    ])
+}
+
+priv fn changed_relationship_properties(
+    before: bloodpbi.model.Relationship,
+    after: bloodpbi.model.Relationship,
+) -> Vec<str> {
+    let same_integrity = before.relies_on_referential_integrity == after.relies_on_referential_integrity
+    list_changed([
+        ("from_cardinality", before.from_cardinality == after.from_cardinality),
+        ("to_cardinality", before.to_cardinality == after.to_cardinality),
+        ("cross_filter", before.cross_filter == after.cross_filter),
+        ("is_active", before.is_active == after.is_active),
+        ("relies_on_referential_integrity", same_integrity),
+    ])
+}
+
+priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.model.Role) -> Vec<str> {
+    let same_permissions = same_named_items(
+        before.table_permissions,
+        after.table_permissions,
+        { permission => permission.table.clone() },
+        { left, right => same_code(left.filter_expression, right.filter_expression) },
+    )
+    let same_members = same_named_items(
+        before.members,
+        after.members,
+        { member => member.clone() },
+        bloodpbi.model.eq_ignore_ascii_case,
+    )
+    list_changed([
+        ("name", before.name == after.name),
+        ("description", before.description == after.description),
+        ("model_permission", before.model_permission == after.model_permission),
+        ("table_permissions", same_permissions),
+        ("members", same_members),
+    ])
+}
+
+priv fn changed_visual_properties(before: bloodpbi.model.Visual, after: bloodpbi.model.Visual) -> Vec<str> {
+    list_changed([
+        ("visual_type", before.visual_type == after.visual_type),
+        ("title", before.title == after.title),
+        ("parent_group", before.parent_group == after.parent_group),
+        ("position", before.x == after.x && before.y == after.y),
+        ("size", before.width == after.width && before.height == after.height),
+        ("is_hidden", before.is_hidden == after.is_hidden),
+        ("field_refs", before.field_refs == after.field_refs),
+    ])
+}
+
+/// Whether two lists hold the same items in any order, given how to name and compare them.
+priv fn same_named_items<T>(before: Vec<T>, after: Vec<T>, name: T -> str, is_same: (T, T) -> bool) -> bool {
+    if before.len() != after.len() { return false }
+    for pair in pair_keys([name(item) for item in before], [name(item) for item in after]) {
+        let .Some(left) = pair.before else { return false }
+        let .Some(right) = pair.after else { return false }
+        if !is_same(before[left], after[right]) { return false }
+    }
+    true
+}
+
+/// Whether two expressions match apart from line endings and outer blank space.
+priv fn same_code(before: str, after: str) -> bool {
+    before == after || before.replace("\r\n", "\n").trim() == after.replace("\r\n", "\n").trim()
+}
+
+priv fn compare_storage(
+    before: bloodpbi.model.StorageSummary,
+    after: bloodpbi.model.StorageSummary,
+) -> Vec<ByteDelta> {
+    let deltas: Vec<ByteDelta> = []
+    let empty = bloodpbi.model.TableFootprint { table: "" }
+    let before_names = [table.table.clone() for table in before.tables]
+    let after_names = [table.table.clone() for table in after.tables]
+    for pair in pair_keys(before_names, after_names) {
+        if pair.before is .Some(left) {
+            if pair.after is .Some(right) {
+                compare_footprints(mut deltas, after_names[right], before.tables[left], after.tables[right])
+            } else {
+                compare_footprints(mut deltas, before_names[left], before.tables[left], empty)
+            }
+        } else if pair.after is .Some(right) {
+            compare_footprints(mut deltas, after_names[right], empty, after.tables[right])
+        }
+    }
+    deltas
+}
+
+/// Adds the byte delta of one table, then those of its columns.
+priv fn compare_footprints(
+    mut deltas: Vec<ByteDelta>,
+    table_name: str,
+    before: bloodpbi.model.TableFootprint,
+    after: bloodpbi.model.TableFootprint,
+) {
+    push_byte_delta(mut deltas, table_name, "", before.total_bytes(), after.total_bytes())
+
+    let before_names = [column.column.clone() for column in before.columns]
+    let after_names = [column.column.clone() for column in after.columns]
+    for pair in pair_keys(before_names, after_names) {
+        if pair.before is .Some(left) {
+            let before_bytes = before.columns[left].total_bytes()
+            let after_bytes = if pair.after is .Some(right) { after.columns[right].total_bytes() } else { 0 }
+            push_byte_delta(mut deltas, table_name, before_names[left], before_bytes, after_bytes)
+        } else if pair.after is .Some(right) {
+            push_byte_delta(mut deltas, table_name, after_names[right], 0, after.columns[right].total_bytes())
+        }
+    }
+}
+
+priv fn push_byte_delta(mut deltas: Vec<ByteDelta>, table: str, column: str, before_bytes: u64, after_bytes: u64) {
+    if before_bytes == after_bytes { return }
+    deltas.push(ByteDelta {
+        table: table.clone()
+        column: column.clone()
+        before_bytes
+        after_bytes
+        delta_bytes: signed_difference(before_bytes, after_bytes)
+    })
+}
+
+/// The change from one size to another, limited to the signed 64-bit range.
+priv fn signed_difference(before: u64, after: u64) -> i64 {
+    let limit = std.i64.MAX.to_u64()
+    if after >= before { std.num.min(after - before, limit).to_i64() } else { -std.num.min(before - after, limit).to_i64() }
+}

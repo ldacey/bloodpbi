@@ -1,0 +1,264 @@
+/// Checks that report fields and relationships point at objects the semantic model holds.
+namespace bloodpbi.audit
+
+/// One report field reference with the place that holds it. A report-level reference has no page,
+/// and a page-level reference has no visual.
+@derive(Eq, Show)
+pub struct LocatedFieldRef {
+    pub path: str
+    pub page_id: str = ""
+    pub page_name: str = ""
+    pub visual_id: str = ""
+    pub reference: bloodpbi.model.FieldRef
+}
+
+/// Every field reference of a report: the report's own, then each page's and its visuals'.
+pub fn locate_field_refs(report: bloodpbi.model.Report) -> Vec<LocatedFieldRef> {
+    let located = [
+        LocatedFieldRef { path: "report", reference: reference.clone() } for reference in report.field_refs
+    ]
+    for page in report.pages {
+        for reference in page.field_refs {
+            located.push(LocatedFieldRef {
+                path: page_path(page)
+                page_id: page.id.clone()
+                page_name: page.display_name.clone()
+                reference: reference.clone()
+            })
+        }
+        for visual in page.visuals {
+            for reference in visual.field_refs {
+                located.push(LocatedFieldRef {
+                    path: visual_path(page, visual)
+                    page_id: page.id.clone()
+                    page_name: page.display_name.clone()
+                    visual_id: visual.id.clone()
+                    reference: reference.clone()
+                })
+            }
+        }
+    }
+    located
+}
+
+/// The catalog path of a report page.
+pub fn page_path(page: bloodpbi.model.ReportPage) -> str {
+    "report/pages/${page.id}"
+}
+
+/// The catalog path of a visual.
+pub fn visual_path(page: bloodpbi.model.ReportPage, visual: bloodpbi.model.Visual) -> str {
+    "report/pages/${page.id}/visuals/${visual.id}"
+}
+
+/// Reports each field reference the model cannot resolve, once for each place and field.
+priv fn audit_field_refs(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    located_refs: Vec<LocatedFieldRef>,
+) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for located in located_refs {
+        let reference = located.reference
+        if reference.table.is_empty() || is_field_resolved(model, index, reference) { continue }
+
+        let label = field_ref_label(reference)
+        if !seen.insert("${located.path}\n${reference.kind.as_str()}\n$label") { continue }
+
+        let place = field_ref_place(located)
+        if find_relocated_measure(model, index, reference) is .Some(home) {
+            findings.push(new_finding(
+                .RelocatedMeasureRef,
+                reference.kind.as_str(),
+                label,
+                located.path,
+                0,
+                "$place reads measure '${reference.name}' from table '${reference.table}', but table '$home' holds it.",
+            ))
+        } else {
+            let problem = describe_missing_field(index, reference)
+            findings.push(new_finding(
+                .BrokenVisualRef,
+                reference.kind.as_str(),
+                label,
+                located.path,
+                0,
+                "$place reads $label, but $problem.",
+            ))
+        }
+    }
+    findings
+}
+
+priv fn field_ref_label(reference: bloodpbi.model.FieldRef) -> str {
+    if reference.hierarchy.is_empty() { return field_label(reference.table, reference.name) }
+    "${reference.table}[${reference.hierarchy}].[${reference.name}]"
+}
+
+priv fn field_ref_place(located: LocatedFieldRef) -> str {
+    if !located.visual_id.is_empty() { return "Visual '${located.visual_id}'" }
+    if !located.page_id.is_empty() { return "Page '${located.page_id}'" }
+    "The report"
+}
+
+priv fn is_field_resolved(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    reference: bloodpbi.model.FieldRef,
+) -> bool {
+    let .Some(table_index) = index.tables.find(reference.table) else { return false }
+    let has_column = index.table_columns[table_index].contains(reference.name)
+    let has_measure = index.table_measures[table_index].contains(reference.name)
+    match reference.kind {
+        .Column | .Aggregation => has_column,
+        .Measure => has_measure,
+        .HierarchyLevel => has_hierarchy_level(model, table_index, reference),
+        .Unknown => {
+            reference.name.is_empty()
+                || has_column
+                || has_measure
+                || has_hierarchy_level(model, table_index, reference)
+                || model.tables[table_index].find_hierarchy_index(reference.name) is .Some(_)
+        }
+    }
+}
+
+/// Whether a table holds a hierarchy level. A date column also offers the levels of its hidden auto
+/// date table.
+priv fn has_hierarchy_level(
+    model: bloodpbi.model.SemanticModel,
+    table_index: u64,
+    reference: bloodpbi.model.FieldRef,
+) -> bool {
+    if table_holds_level(model.tables[table_index], reference) { return true }
+    model.tables.any { table => is_auto_date_table(table.name) && table_holds_level(table, reference) }
+}
+
+priv fn table_holds_level(table: bloodpbi.model.Table, reference: bloodpbi.model.FieldRef) -> bool {
+    table.hierarchies.any { hierarchy =>
+        let is_named = reference.hierarchy.is_empty()
+            || bloodpbi.model.eq_ignore_ascii_case(hierarchy.name, reference.hierarchy)
+        is_named && hierarchy.levels.any({ level => bloodpbi.model.eq_ignore_ascii_case(level.name, reference.name) })
+    }
+}
+
+/// The table that holds the measure an unresolved reference names.
+priv fn find_relocated_measure(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    reference: bloodpbi.model.FieldRef,
+) -> Option<str> {
+    if !(reference.kind is .Measure | .Unknown) || !index.every_measure.contains(reference.name) { return .None }
+    let .Some(location) = model.find_any_measure(reference.name) else { return .None }
+    .Some(model.tables[location.table_index].name.clone())
+}
+
+priv fn describe_missing_field(index: ModelIndex, reference: bloodpbi.model.FieldRef) -> str {
+    let .Some(table_index) = index.tables.find(reference.table) else {
+        return "the model has no table '${reference.table}'"
+    }
+    match reference.kind {
+        .Column | .Aggregation => {
+            if index.table_measures[table_index].contains(reference.name) {
+                "the table holds a measure of that name, not a column"
+            } else {
+                "the table has no such column"
+            }
+        }
+        .Measure => {
+            if index.table_columns[table_index].contains(reference.name) {
+                "the table holds a column of that name, not a measure"
+            } else {
+                "the model has no such measure"
+            }
+        }
+        .HierarchyLevel => "the table has no such hierarchy level",
+        .Unknown => "the table has no such field",
+    }
+}
+
+/// Reports missing relationship ends and the relationship shapes that slow or skew queries.
+priv fn audit_relationships(model: bloodpbi.model.SemanticModel, index: ModelIndex) -> Vec<Finding> {
+    let broken: Vec<Finding> = []
+    let shapes: Vec<Finding> = []
+    for relationship in model.relationships {
+        let label = relationship_label(relationship)
+        let path = "relationships/${relationship.name}"
+
+        let ends = [
+            (relationship.from_table.clone(), relationship.from_column.clone()),
+            (relationship.to_table.clone(), relationship.to_column.clone()),
+        ]
+        for end in ends {
+            if find_column_number(index, end.0, end.1) is .Some(_) { continue }
+            let missing = if index.tables.contains(end.0) {
+                "column ${field_label(end.0, end.1)}"
+            } else {
+                "table '${end.0}'"
+            }
+            let message = "The relationship $label needs $missing, which the model does not hold."
+            broken.push(new_finding(.BrokenRelationshipRef, "relationship", label, path, 0, message))
+        }
+
+        if relationship.cross_filter is .BothDirections {
+            let message = "The relationship $label filters both ways. Queries can slow down and filter paths can clash."
+            shapes.push(new_finding(.BidirectionalRelationship, "relationship", label, path, 0, message))
+        }
+        if relationship.from_cardinality is .Many && relationship.to_cardinality is .Many {
+            let message = "The relationship $label is many-to-many. Unmatched rows are left out of its results."
+            shapes.push(new_finding(.ManyToManyRelationship, "relationship", label, path, 0, message))
+        }
+        if !relationship.is_active {
+            let message = "The relationship $label is inactive and applies only where DAX calls USERELATIONSHIP."
+            shapes.push(new_finding(.InactiveRelationship, "relationship", label, path, 0, message))
+        }
+    }
+
+    shapes.sort_by { left, right => shape_order(left).cmp(shape_order(right)) }
+    broken.append_move(move shapes)
+    broken
+}
+
+priv fn shape_order(finding: Finding) -> u64 {
+    Rule.ALL.find_index({ rule => rule.as_str() == finding.rule_id }) ?? Rule.ALL.len()
+}
+
+/// The two ends of a relationship, from the many side to the one side.
+pub fn relationship_label(relationship: bloodpbi.model.Relationship) -> str {
+    let from = field_label(relationship.from_table, relationship.from_column)
+    let to = field_label(relationship.to_table, relationship.to_column)
+    "$from -> $to"
+}
+
+/// Reports roles that restrict nothing and tables a role names without a filter.
+priv fn audit_roles(model: bloodpbi.model.SemanticModel) -> Vec<Finding> {
+    let empty: Vec<Finding> = []
+    let unfiltered: Vec<Finding> = []
+    for role in model.roles {
+        let path = "roles/${role.name}"
+        if role.table_permissions.all({ permission => !filters_rows(permission.filter_expression) }) {
+            let message = "Role '${role.name}' filters no table, so its members read every row."
+            empty.push(new_finding(.RlsEmptyRole, "role", role.name, path, 0, message))
+        }
+        for permission in role.table_permissions {
+            if filters_rows(permission.filter_expression) { continue }
+            unfiltered.push(new_finding(
+                .RlsUnfilteredTable,
+                "tablePermission",
+                permission.table,
+                "$path/tables/${permission.table}",
+                0,
+                "Role '${role.name}' names table '${permission.table}' without a row filter.",
+            ))
+        }
+    }
+    empty.append_move(move unfiltered)
+    empty
+}
+
+/// Whether a row filter can hide a row. A blank filter and a constant TRUE cannot.
+priv fn filters_rows(filter_expression: str) -> bool {
+    let text = std.text.ascii_upper_str(filter_expression).replace(" ", "").trim()
+    !(text.is_empty() || text == "TRUE" || text == "TRUE()")
+}

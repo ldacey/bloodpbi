@@ -1,0 +1,9 @@
+/// Report/Layout and PBIR report reader. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.pbir"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+    ]
+}

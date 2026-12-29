@@ -1,0 +1,36 @@
+/// Typed failures of the DataMashup decoder.
+namespace bloodpbi.mashup
+
+/// Input the decoder refused. The offset at counts bytes from the start of the named part.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub part: Error.Part
+    pub at: u64 = 0
+}
+
+/// Why the decoder refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Truncated
+    TrailingData
+    UnsupportedVersion
+    InvalidText
+    InvalidBase64
+    InvalidArchive
+    MissingSection
+    InvalidXml
+    InvalidValue
+    InvalidSection
+}
+
+/// The part of a DataMashup that holds the refused input.
+@derive(Copy, Eq, Show)
+pub enum Error.Part {
+    Wrapper
+    Stream
+    PackageParts
+    Section
+    Permissions
+    Metadata
+}

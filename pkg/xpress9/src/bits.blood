@@ -1,0 +1,31 @@
+/// Least-significant-bit-first reads from one block.
+namespace bloodpbi.xpress9
+
+/// At least 57 bits starting at a bit offset. Bits past the end of the block read as zero.
+@inline
+priv fn peek_bits(block: [u8], bit: u64) -> u64 {
+    let at = bit >> 3
+    if at < block.len() && block.len() - at >= 8 { return std.bytes.load_u64_le(block, at) >> (bit & 7) }
+    peek_last_bits(block, bit)
+}
+
+@cold
+priv fn peek_last_bits(block: [u8], bit: u64) -> u64 {
+    let at = bit >> 3
+    let word: u64 = 0
+    if at < block.len() {
+        for index in at..block.len() {
+            word |= block[index].to_u64() << ((index - at) * 8)
+        }
+    }
+    word >> (bit & 7)
+}
+
+/// Reads up to 57 bits as a number and moves the bit offset past them.
+@inline
+priv fn take_bits(block: [u8], mut bit: u64, count: u64) -> u64 {
+    let one: u64 = 1
+    let value = peek_bits(block, bit) & ((one << count) - 1)
+    bit += count
+    value
+}

@@ -1,0 +1,336 @@
+/// Reads the directory at the end of a ZIP or ZIP64 archive without reading the parts.
+namespace bloodpbi.frontend
+
+priv const END_RECORD_BYTES: u64 = 22
+
+/// The end record with the longest comment it can have.
+priv const MAX_TAIL_BYTES: u64 = 65_557
+priv const ZIP64_LOCATOR_BYTES: u64 = 20
+priv const ZIP64_RECORD_BYTES: u64 = 56
+priv const DIRECTORY_HEADER_BYTES: u64 = 46
+priv const LOCAL_HEADER_BYTES: u64 = 30
+
+priv const MAX_ENTRIES: u64 = 65_535
+
+/// The most bytes the directory may take: 32 MiB.
+priv const MAX_DIRECTORY_BYTES: u64 = 33_554_432
+
+/// The values that send a reader to the ZIP64 fields.
+priv const WIDE_NUMBER: u64 = 4_294_967_295
+priv const WIDE_SHORT_NUMBER: u64 = 65_535
+
+priv const FLAG_DEFERRED_SIZES: u64 = 0x0008
+priv const FLAG_PATCHED: u64 = 0x0020
+
+/// Plain, strong and directory encryption.
+priv const ENCRYPTION_FLAGS: u64 = 0x2041
+
+/// The Deflate level, deferred sizes and UTF-8 names.
+priv const KNOWN_FLAGS: u64 = 0x080E
+
+/// Where the directory lies in the archive.
+@derive(Copy, Eq, Show)
+priv struct Directory {
+    offset: u64
+    size: u64
+    count: u64
+}
+
+/// The last bytes of an archive and their offset.
+priv struct Tail {
+    offset: u64
+    bytes: Vec<u8>
+}
+
+/// One entry of the directory. The record limit is the start of the next record or of the directory.
+priv struct DirectoryEntry {
+    name: str
+    flags: u64
+    method: zip.Method
+    crc32: u32
+    stored_bytes: u64
+    size: u64
+    header_offset: u64
+    record_limit: u64
+}
+
+/// Reads the entries in directory order. Their records lie before the directory and share no byte.
+priv fn read_directory_entries(
+    total_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<DirectoryEntry> fails { Error, E } {
+    if total_bytes < END_RECORD_BYTES { fail damaged(.Truncated) }
+
+    let tail_bytes = std.num.min(total_bytes, MAX_TAIL_BYTES)
+    let tail = Tail { offset: total_bytes - tail_bytes, bytes: read_exactly(total_bytes - tail_bytes, tail_bytes, read_at)? }
+    let directory = find_directory(tail, read_at)?
+    let entries = parse_directory(read_span(tail, directory.offset, directory.size, read_at)?, directory.count)?
+    limit_records(mut entries, directory.offset)?
+    entries
+}
+
+/// The failure of an archive whose damaged part is not known here.
+priv fn damaged(cause: zip.Error) -> Error {
+    .Archive { path: "", cause }
+}
+
+/// Calls read_at and refuses an answer of another length.
+priv fn read_exactly(
+    at: u64,
+    count: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    let bytes = read_at(at, count)?
+    if bytes.len() != count { fail damaged(.Truncated) }
+    bytes
+}
+
+/// Bytes of the archive, from the tail where it holds them.
+priv fn read_span(
+    tail: Tail,
+    at: u64,
+    count: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    if at < tail.offset { return read_exactly(at, count, read_at)? }
+    tail.bytes[at - tail.offset..at - tail.offset + count].to_vec()
+}
+
+/// Finds the last end record that the archive ends with and whose directory lies right before it.
+/// A comment can hold bytes that look like an end record, and those fail the second test.
+priv fn find_directory(tail: Tail, read_at: (u64, u64) -> Vec<u8> fails E) -> Directory fails { Error, E } {
+    let end = tail.bytes.len() - END_RECORD_BYTES + 1
+    while end > 0 {
+        end -= 1
+        if !tail.bytes[end..].starts_with(b"PK\x05\x06") { continue }
+        if end + END_RECORD_BYTES + short_at(tail.bytes, end + 20) != tail.bytes.len() { continue }
+
+        let found = read_end_record(tail, end, read_at)?
+        let .Some(directory) = found else { continue }
+        if directory.count > MAX_ENTRIES { fail damaged(.TooManyEntries { count: directory.count, limit: MAX_ENTRIES }) }
+        if directory.size > MAX_DIRECTORY_BYTES {
+            fail damaged(.AggregateTooLarge { used: 0, size: directory.size, limit: MAX_DIRECTORY_BYTES })
+        }
+        return directory
+    }
+    fail damaged(.Malformed)
+}
+
+/// The directory that the end record at an index of the tail describes, or None when no directory
+/// lies right before the record.
+priv fn read_end_record(
+    tail: Tail,
+    index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Option<Directory> fails { Error, E } {
+    let record = tail.bytes[index..]
+    let record_at = tail.offset + index
+    let classic = Directory { offset: number_at(record, 16), size: number_at(record, 12), count: short_at(record, 10) }
+    let wide = read_zip64_record(tail, record_at, classic, read_at)?
+    if wide.is_some() { return wide }
+
+    if classic.offset + classic.size != record_at { return .None }
+    if short_at(record, 4) != 0 || short_at(record, 6) != 0 || short_at(record, 8) != classic.count {
+        fail damaged(.Unsupported { feature: .SplitArchive })
+    }
+    .Some(classic)
+}
+
+/// The directory of the ZIP64 record in front of an end record, or None when no such record agrees
+/// with the end record and with the place of the directory.
+priv fn read_zip64_record(
+    tail: Tail,
+    end_at: u64,
+    classic: Directory,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Option<Directory> fails { Error, E } {
+    if end_at < ZIP64_LOCATOR_BYTES + ZIP64_RECORD_BYTES { return .None }
+
+    let locator_at = end_at - ZIP64_LOCATOR_BYTES
+    let locator = read_span(tail, locator_at, ZIP64_LOCATOR_BYTES, read_at)?
+    let record_at = std.bytes.load_u64_le(locator, 8)
+    if !locator[..].starts_with(b"PK\x06\x07") || record_at > locator_at - ZIP64_RECORD_BYTES { return .None }
+
+    let record = read_span(tail, record_at, ZIP64_RECORD_BYTES, read_at)?
+    let directory = Directory {
+        offset: std.bytes.load_u64_le(record, 48)
+        size: std.bytes.load_u64_le(record, 40)
+        count: std.bytes.load_u64_le(record, 32)
+    }
+    let is_record = record[..].starts_with(b"PK\x06\x06") && std.bytes.load_u64_le(record, 4) == locator_at - record_at - 12
+    let is_in_place = directory.offset <= record_at && record_at - directory.offset == directory.size
+    let agrees = (classic.offset == WIDE_NUMBER || classic.offset == directory.offset)
+        && (classic.size == WIDE_NUMBER || classic.size == directory.size)
+        && (classic.count == WIDE_SHORT_NUMBER || classic.count == directory.count)
+    if !is_record || !is_in_place || !agrees { return .None }
+
+    let is_split = number_at(locator, 4) != 0
+        || number_at(locator, 16) > 1
+        || number_at(record, 16) != 0
+        || number_at(record, 20) != 0
+        || std.bytes.load_u64_le(record, 24) != directory.count
+    if is_split { fail damaged(.Unsupported { feature: .SplitArchive }) }
+    .Some(directory)
+}
+
+priv fn short_at(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(bytes, at).to_u64()
+}
+
+priv fn number_at(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+/// Reads the headers, which have to fill the directory. No two entries share a name.
+priv fn parse_directory(bytes: [u8], count: u64) -> Vec<DirectoryEntry> fails { Error } {
+    let entries: Vec<DirectoryEntry> = []
+    let names = std.BTreeSet.new<str>()
+    let at: u64 = 0
+    for _ in 0..count {
+        if bytes.len() - at < DIRECTORY_HEADER_BYTES { fail damaged(.Malformed) }
+
+        let header = bytes[at..]
+        let name_end = DIRECTORY_HEADER_BYTES + short_at(header, 28)
+        let extra_end = name_end + short_at(header, 30)
+        let end = extra_end + short_at(header, 32)
+        if !header.starts_with(b"PK\x01\x02") || end > header.len() { fail damaged(.Malformed) }
+
+        let entry = parse_entry(header, header[DIRECTORY_HEADER_BYTES..name_end], header[name_end..extra_end])?
+        if !names.insert(entry.name.clone()) { fail damaged(.DuplicateEntry) }
+        entries.push(entry)
+        at += end
+    }
+    if at != bytes.len() { fail damaged(.Malformed) }
+    entries
+}
+
+priv fn parse_entry(header: [u8], name_bytes: [u8], extra: [u8]) -> DirectoryEntry fails { Error } {
+    let flags = short_at(header, 8)
+    require_known_flags(flags)?
+    let method: zip.Method = match short_at(header, 10) {
+        0 => .Stored,
+        8 => .Deflated,
+        other => fail damaged(.Unsupported { feature: .CompressionMethod { method: other.to_u16() } }),
+    }
+    let name = std.bytes.to_str(name_bytes) catch { std.Malformed { .. } => fail damaged(.InvalidName { len: name_bytes.len() }) }
+    if name.is_empty() || name_bytes.count_byte(0) > 0 { fail damaged(.InvalidName { len: name_bytes.len() }) }
+
+    let size = number_at(header, 24)
+    let stored_bytes = number_at(header, 20)
+    let header_offset = number_at(header, 42)
+    let disk = short_at(header, 34)
+    read_wide_fields(extra, mut size, mut stored_bytes, mut header_offset, mut disk)?
+    if disk != 0 { fail damaged(.Unsupported { feature: .SplitArchive }) }
+    if method is .Stored && stored_bytes != size { fail damaged(.SizeMismatch) }
+    DirectoryEntry { name, flags, method, crc32: std.bytes.load_u32_le(header, 16), stored_bytes, size, header_offset, record_limit: 0 }
+}
+
+priv fn require_known_flags(flags: u64) fails { Error } {
+    if flags & ENCRYPTION_FLAGS != 0 { fail damaged(.Unsupported { feature: .Encrypted }) }
+    if flags & FLAG_PATCHED != 0 { fail damaged(.Unsupported { feature: .PatchedData }) }
+    if flags & ~KNOWN_FLAGS != 0 { fail damaged(.Unsupported { feature: .UnsupportedFlags { bits: (flags & ~KNOWN_FLAGS).to_u16() } }) }
+}
+
+/// Replaces the fields that hold a marker with the numbers of the ZIP64 extra field, which stores
+/// only those, in this order.
+priv fn read_wide_fields(
+    extra: [u8],
+    mut size: u64,
+    mut stored_bytes: u64,
+    mut header_offset: u64,
+    mut disk: u64,
+) fails { Error } {
+    let is_wide = size == WIDE_NUMBER || stored_bytes == WIDE_NUMBER || header_offset == WIDE_NUMBER || disk == WIDE_SHORT_NUMBER
+    if !is_wide { return }
+
+    let field = find_wide_field(extra)?
+    let at: u64 = 0
+    if size == WIDE_NUMBER { size = take_wide_number(field, mut at, 8)? }
+    if stored_bytes == WIDE_NUMBER { stored_bytes = take_wide_number(field, mut at, 8)? }
+    if header_offset == WIDE_NUMBER { header_offset = take_wide_number(field, mut at, 8)? }
+    if disk == WIDE_SHORT_NUMBER { disk = take_wide_number(field, mut at, 4)? }
+}
+
+/// The content of the ZIP64 extra field.
+priv fn find_wide_field(extra: [u8]) -> [u8] fails { Error } {
+    let at: u64 = 0
+    while extra.len() - at >= 4 {
+        let end = at + 4 + short_at(extra, at + 2)
+        if end > extra.len() { fail damaged(.Malformed) }
+        if short_at(extra, at) == 1 { return extra[at + 4..end] }
+        at = end
+    }
+    fail damaged(.Malformed)
+}
+
+priv fn take_wide_number(field: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    if field.len() - at < count { fail damaged(.Malformed) }
+
+    let value = if count == 8 { std.bytes.load_u64_le(field, at) } else { number_at(field, at) }
+    at += count
+    value
+}
+
+/// Sets the limit of every record. The records have to lie before the directory and share no byte,
+/// and each is at least as long as its header, its name and its stored bytes.
+priv fn limit_records(mut entries: Vec<DirectoryEntry>, directory_offset: u64) fails { Error } {
+    let order = [(entries[index].header_offset, index) for index in 0..entries.len()]
+    order.sort_by { left, right => left.0.cmp(right.0) }
+    for position in 0..order.len() {
+        let entry = order[position].1
+        let start = order[position].0
+        let least_bytes = LOCAL_HEADER_BYTES + entries[entry].name.len()
+        if start > directory_offset || directory_offset - start < least_bytes { fail damaged(.Malformed) }
+        if directory_offset - start - least_bytes < entries[entry].stored_bytes { fail damaged(.Malformed) }
+
+        let limit = if position + 1 < order.len() { order[position + 1].0 } else { directory_offset }
+        if limit - start < least_bytes + entries[entry].stored_bytes { fail damaged(.Overlap) }
+        entries[entry].record_limit = limit
+    }
+}
+
+/// Whether a local header can hold this number for a size it defers: nothing, a marker or the size.
+priv fn is_deferred_size(number: u64, size: u64) -> bool {
+    number == 0 || number == WIDE_NUMBER || number == size
+}
+
+/// Checks the local header of an entry against the directory and returns where its stored bytes
+/// start. Sizes that the local header defers come from the directory.
+priv fn locate_stored_bytes(
+    entry: DirectoryEntry,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> u64 fails { Error, E } {
+    let name_end = LOCAL_HEADER_BYTES + entry.name.len()
+    let header = read_exactly(entry.header_offset, name_end, read_at)?
+    let flags = short_at(header, 6)
+    require_known_flags(flags)?
+    let method: u64 = if entry.method is .Stored { 0 } else { 8 }
+    let is_same = header[..].starts_with(b"PK\x03\x04")
+        && flags & FLAG_DEFERRED_SIZES == entry.flags & FLAG_DEFERRED_SIZES
+        && short_at(header, 8) == method
+        && short_at(header, 26) == entry.name.len()
+        && header[LOCAL_HEADER_BYTES..] == std.bytes.of_str(entry.name)
+    if !is_same { fail damaged(.Malformed) }
+
+    let extra_at = entry.header_offset + name_end
+    let extra_bytes = short_at(header, 28)
+    if entry.record_limit - extra_at - entry.stored_bytes < extra_bytes { fail damaged(.Overlap) }
+    let checksum = std.bytes.load_u32_le(header, 14)
+    let size = number_at(header, 22)
+    let stored_bytes = number_at(header, 18)
+    if flags & FLAG_DEFERRED_SIZES != 0 {
+        let is_open = (checksum == 0 || checksum == entry.crc32)
+            && is_deferred_size(size, entry.size)
+            && is_deferred_size(stored_bytes, entry.stored_bytes)
+        if !is_open { fail damaged(.Malformed) }
+    } else {
+        let unused: u64 = 0
+        let unused_disk: u64 = 0
+        if size == WIDE_NUMBER || stored_bytes == WIDE_NUMBER {
+            let extra = read_exactly(extra_at, extra_bytes, read_at)?
+            read_wide_fields(extra, mut size, mut stored_bytes, mut unused, mut unused_disk)?
+        }
+        if size != entry.size || stored_bytes != entry.stored_bytes || checksum != entry.crc32 { fail damaged(.Malformed) }
+    }
+    extra_at + extra_bytes
+}

@@ -1,0 +1,533 @@
+/// Closed vocabularies shared by every decoder, auditor and exporter.
+namespace bloodpbi.model
+
+/// The container or project format an artifact was read from.
+@derive(Copy, Eq, Show)
+pub enum ArtifactKind {
+    Pbix
+    Pbit
+    Pbip
+    Bim
+    Tmdl
+    Pbir
+    ReportLayout
+    DataMashup
+    Dataflow
+    Abf
+    MetadataSqlite
+}
+
+/// Every ArtifactKind in declaration order.
+pub const ArtifactKind.ALL: [ArtifactKind; 11] = [
+    ArtifactKind.Pbix,
+    ArtifactKind.Pbit,
+    ArtifactKind.Pbip,
+    ArtifactKind.Bim,
+    ArtifactKind.Tmdl,
+    ArtifactKind.Pbir,
+    ArtifactKind.ReportLayout,
+    ArtifactKind.DataMashup,
+    ArtifactKind.Dataflow,
+    ArtifactKind.Abf,
+    ArtifactKind.MetadataSqlite,
+]
+
+/// The stable name used in exported catalogs.
+pub fn ArtifactKind.as_str(kind: ArtifactKind) -> str {
+    match kind {
+        .Pbix => "pbix",
+        .Pbit => "pbit",
+        .Pbip => "pbip",
+        .Bim => "bim",
+        .Tmdl => "tmdl",
+        .Pbir => "pbir",
+        .ReportLayout => "reportLayout",
+        .DataMashup => "dataMashup",
+        .Dataflow => "dataflow",
+        .Abf => "abf",
+        .MetadataSqlite => "metadataSqlite",
+    }
+}
+
+/// The ArtifactKind whose as_str name matches, ignoring ASCII case.
+pub fn ArtifactKind.from_name(name: str) -> Option<ArtifactKind> {
+    for kind in ArtifactKind.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    if eq_ignore_ascii_case(name, "pbi_dataflow") || eq_ignore_ascii_case(name, "pbidataflow") {
+        return .Some(.Dataflow)
+    }
+    .None
+}
+
+/// How serious a diagnostic is, ordered from least to most.
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity {
+    Info
+    Warning
+    Error
+}
+
+/// Every Severity in declaration order.
+pub const Severity.ALL: [Severity; 3] = [
+    Severity.Info,
+    Severity.Warning,
+    Severity.Error,
+]
+
+/// The stable name used in exported catalogs.
+pub fn Severity.as_str(kind: Severity) -> str {
+    match kind {
+        .Info => "info",
+        .Warning => "warning",
+        .Error => "error",
+    }
+}
+
+/// The Severity whose as_str name matches, ignoring ASCII case.
+pub fn Severity.from_name(name: str) -> Option<Severity> {
+    for kind in Severity.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The data type of a column or measure.
+@derive(Copy, Eq, Show)
+pub enum DataType {
+    Automatic
+    String
+    Int64
+    Double
+    DateTime
+    Decimal
+    Boolean
+    Binary
+    Unknown
+    Variant
+}
+
+/// Every DataType in declaration order.
+pub const DataType.ALL: [DataType; 10] = [
+    DataType.Automatic,
+    DataType.String,
+    DataType.Int64,
+    DataType.Double,
+    DataType.DateTime,
+    DataType.Decimal,
+    DataType.Boolean,
+    DataType.Binary,
+    DataType.Unknown,
+    DataType.Variant,
+]
+
+/// The TMSL and TMDL spelling.
+pub fn DataType.as_str(kind: DataType) -> str {
+    match kind {
+        .Automatic => "automatic",
+        .String => "string",
+        .Int64 => "int64",
+        .Double => "double",
+        .DateTime => "dateTime",
+        .Decimal => "decimal",
+        .Boolean => "boolean",
+        .Binary => "binary",
+        .Unknown => "unknown",
+        .Variant => "variant",
+    }
+}
+
+/// The DataType whose as_str name matches, ignoring ASCII case.
+pub fn DataType.from_name(name: str) -> Option<DataType> {
+    for kind in DataType.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The TMSCHEMA_COLUMNS data type code.
+pub fn DataType.tmschema_code(kind: DataType) -> i64 {
+    match kind {
+        .Automatic => 1,
+        .String => 2,
+        .Int64 => 6,
+        .Double => 8,
+        .DateTime => 9,
+        .Decimal => 10,
+        .Boolean => 11,
+        .Binary => 17,
+        .Unknown => 19,
+        .Variant => 20,
+    }
+}
+
+/// The DataType for a TMSCHEMA code, or None for a code outside the specification.
+pub fn DataType.from_tmschema_code(code: i64) -> Option<DataType> {
+    for kind in DataType.ALL {
+        if kind.tmschema_code() == code { return .Some(kind) }
+    }
+    .None
+}
+
+/// Where the values of a column come from.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    Data
+    Calculated
+    RowNumber
+    CalculatedTableColumn
+}
+
+/// Every ColumnKind in declaration order.
+pub const ColumnKind.ALL: [ColumnKind; 4] = [
+    ColumnKind.Data,
+    ColumnKind.Calculated,
+    ColumnKind.RowNumber,
+    ColumnKind.CalculatedTableColumn,
+]
+
+/// The TMSL and TMDL spelling.
+pub fn ColumnKind.as_str(kind: ColumnKind) -> str {
+    match kind {
+        .Data => "data",
+        .Calculated => "calculated",
+        .RowNumber => "rowNumber",
+        .CalculatedTableColumn => "calculatedTableColumn",
+    }
+}
+
+/// The ColumnKind whose as_str name matches, ignoring ASCII case.
+pub fn ColumnKind.from_name(name: str) -> Option<ColumnKind> {
+    for kind in ColumnKind.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The TMSCHEMA_COLUMNS type code.
+pub fn ColumnKind.tmschema_code(kind: ColumnKind) -> i64 {
+    match kind {
+        .Data => 1,
+        .Calculated => 2,
+        .RowNumber => 3,
+        .CalculatedTableColumn => 4,
+    }
+}
+
+/// The ColumnKind for a TMSCHEMA code, or None for a code outside the specification.
+pub fn ColumnKind.from_tmschema_code(code: i64) -> Option<ColumnKind> {
+    for kind in ColumnKind.ALL {
+        if kind.tmschema_code() == code { return .Some(kind) }
+    }
+    .None
+}
+
+/// The kind of source that fills a partition.
+@derive(Copy, Eq, Show)
+pub enum PartitionKind {
+    Query
+    Calculated
+    None
+    M
+    Entity
+    PolicyRange
+    CalculationGroup
+    Inferred
+}
+
+/// Every PartitionKind in declaration order.
+pub const PartitionKind.ALL: [PartitionKind; 8] = [
+    PartitionKind.Query,
+    PartitionKind.Calculated,
+    PartitionKind.None,
+    PartitionKind.M,
+    PartitionKind.Entity,
+    PartitionKind.PolicyRange,
+    PartitionKind.CalculationGroup,
+    PartitionKind.Inferred,
+]
+
+/// The TMSL and TMDL spelling.
+pub fn PartitionKind.as_str(kind: PartitionKind) -> str {
+    match kind {
+        .Query => "query",
+        .Calculated => "calculated",
+        .None => "none",
+        .M => "m",
+        .Entity => "entity",
+        .PolicyRange => "policyRange",
+        .CalculationGroup => "calculationGroup",
+        .Inferred => "inferred",
+    }
+}
+
+/// The PartitionKind whose as_str name matches, ignoring ASCII case.
+pub fn PartitionKind.from_name(name: str) -> Option<PartitionKind> {
+    for kind in PartitionKind.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The TMSCHEMA_PARTITIONS type code.
+pub fn PartitionKind.tmschema_code(kind: PartitionKind) -> i64 {
+    match kind {
+        .Query => 1,
+        .Calculated => 2,
+        .None => 3,
+        .M => 4,
+        .Entity => 5,
+        .PolicyRange => 6,
+        .CalculationGroup => 7,
+        .Inferred => 8,
+    }
+}
+
+/// The PartitionKind for a TMSCHEMA code, or None for a code outside the specification.
+pub fn PartitionKind.from_tmschema_code(code: i64) -> Option<PartitionKind> {
+    for kind in PartitionKind.ALL {
+        if kind.tmschema_code() == code { return .Some(kind) }
+    }
+    .None
+}
+
+/// How the engine stores or reaches the rows of a partition.
+@derive(Copy, Eq, Show)
+pub enum StorageMode {
+    Import
+    DirectQuery
+    Default
+    Push
+    Dual
+    DirectLake
+}
+
+/// Every StorageMode in declaration order.
+pub const StorageMode.ALL: [StorageMode; 6] = [
+    StorageMode.Import,
+    StorageMode.DirectQuery,
+    StorageMode.Default,
+    StorageMode.Push,
+    StorageMode.Dual,
+    StorageMode.DirectLake,
+]
+
+/// The TMSL and TMDL spelling.
+pub fn StorageMode.as_str(kind: StorageMode) -> str {
+    match kind {
+        .Import => "import",
+        .DirectQuery => "directQuery",
+        .Default => "default",
+        .Push => "push",
+        .Dual => "dual",
+        .DirectLake => "directLake",
+    }
+}
+
+/// The StorageMode whose as_str name matches, ignoring ASCII case.
+pub fn StorageMode.from_name(name: str) -> Option<StorageMode> {
+    for kind in StorageMode.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The TMSCHEMA_PARTITIONS mode code.
+pub fn StorageMode.tmschema_code(kind: StorageMode) -> i64 {
+    match kind {
+        .Import => 0,
+        .DirectQuery => 1,
+        .Default => 2,
+        .Push => 3,
+        .Dual => 4,
+        .DirectLake => 5,
+    }
+}
+
+/// The StorageMode for a TMSCHEMA code, or None for a code outside the specification.
+pub fn StorageMode.from_tmschema_code(code: i64) -> Option<StorageMode> {
+    for kind in StorageMode.ALL {
+        if kind.tmschema_code() == code { return .Some(kind) }
+    }
+    .None
+}
+
+/// The cardinality of one end of a relationship.
+@derive(Copy, Eq, Show)
+pub enum Cardinality {
+    None
+    One
+    Many
+}
+
+/// Every Cardinality in declaration order.
+pub const Cardinality.ALL: [Cardinality; 3] = [
+    Cardinality.None,
+    Cardinality.One,
+    Cardinality.Many,
+]
+
+/// The TMSL and TMDL spelling.
+pub fn Cardinality.as_str(kind: Cardinality) -> str {
+    match kind {
+        .None => "none",
+        .One => "one",
+        .Many => "many",
+    }
+}
+
+/// The Cardinality whose as_str name matches, ignoring ASCII case.
+pub fn Cardinality.from_name(name: str) -> Option<Cardinality> {
+    for kind in Cardinality.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The TMSCHEMA_RELATIONSHIPS cardinality code.
+pub fn Cardinality.tmschema_code(kind: Cardinality) -> i64 {
+    match kind {
+        .None => 0,
+        .One => 1,
+        .Many => 2,
+    }
+}
+
+/// The Cardinality for a TMSCHEMA code, or None for a code outside the specification.
+pub fn Cardinality.from_tmschema_code(code: i64) -> Option<Cardinality> {
+    for kind in Cardinality.ALL {
+        if kind.tmschema_code() == code { return .Some(kind) }
+    }
+    .None
+}
+
+/// The direction in which a relationship propagates filters.
+@derive(Copy, Eq, Show)
+pub enum CrossFilter {
+    OneDirection
+    BothDirections
+    Automatic
+}
+
+/// Every CrossFilter in declaration order.
+pub const CrossFilter.ALL: [CrossFilter; 3] = [
+    CrossFilter.OneDirection,
+    CrossFilter.BothDirections,
+    CrossFilter.Automatic,
+]
+
+/// The TMSL and TMDL spelling.
+pub fn CrossFilter.as_str(kind: CrossFilter) -> str {
+    match kind {
+        .OneDirection => "oneDirection",
+        .BothDirections => "bothDirections",
+        .Automatic => "automatic",
+    }
+}
+
+/// The CrossFilter whose as_str name matches, ignoring ASCII case.
+pub fn CrossFilter.from_name(name: str) -> Option<CrossFilter> {
+    for kind in CrossFilter.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The TMSCHEMA_RELATIONSHIPS cross filtering behavior code.
+pub fn CrossFilter.tmschema_code(kind: CrossFilter) -> i64 {
+    match kind {
+        .OneDirection => 1,
+        .BothDirections => 2,
+        .Automatic => 3,
+    }
+}
+
+/// The CrossFilter for a TMSCHEMA code, or None for a code outside the specification.
+pub fn CrossFilter.from_tmschema_code(code: i64) -> Option<CrossFilter> {
+    for kind in CrossFilter.ALL {
+        if kind.tmschema_code() == code { return .Some(kind) }
+    }
+    .None
+}
+
+/// What a report field reference points at.
+@derive(Copy, Eq, Show)
+pub enum FieldRefKind {
+    Column
+    Measure
+    HierarchyLevel
+    Aggregation
+    Unknown
+}
+
+/// Every FieldRefKind in declaration order.
+pub const FieldRefKind.ALL: [FieldRefKind; 5] = [
+    FieldRefKind.Column,
+    FieldRefKind.Measure,
+    FieldRefKind.HierarchyLevel,
+    FieldRefKind.Aggregation,
+    FieldRefKind.Unknown,
+]
+
+/// The stable name used in exported catalogs.
+pub fn FieldRefKind.as_str(kind: FieldRefKind) -> str {
+    match kind {
+        .Column => "column",
+        .Measure => "measure",
+        .HierarchyLevel => "hierarchyLevel",
+        .Aggregation => "aggregation",
+        .Unknown => "unknown",
+    }
+}
+
+/// The FieldRefKind whose as_str name matches, ignoring ASCII case.
+pub fn FieldRefKind.from_name(name: str) -> Option<FieldRefKind> {
+    for kind in FieldRefKind.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The part of a report that holds a field reference.
+@derive(Copy, Eq, Show)
+pub enum RefOrigin {
+    Projection
+    Sort
+    VisualFilter
+    PageFilter
+    ReportFilter
+    Formatting
+    Bookmark
+}
+
+/// Every RefOrigin in declaration order.
+pub const RefOrigin.ALL: [RefOrigin; 7] = [
+    RefOrigin.Projection,
+    RefOrigin.Sort,
+    RefOrigin.VisualFilter,
+    RefOrigin.PageFilter,
+    RefOrigin.ReportFilter,
+    RefOrigin.Formatting,
+    RefOrigin.Bookmark,
+]
+
+/// The stable name used in exported catalogs.
+pub fn RefOrigin.as_str(kind: RefOrigin) -> str {
+    match kind {
+        .Projection => "projection",
+        .Sort => "sort",
+        .VisualFilter => "visualFilter",
+        .PageFilter => "pageFilter",
+        .ReportFilter => "reportFilter",
+        .Formatting => "formatting",
+        .Bookmark => "bookmark",
+    }
+}
+
+/// The RefOrigin whose as_str name matches, ignoring ASCII case.
+pub fn RefOrigin.from_name(name: str) -> Option<RefOrigin> {
+    for kind in RefOrigin.ALL {
+        if eq_ignore_ascii_case(kind.as_str(), name) { return .Some(kind) }
+    }
+    .None
+}

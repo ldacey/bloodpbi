@@ -1,0 +1,153 @@
+/// The two DataModel stream layouts: one flat list of chunks, or chunk groups written by threads.
+namespace bloodpbi.xpress9
+
+/// How a DataModel stream is laid out.
+@derive(Copy, Eq, Show)
+pub enum StreamKind {
+    SingleThreaded
+    MultiThreaded
+}
+
+/// The size of the UTF-16LE banner in front of a stream.
+pub const BANNER_BYTES: u64 = 102
+
+const SINGLE_THREADED_BANNER: str = "This backup was created using XPress9 compression."
+const MULTI_THREADED_BANNER: str = "This backup was created using multithreaded XPrs9."
+const THREAD_HEADER_BYTES: u64 = 40
+const CHUNK_HEADER_BYTES: u64 = 8
+
+/// How the chunks of a multithreaded stream are shared between threads. The prefix groups come first.
+@derive(Copy, Eq, Show)
+pub struct ThreadLayout {
+    pub main_chunks_per_thread: u64
+    pub prefix_chunks_per_thread: u64
+    pub prefix_threads: u64
+    pub main_threads: u64
+    pub chunk_bytes: u64
+}
+
+/// The layout named by the banner, or None when the bytes hold no XPress9 stream.
+pub fn detect_stream(bytes: [u8]) -> Option<StreamKind> {
+    let text = if bytes.starts_with(b"\xFF\xFE") { bytes[2..] } else { bytes }
+    if bytes.len() < BANNER_BYTES { return .None }
+    if text.starts_with(bloodpbi.model.encode_utf16le(SINGLE_THREADED_BANNER)) { return .Some(.SingleThreaded) }
+    if text.starts_with(bloodpbi.model.encode_utf16le(MULTI_THREADED_BANNER)) { return .Some(.MultiThreaded) }
+    .None
+}
+
+/// Decompresses a whole DataModel stream. The output never passes max_output_bytes.
+pub fn decompress_stream(bytes: [u8], max_output_bytes: u64) -> Vec<u8> fails { Error } {
+    let .Some(kind) = detect_stream(bytes) else { fail Error { kind: .UnknownBanner, at: 0 } }
+
+    let output: Vec<u8> = []
+    match kind {
+        .SingleThreaded => {
+            let session = new_session(0)
+            let at = BANNER_BYTES
+            while at < bytes.len() {
+                at = decode_chunk(bytes, at, max_output_bytes, mut session, mut output)?
+            }
+        }
+        .MultiThreaded => {
+            let layout = read_thread_layout(bytes)?
+            let at = BANNER_BYTES + THREAD_HEADER_BYTES
+            at = decode_groups(bytes, at, layout.prefix_threads, layout.prefix_chunks_per_thread, max_output_bytes, mut output)?
+            decode_groups(bytes, at, layout.main_threads, layout.main_chunks_per_thread, max_output_bytes, mut output)?
+        }
+    }
+    output
+}
+
+/// Reads the thread layout after the banner. The chunks it declares have to fit in the input.
+pub fn read_thread_layout(bytes: [u8]) -> ThreadLayout fails { Error } {
+    parse_thread_layout(bytes, bytes.len())?
+}
+
+/// Reads the thread layout from the first bytes of a stream that holds stream_bytes.
+priv fn parse_thread_layout(head: [u8], stream_bytes: u64) -> ThreadLayout fails { Error } {
+    let start = BANNER_BYTES + THREAD_HEADER_BYTES
+    if head.len() < start || stream_bytes < start { fail Error { kind: .Truncated, at: BANNER_BYTES } }
+
+    let fields = [std.bytes.load_u64_le(head, BANNER_BYTES + index * 8) for index in 0..5]
+    let layout = ThreadLayout {
+        main_chunks_per_thread: fields[0]
+        prefix_chunks_per_thread: fields[1]
+        prefix_threads: fields[2]
+        main_threads: fields[3]
+        chunk_bytes: fields[4]
+    }
+
+    let room = (stream_bytes - start) / CHUNK_HEADER_BYTES
+    for pair in [(layout.prefix_threads, layout.prefix_chunks_per_thread), (layout.main_threads, layout.main_chunks_per_thread)] {
+        if pair.0 != 0 && pair.1 > room / pair.0 { fail Error { kind: .Truncated, at: BANNER_BYTES } }
+    }
+    layout
+}
+
+/// Decodes the chunks of several threads. Every thread wrote its own session.
+priv fn decode_groups(
+    bytes: [u8],
+    start: u64,
+    threads: u64,
+    chunks_per_thread: u64,
+    max_output_bytes: u64,
+    mut output: Vec<u8>,
+) -> u64 fails { Error } {
+    if chunks_per_thread == 0 { return start }
+
+    let at = start
+    for _ in 0..threads {
+        let session = new_session(output.len())
+        for _ in 0..chunks_per_thread {
+            at = decode_chunk(bytes, at, max_output_bytes, mut session, mut output)?
+        }
+    }
+    at
+}
+
+/// Where the blocks of one chunk lie in the input, and the size they have to decode to.
+@derive(Copy)
+priv struct Chunk {
+    body: u64
+    end: u64
+    original_bytes: u64
+}
+
+/// Reads the sizes in the first bytes of a chunk, which has to lie inside the stream and fit into
+/// the output that is left after output_bytes.
+priv fn parse_chunk(
+    head: [u8],
+    at: u64,
+    stream_bytes: u64,
+    output_bytes: u64,
+    max_output_bytes: u64,
+) -> Chunk fails { Error } {
+    if head.len() < CHUNK_HEADER_BYTES { fail Error { kind: .Truncated, at } }
+
+    let original_bytes = std.bytes.load_u32_le(head, 0).to_u64()
+    let encoded_bytes = std.bytes.load_u32_le(head, 4).to_u64()
+    let body = at + CHUNK_HEADER_BYTES
+    if stream_bytes - body < encoded_bytes { fail Error { kind: .Truncated, at } }
+    if output_bytes > max_output_bytes || max_output_bytes - output_bytes < original_bytes {
+        fail Error { kind: .OutputTooLarge, at }
+    }
+    Chunk { body, end: body + encoded_bytes, original_bytes }
+}
+
+/// Decodes one chunk: its original size, its encoded size, then whole blocks that fill both.
+priv fn decode_chunk(
+    bytes: [u8],
+    at: u64,
+    max_output_bytes: u64,
+    mut session: Session,
+    mut output: Vec<u8>,
+) -> u64 fails { Error } {
+    let chunk = parse_chunk(bytes[at..], at, bytes.len(), output.len(), max_output_bytes)?
+    let target = output.len() + chunk.original_bytes
+    let next = chunk.body
+    while next < chunk.end {
+        next = decode_block(bytes[..chunk.end], next, max_output_bytes, mut session, mut output)?
+    }
+    if output.len() != target { fail Error { kind: .SizeMismatch, at } }
+    chunk.end
+}

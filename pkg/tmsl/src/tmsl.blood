@@ -1,0 +1,264 @@
+/// Reads TMSL model definitions: model.bim and the DataModelSchema part of a template.
+namespace bloodpbi.tmsl
+
+/// Properties that mark a document root as a model without a database around it.
+priv const MODEL_KEYS: [str; 7] = [
+    "tables",
+    "relationships",
+    "roles",
+    "expressions",
+    "dataSources",
+    "culture",
+    "defaultMode",
+]
+
+/// Parses UTF-8 or UTF-16LE TMSL bytes.
+pub fn parse_bytes(bytes: [u8]) -> bloodpbi.model.SemanticModel fails { Error } {
+    let text = bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail Error { kind: .InvalidText, at }
+    }
+    parse(text)?
+}
+
+/// Parses a TMSL document whose root is a database with a model, or a model.
+pub fn parse(text: str) -> bloodpbi.model.SemanticModel fails { Error } {
+    let bytes: [u8] = text
+    let start: u64 = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let document = std.json.Doc.parse_bytes(bytes[start..]) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, at: start + at }
+    }
+
+    let root = document.root()
+    if !root.is_object() { fail Error { kind: .WrongType } }
+    let database_name = text_of(root, "name", "")?
+    let compatibility_level = u64_or(root, "compatibilityLevel", 0, "")?
+    if object_of(root, "model", "")? is .Some(node) {
+        let model = read_model(node, "model")?
+        if !database_name.is_empty() { model.name = database_name }
+        if compatibility_level != 0 { model.compatibility_level = compatibility_level }
+        return model
+    }
+    if !MODEL_KEYS.any({ key => root.get(key) is .Some(_) }) { fail Error { kind: .MissingModel } }
+    read_model(root, "")?
+}
+
+priv fn read_model(node: std.json.DocNode, path: str) -> bloodpbi.model.SemanticModel fails { Error } {
+    let mode = text_of(node, "defaultMode", path)?
+    bloodpbi.model.SemanticModel {
+        name: text_of(node, "name", path)?
+        description: text_of(node, "description", path)?
+        culture: text_of(node, "culture", path)?
+        compatibility_level: u64_or(node, "compatibilityLevel", 0, path)?
+        default_mode: known(bloodpbi.model.StorageMode.from_name(mode), mode, .Import, "defaultMode", path)?
+        tables: read_list(node, "tables", path, read_table)?
+        relationships: read_list(node, "relationships", path, read_relationship)?
+        roles: read_list(node, "roles", path, read_role)?
+        expressions: read_list(node, "expressions", path, read_shared_expression)?
+    }
+}
+
+priv fn read_table(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Table fails { Error } {
+    let table = bloodpbi.model.Table {
+        name: required_text(node, "name", path)?
+        columns: read_list(node, "columns", path, read_column)?
+        measures: read_list(node, "measures", path, read_measure)?
+        partitions: read_list(node, "partitions", path, read_partition)?
+        hierarchies: read_list(node, "hierarchies", path, read_hierarchy)?
+        description: text_of(node, "description", path)?
+        data_category: text_of(node, "dataCategory", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+        is_hidden: bool_or(node, "isHidden", false, path)?
+        is_private: bool_or(node, "isPrivate", false, path)?
+    }
+    if object_of(node, "calculationGroup", path)? is .Some(group) {
+        let group_path = join_path(path, "calculationGroup")
+        table.calculation_items = read_list(group, "calculationItems", group_path, read_calculation_item)?
+    }
+    table
+}
+
+priv fn read_column(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Column fails { Error } {
+    let expression = text_of(node, "expression", path)?
+    let kind = text_of(node, "type", path)?
+    let default_kind: bloodpbi.model.ColumnKind = if expression.is_empty() { .Data } else { .Calculated }
+    let data_type = text_of(node, "dataType", path)?
+    bloodpbi.model.Column {
+        name: required_text(node, "name", path)?
+        kind: known(bloodpbi.model.ColumnKind.from_name(kind), kind, default_kind, "type", path)?
+        data_type: known(bloodpbi.model.DataType.from_name(data_type), data_type, .Unknown, "dataType", path)?
+        source_column: text_of(node, "sourceColumn", path)?
+        expression
+        description: text_of(node, "description", path)?
+        format_string: text_of(node, "formatString", path)?
+        display_folder: text_of(node, "displayFolder", path)?
+        data_category: text_of(node, "dataCategory", path)?
+        summarize_by: text_of(node, "summarizeBy", path)?
+        sort_by_column: text_of(node, "sortByColumn", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+        is_hidden: bool_or(node, "isHidden", false, path)?
+        is_key: bool_or(node, "isKey", false, path)?
+        is_nullable: bool_or(node, "isNullable", true, path)?
+    }
+}
+
+priv fn read_measure(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Measure fails { Error } {
+    let data_type = text_of(node, "dataType", path)?
+    bloodpbi.model.Measure {
+        name: required_text(node, "name", path)?
+        expression: text_of(node, "expression", path)?
+        description: text_of(node, "description", path)?
+        format_string: text_of(node, "formatString", path)?
+        format_string_expression: read_format_expression(node, path)?
+        display_folder: text_of(node, "displayFolder", path)?
+        data_type: known(bloodpbi.model.DataType.from_name(data_type), data_type, .Unknown, "dataType", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+        is_hidden: bool_or(node, "isHidden", false, path)?
+    }
+}
+
+priv fn read_partition(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Partition fails { Error } {
+    let mode = text_of(node, "mode", path)?
+    let partition = bloodpbi.model.Partition {
+        name: required_text(node, "name", path)?
+        kind: .None
+        mode: known(bloodpbi.model.StorageMode.from_name(mode), mode, .Default, "mode", path)?
+    }
+    let .Some(source) = object_of(node, "source", path)? else { return partition }
+
+    let source_path = join_path(path, "source")
+    let kind = text_of(source, "type", source_path)?
+    let query = text_of(source, "query", source_path)?
+    partition.entity_name = text_of(source, "entityName", source_path)?
+    partition.kind = known(
+        bloodpbi.model.PartitionKind.from_name(kind),
+        kind,
+        if partition.entity_name.is_empty() { .Query } else { .Entity },
+        "type",
+        source_path,
+    )?
+    partition.expression = if query.is_empty() { text_of(source, "expression", source_path)? } else { query }
+    partition.data_source = text_of(source, "dataSource", source_path)?
+    partition.schema_name = text_of(source, "schemaName", source_path)?
+    partition.expression_source = text_of(source, "expressionSource", source_path)?
+    partition
+}
+
+priv fn read_hierarchy(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Hierarchy fails { Error } {
+    let levels = read_list(node, "levels", path, read_level)?
+    levels.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
+    bloodpbi.model.Hierarchy {
+        name: required_text(node, "name", path)?
+        levels
+        description: text_of(node, "description", path)?
+        display_folder: text_of(node, "displayFolder", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+        is_hidden: bool_or(node, "isHidden", false, path)?
+    }
+}
+
+priv fn read_level(node: std.json.DocNode, path: str, index: u64) -> bloodpbi.model.HierarchyLevel fails { Error } {
+    bloodpbi.model.HierarchyLevel {
+        name: required_text(node, "name", path)?
+        column: required_text(node, "column", path)?
+        ordinal: u64_or(node, "ordinal", index, path)?
+    }
+}
+
+priv fn read_calculation_item(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.CalculationItem fails { Error } {
+    bloodpbi.model.CalculationItem {
+        name: required_text(node, "name", path)?
+        expression: text_of(node, "expression", path)?
+        format_string_expression: read_format_expression(node, path)?
+        description: text_of(node, "description", path)?
+        ordinal: i64_or(node, "ordinal", 0, path)?
+    }
+}
+
+priv fn read_format_expression(node: std.json.DocNode, path: str) -> str fails { Error } {
+    let .Some(definition) = object_of(node, "formatStringDefinition", path)? else { return "" }
+    text_of(definition, "expression", join_path(path, "formatStringDefinition"))?
+}
+
+priv fn read_relationship(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.Relationship fails { Error } {
+    let from_cardinality = text_of(node, "fromCardinality", path)?
+    let to_cardinality = text_of(node, "toCardinality", path)?
+    let cross_filter = text_of(node, "crossFilteringBehavior", path)?
+    bloodpbi.model.Relationship {
+        name: text_of(node, "name", path)?
+        from_table: required_text(node, "fromTable", path)?
+        from_column: required_text(node, "fromColumn", path)?
+        to_table: required_text(node, "toTable", path)?
+        to_column: required_text(node, "toColumn", path)?
+        from_cardinality: known(
+            bloodpbi.model.Cardinality.from_name(from_cardinality),
+            from_cardinality,
+            .Many,
+            "fromCardinality",
+            path,
+        )?
+        to_cardinality: known(
+            bloodpbi.model.Cardinality.from_name(to_cardinality),
+            to_cardinality,
+            .One,
+            "toCardinality",
+            path,
+        )?
+        cross_filter: known(
+            bloodpbi.model.CrossFilter.from_name(cross_filter),
+            cross_filter,
+            .OneDirection,
+            "crossFilteringBehavior",
+            path,
+        )?
+        is_active: bool_or(node, "isActive", true, path)?
+        relies_on_referential_integrity: bool_or(node, "relyOnReferentialIntegrity", false, path)?
+    }
+}
+
+priv fn read_role(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Role fails { Error } {
+    bloodpbi.model.Role {
+        name: required_text(node, "name", path)?
+        description: text_of(node, "description", path)?
+        model_permission: text_of(node, "modelPermission", path)?
+        table_permissions: read_list(node, "tablePermissions", path, read_table_permission)?
+        members: read_list(node, "members", path, read_member)?
+    }
+}
+
+priv fn read_table_permission(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.TablePermission fails { Error } {
+    bloodpbi.model.TablePermission {
+        table: required_text(node, "name", path)?
+        filter_expression: text_of(node, "filterExpression", path)?
+    }
+}
+
+priv fn read_member(node: std.json.DocNode, path: str, _index: u64) -> str fails { Error } {
+    let name = text_of(node, "memberName", path)?
+    if name.is_empty() { required_text(node, "memberId", path)? } else { name }
+}
+
+priv fn read_shared_expression(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.SharedExpression fails { Error } {
+    bloodpbi.model.SharedExpression {
+        name: required_text(node, "name", path)?
+        expression: text_of(node, "expression", path)?
+        description: text_of(node, "description", path)?
+        query_group: text_of(node, "queryGroup", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+    }
+}

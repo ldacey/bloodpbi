@@ -1,0 +1,22 @@
+/// Typed failures of the TMSL reader.
+namespace bloodpbi.tmsl
+
+/// Input the reader refused. The path names the JSON property, such as model.tables[2].name, and the
+/// offset at counts bytes from the start of the text.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub path: str = ""
+    pub at: u64 = 0
+}
+
+/// Why the reader refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidText
+    InvalidJson
+    MissingModel
+    MissingValue
+    WrongType
+    UnknownValue
+}

@@ -1,0 +1,499 @@
+/// Streams the rows of one DataModel table as Arrow IPC or Parquet chunks.
+namespace bloodpbi.export
+
+/// The rows of a chunk when the caller names no number.
+pub const DEFAULT_BATCH_ROWS: u64 = 65_536
+
+priv const METADATA_PATH: str = "metadata.sqlitedb"
+
+/// What the chunks of a table stream hold.
+@derive(Copy, Eq, Show)
+pub enum StreamFormat {
+    /// The pieces of one Arrow IPC stream
+    Ipc
+    /// The pieces of one Parquet file with a row group for each batch
+    Parquet
+    /// A whole Arrow IPC stream for each batch
+    IpcBatches
+    /// A whole Parquet file for each batch
+    ParquetBatches
+}
+
+/// The format with this name, or None for any other name.
+pub fn StreamFormat.from_name(name: str) -> Option<StreamFormat> {
+    match name {
+        "ipc" => .Some(.Ipc),
+        "parquet" => .Some(.Parquet),
+        "ipc_batches" => .Some(.IpcBatches),
+        "parquet_batches" => .Some(.ParquetBatches),
+        _ => .None,
+    }
+}
+
+/// A table that is being exported. It holds the dictionaries of its columns and the storage files of
+/// the partition in use, but neither the DataModel nor a chunk it gave.
+pub struct TableStream {
+    priv catalog: bloodpbi.abf.Catalog
+    priv cursor: bloodpbi.abf.CatalogCursor
+    priv active: ActiveTable
+}
+
+/// An opened DataModel that streams multiple tables through one shared catalog, tail window and
+/// forward cursor without re-reading metadata.sqlitedb or rewinding XPress9 between tables.
+pub struct ModelTables {
+    priv catalog: bloodpbi.abf.Catalog
+    priv cursor: bloodpbi.abf.CatalogCursor
+    priv planner: bloodpbi.vertipaq.TablePlanner
+    priv ordered_names: Vec<str>
+    priv active: Vec<ActiveTable> = []
+    priv generation: u64 = 0
+}
+
+/// Which piece of a stream comes next.
+@derive(Copy, Eq, Show)
+priv enum StreamStage {
+    Start
+    Rows
+    Done
+}
+
+/// State of one open table stream, independent of the catalog and cursor that back it.
+priv struct ActiveTable {
+    reader: bloodpbi.vertipaq.TableReader
+    /// The .idf files of each column in partition order.
+    data_files: Vec<Vec<str>>
+    loaded: Vec<bloodpbi.model.VirtualFile> = []
+    format: StreamFormat
+    batch_rows: u64
+    next_row: u64 = 0
+    stage: StreamStage = .Start
+    /// The state of a Parquet file until its footer is written.
+    writer: Option<ParquetTableWriter> = .None
+}
+
+/// Opens a table of a DataModel part of part_bytes through read_at, which returns the count bytes at
+/// an offset of the part. Without names of columns, the stream has every column but the row number. A
+/// batch_rows of 0 stands for DEFAULT_BATCH_ROWS. The Parquet formats refuse a table without columns.
+pub fn TableStream.open_at(
+    part_bytes: u64,
+    table_name: str,
+    columns: [str],
+    format: StreamFormat,
+    batch_rows: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> TableStream fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let catalog = bloodpbi.abf.Catalog.open_at(part_bytes, bloodpbi.abf.Limits {}, read_at)?
+    let cursor = catalog.cursor()
+    let metadata = cursor.read_path_at(catalog, METADATA_PATH, read_at)?
+    let files = [
+        bloodpbi.vertipaq.StoredFile { path: entry.path.clone(), size: entry.size } for entry in catalog.entries
+    ]
+    let requested: Option<[str]> = if columns.is_empty() { .None } else { .Some(columns) }
+    let plan = bloodpbi.vertipaq.plan_table(metadata, files, table_name, requested)?
+    let active = open_active_table(catalog, mut cursor, plan, format, batch_rows, read_at)?
+    TableStream { catalog, cursor, active }
+}
+
+/// Opens a table of a DataModel part for raw Arrow record batch streaming.
+pub fn TableStream.open_batches_at(
+    part_bytes: u64,
+    table_name: str,
+    columns: [str],
+    batch_rows: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> TableStream fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    TableStream.open_at(part_bytes, table_name, columns, .IpcBatches, batch_rows, read_at)?
+}
+
+/// The columns of the stream.
+pub fn TableStream.schema(stream: TableStream) -> arrow.Schema {
+    stream.active.reader.schema()
+}
+
+/// The rows of the whole table.
+pub fn TableStream.row_count(stream: TableStream) -> u64 {
+    stream.active.reader.row_count()
+}
+
+/// Decodes the next raw Arrow record batch, or None at the end of the table.
+pub fn TableStream.next_batch(
+    mut stream: TableStream,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Option<arrow.RecordBatch> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    next_active_batch(mut stream.active, stream.catalog, mut stream.cursor, read_at)?
+}
+
+/// Encodes the next chunk, or gives no bytes at the end. The bytes behind read_at have to be the ones
+/// the stream was opened with. After a failure the same chunk can be asked for again.
+pub fn TableStream.next_chunk(
+    mut stream: TableStream,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    next_active_chunk(mut stream.active, stream.catalog, mut stream.cursor, read_at)?
+}
+
+/// Opens a DataModel part once for streaming multiple tables in ascending ABF byte offset order.
+pub fn ModelTables.open_at(
+    part_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> ModelTables fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    open_model_tables_with_limits(part_bytes, bloodpbi.abf.Limits {}, read_at)?
+}
+
+priv fn open_model_tables_with_limits(
+    part_bytes: u64,
+    limits: bloodpbi.abf.Limits,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> ModelTables fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let catalog = bloodpbi.abf.Catalog.open_at(part_bytes, limits, read_at)?
+    let cursor = catalog.cursor()
+    let metadata = cursor.read_path_at(catalog, METADATA_PATH, read_at)?
+    let files = [
+        bloodpbi.vertipaq.StoredFile { path: entry.path.clone(), size: entry.size } for entry in catalog.entries
+    ]
+    let planner = bloodpbi.vertipaq.TablePlanner.open(metadata, files)?
+    let visible = planner.table_names()
+    let ordered_names = sort_table_names(catalog, planner, visible)?
+    ModelTables { catalog, cursor, planner, ordered_names }
+}
+
+/// Visible data-bearing table names in ascending minimum ABF byte offset order.
+pub fn ModelTables.table_names(model: ModelTables) -> [str] {
+    model.ordered_names
+}
+
+/// Validates and orders requested table names by ascending minimum ABF byte offset.
+pub fn ModelTables.order_tables(
+    model: ModelTables,
+    requested: [str],
+) -> Vec<str> fails { bloodpbi.vertipaq.Error } {
+    sort_table_names(model.catalog, model.planner, requested)?
+}
+
+/// Selects and opens one table on the shared session, clearing any previously open table first.
+pub fn ModelTables.open_table_at(
+    mut model: ModelTables,
+    table_name: str,
+    columns: [str],
+    format: StreamFormat,
+    batch_rows: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> u64 fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    model.active.clear()
+    model.generation += 1
+    let requested: Option<[str]> = if columns.is_empty() { .None } else { .Some(columns) }
+    let plan = model.planner.plan(table_name, requested)?
+    let active = open_active_table(model.catalog, mut model.cursor, plan, format, batch_rows, read_at)?
+    let rows = active.reader.row_count()
+    model.active.push(move active)
+    rows
+}
+
+/// Selects and opens one table on the shared session for raw Arrow record batch streaming.
+pub fn ModelTables.open_table_batches_at(
+    mut model: ModelTables,
+    table_name: str,
+    columns: [str],
+    batch_rows: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> u64 fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    model.open_table_at(table_name, columns, .IpcBatches, batch_rows, read_at)?
+}
+
+/// Monotonic generation incremented each time a table is selected on the model session.
+pub fn ModelTables.generation(model: ModelTables) -> u64 {
+    model.generation
+}
+
+/// The columns of the active table, or None when no table is currently open.
+pub fn ModelTables.schema(model: ModelTables) -> Option<arrow.Schema> {
+    if model.active.is_empty() { .None } else { .Some(model.active[0].reader.schema()) }
+}
+
+/// The active table schema, or None when no table is currently open.
+pub fn ModelTables.active_schema(model: ModelTables) -> Option<arrow.Schema> {
+    model.schema()
+}
+
+/// The rows of the active table, or None when no table is currently open.
+pub fn ModelTables.row_count(model: ModelTables) -> Option<u64> {
+    if model.active.is_empty() { .None } else { .Some(model.active[0].reader.row_count()) }
+}
+
+/// Decodes the next raw Arrow record batch of the active table, or None at the end.
+pub fn ModelTables.next_batch_at(
+    mut model: ModelTables,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Option<arrow.RecordBatch> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if model.active.is_empty() { return .None }
+    next_active_batch(mut model.active[0], model.catalog, mut model.cursor, read_at)?
+}
+
+/// Encodes the next chunk of the active table, or gives no bytes at the end.
+pub fn ModelTables.next_chunk_at(
+    mut model: ModelTables,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if model.active.is_empty() { return [] }
+    next_active_chunk(mut model.active[0], model.catalog, mut model.cursor, read_at)?
+}
+
+@derive(Copy)
+priv struct TableOrderKey {
+    offset: u64
+    position: u64
+}
+
+priv fn sort_table_names(
+    catalog: bloodpbi.abf.Catalog,
+    planner: bloodpbi.vertipaq.TablePlanner,
+    names: [str],
+) -> Vec<str> fails { bloodpbi.vertipaq.Error } {
+    let canonical: Vec<str> = Vec.with_capacity(names.len())
+    let keys: Vec<TableOrderKey> = Vec.with_capacity(names.len())
+    for position in 0..names.len() {
+        let plan = planner.plan(names[position], .None) catch {
+            bloodpbi.vertipaq.Error { kind: .MissingTable, .. } => {
+                fail bloodpbi.vertipaq.Error { kind: .MissingTable, at: position }
+            }
+            error => fail error,
+        }
+        canonical.push(plan.table.clone())
+        keys.push(TableOrderKey { offset: min_plan_offset(catalog, plan), position })
+    }
+    keys.sort_by { left, right => left.offset.cmp(right.offset).then(left.position.cmp(right.position)) }
+    [canonical[key.position].clone() for key in keys]
+}
+
+priv fn min_plan_offset(catalog: bloodpbi.abf.Catalog, plan: bloodpbi.vertipaq.TablePlan) -> u64 {
+    let minimum = std.u64.MAX
+    for column in plan.columns {
+        if column.dictionary_path is .Some(path) {
+            if catalog.find_entry(path) is .Some(index) {
+                minimum = std.num.min(minimum, catalog.entries[index].offset)
+            }
+        }
+        for file in column.data_files {
+            if catalog.find_entry(file.metadata_path) is .Some(index) {
+                minimum = std.num.min(minimum, catalog.entries[index].offset)
+            }
+            if catalog.find_entry(file.path) is .Some(index) {
+                minimum = std.num.min(minimum, catalog.entries[index].offset)
+            }
+        }
+    }
+    minimum
+}
+
+priv fn open_active_table(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    plan: bloodpbi.vertipaq.TablePlan,
+    format: StreamFormat,
+    batch_rows: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> ActiveTable fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let data_files = [[file.path.clone() for file in column.data_files] for column in plan.columns]
+    let loaded: Vec<bloodpbi.model.VirtualFile> = []
+    load_ahead_into(catalog, mut cursor, mut loaded, describing_paths(plan), read_at)?
+    let reader = bloodpbi.vertipaq.open_table_reader(plan, { path =>
+        take_loaded_file(catalog, mut cursor, mut loaded, path, read_at)?
+    })?
+    loaded.clear()
+
+    let is_parquet = format is .Parquet || format is .ParquetBatches
+    if is_parquet && reader.schema().fields.is_empty() { fail .EmptySchema }
+
+    let writer: Option<ParquetTableWriter> = .None
+    if format is .Parquet { writer = .Some(ParquetTableWriter.new(reader.schema())?) }
+    ActiveTable {
+        reader
+        data_files
+        format
+        batch_rows: if batch_rows == 0 { DEFAULT_BATCH_ROWS } else { batch_rows }
+        writer
+    }
+}
+
+priv fn next_active_batch(
+    mut active: ActiveTable,
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Option<arrow.RecordBatch> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if active.stage is .Done || active.next_row >= active.reader.row_count() {
+        active.stage = .Done
+        return .None
+    }
+
+    let batch = read_active_batch(
+        mut active.reader,
+        catalog,
+        mut cursor,
+        active.data_files,
+        mut active.loaded,
+        active.next_row,
+        active.batch_rows,
+        read_at,
+    )?
+    active.next_row += batch.num_rows()
+    if active.next_row >= active.reader.row_count() { active.stage = .Done }
+    .Some(move batch)
+}
+
+priv fn next_active_chunk(
+    mut active: ActiveTable,
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if active.stage is .Done { return [] }
+
+    let is_one_file = active.format is .Ipc || active.format is .Parquet
+    if active.stage is .Start && is_one_file {
+        let head = if active.format is .Ipc {
+            encode_ipc_schema(active.reader.schema())?
+        } else {
+            ParquetTableWriter.header_bytes().to_vec()
+        }
+        active.stage = .Rows
+        return head
+    }
+    if active.next_row >= active.reader.row_count() {
+        let tail: Vec<u8> = match active.format {
+            .Ipc => encode_ipc_end(),
+            .Parquet => finish_file(active.writer.take())?,
+            .IpcBatches | .ParquetBatches => [],
+        }
+        active.stage = .Done
+        return tail
+    }
+
+    let batch = read_active_batch(
+        mut active.reader,
+        catalog,
+        mut cursor,
+        active.data_files,
+        mut active.loaded,
+        active.next_row,
+        active.batch_rows,
+        read_at,
+    )?
+    let row_count = batch.num_rows()
+    let chunk = match active.format {
+        .Ipc => encode_ipc_batch(batch)?,
+        .Parquet => encode_next_group(mut active.writer, batch)?,
+        .IpcBatches => encode_batch_ipc_stream(active.reader.schema(), .Some(batch))?,
+        .ParquetBatches => encode_batch_parquet(active.reader.schema(), .Some(batch))?,
+    }
+    active.next_row += row_count
+    chunk
+}
+
+priv fn encode_next_group(mut writer: Option<ParquetTableWriter>, batch: arrow.RecordBatch) -> Vec<u8> fails { Error } {
+    let .Some(open_writer) = writer.take() else { fail .SizeLimit }
+    let encoded = try open_writer.encode_row_group(batch)
+    writer = .Some(open_writer)
+    encoded?
+}
+
+/// Encodes the footer of a file. The writer is missing only after a footer that was too large.
+priv fn finish_file(move writer: Option<ParquetTableWriter>) -> Vec<u8> fails { Error } {
+    let .Some(open_writer) = writer else { fail .SizeLimit }
+    ParquetTableWriter.finish(move open_writer)?
+}
+
+priv fn read_active_batch(
+    mut reader: bloodpbi.vertipaq.TableReader,
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    data_files: Vec<Vec<str>>,
+    mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    row: u64,
+    max_rows: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> arrow.RecordBatch fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let batch = reader.read_chunk(row, max_rows, { path =>
+        read_partition_file(catalog, mut cursor, data_files, mut loaded, path, read_at)?
+    })?
+    loaded.clear()
+    batch
+}
+
+/// The files that describe the segments and hold the dictionaries of the planned columns.
+priv fn describing_paths(plan: bloodpbi.vertipaq.TablePlan) -> Vec<str> {
+    let paths: Vec<str> = []
+    for column in plan.columns {
+        for file in column.data_files {
+            paths.push(file.metadata_path.clone())
+        }
+        if column.dictionary_path is .Some(path) { paths.push(path.clone()) }
+    }
+    paths
+}
+
+/// Reads files in the order of their offsets, so that a compressed backup is decoded in one pass. A
+/// path that is named twice is read once and kept twice.
+priv fn load_ahead_into(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    paths: [str],
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let indexes: Vec<u64> = []
+    for path in paths {
+        let .Some(index) = catalog.find_entry(path) else { fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 } }
+        indexes.push(index)
+    }
+    indexes.sort_by { left, right => catalog.entries[left].offset.cmp(catalog.entries[right].offset) }
+
+    for position in 0..indexes.len() {
+        let index = indexes[position]
+        let is_repeated = position > 0 && indexes[position - 1] == index
+        let bytes = if is_repeated {
+            loaded[loaded.len() - 1].bytes.clone()
+        } else {
+            cursor.read_entry_at(catalog, index, read_at)?
+        }
+        loaded.push(bloodpbi.model.VirtualFile { path: catalog.entries[index].path.clone(), bytes })
+    }
+}
+
+/// Gives a file that was read ahead and forgets it, or reads any other file.
+priv fn take_loaded_file(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    path: str,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let position = loaded.find_index({ file => file.path == path }) ?? loaded.len()
+    if loaded.try_remove(position) is .Some(file) { return file.bytes }
+    cursor.read_path_at(catalog, path, read_at)?
+}
+
+/// Reads an .idf file. The first file of a partition brings those of the other columns with it,
+/// because the reader asks for all of them in the same batch.
+priv fn read_partition_file(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    data_files: Vec<Vec<str>>,
+    mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    path: str,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if !loaded.any({ file => file.path == path }) {
+        load_ahead_into(catalog, mut cursor, mut loaded, partition_paths(data_files, path), read_at)?
+    }
+    take_loaded_file(catalog, mut cursor, mut loaded, path, read_at)?
+}
+
+/// The files of every column in the partition that holds a file.
+priv fn partition_paths(data_files: Vec<Vec<str>>, path: str) -> Vec<str> {
+    for files in data_files {
+        let .Some(partition) = files.find_index({ file => file == path }) else { continue }
+        return [column[partition].clone() for column in data_files if partition < column.len()]
+    }
+    [path.clone()]
+}

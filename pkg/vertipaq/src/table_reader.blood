@@ -1,0 +1,201 @@
+/// Streams the rows of one table as Arrow record batches.
+namespace bloodpbi.vertipaq
+
+/// A table that is open for reading. It holds the dictionaries of its columns, and for each column
+/// the .idf bytes from the last read row to the end of that partition.
+pub struct TableReader {
+    priv schema: arrow.Schema
+    priv row_count: u64
+    priv columns: Vec<ColumnReader>
+    /// The data IDs of the column that is being decoded, kept to reuse their memory.
+    priv ids: Vec<u32>
+}
+
+/// One segment, its place in the .idf file of its partition and the table row after its last one.
+priv struct SegmentPlace {
+    segment: Segment
+    file: u64
+    file_segment: u64
+    end_row: u64
+}
+
+/// The .idf bytes of one column partition. The parts hold its segments from the last one down to
+/// the one in use, so that a segment is released by dropping the last part.
+priv struct LoadedFile {
+    file: u64
+    parts: Vec<Vec<u8>>
+}
+
+priv struct ColumnReader {
+    files: Vec<DataFile>
+    file_segments: Vec<u64>
+    places: Vec<SegmentPlace>
+    values: ColumnValues
+    /// The segment the cursor is in.
+    place: u64
+    cursor: RunCursor
+    loaded: LoadedFile
+}
+
+/// Opens a planned table. Only the .idfmeta and .dictionary files of its columns are loaded.
+pub fn open_table_reader(
+    plan: TablePlan,
+    load_file: (str) -> Vec<u8> from { load_file } fails E,
+) -> TableReader fails { Error, E } {
+    let fields: Vec<arrow.Field> = []
+    let columns: Vec<ColumnReader> = []
+    let row_count: u64 = 0
+    for index in 0..plan.columns.len() {
+        let column = open_column(plan.columns[index], load_file)?
+        let rows = column.row_count()
+        if index == 0 { row_count = rows }
+        if rows != row_count { fail Error { kind: .UnevenColumns, at: index } }
+
+        fields.push(arrow.Field.new(plan.columns[index].name, arrow_type(column.values.kind), true))
+        columns.push(move column)
+    }
+    TableReader { schema: arrow.Schema.new(move fields), row_count, columns, ids: [] }
+}
+
+priv fn open_column(
+    plan: ColumnPlan,
+    load_file: (str) -> Vec<u8> from { load_file } fails E,
+) -> ColumnReader fails { Error, E } {
+    let places: Vec<SegmentPlace> = []
+    let file_segments: Vec<u64> = []
+    let end_row: u64 = 0
+    for file in 0..plan.data_files.len() {
+        let listed = list_segments(load_file(plan.data_files[file].metadata_path)?)?
+        file_segments.push(listed.len())
+        for file_segment in 0..listed.len() {
+            let is_readable = listed[file_segment].row_count == 0 || listed[file_segment].compression_class == HYBRID_RUN_LENGTH_CLASS
+            if !is_readable { fail Error { kind: .UnsupportedSegment, at: 0 } }
+
+            end_row = end_row.checked_add(listed[file_segment].row_count) catch { _ => fail Error { kind: .BadSegments, at: 0 } }
+            places.push(SegmentPlace { segment: listed[file_segment].clone(), file, file_segment, end_row })
+        }
+    }
+
+    let dictionary = if plan.dictionary_path is .Some(path) { read_dictionary(load_file(path)?)? } else { empty_dictionary() }
+    let scale: Option<ValueScale> = .None
+    if plan.magnitude != 0.0 { scale = .Some(read_scale(plan.base_id, plan.magnitude)?) }
+    ColumnReader {
+        files: plan.data_files.clone()
+        file_segments
+        places
+        values: resolve_values(plan.data_type, move dictionary, scale, data_id_range(places))?
+        place: 0
+        cursor: RunCursor {}
+        loaded: LoadedFile { file: 0, parts: [] }
+    }
+}
+
+/// The smallest and largest data ID of the values in a column, or None when it holds no values.
+priv fn data_id_range(places: Vec<SegmentPlace>) -> Option<(u64, u64)> {
+    let range: Option<(u64, u64)> = .None
+    for place in places {
+        let first = place.segment.min_data_id
+        let last = place.segment.max_data_id
+        if place.segment.row_count == 0 || last <= NULL_DATA_ID { continue }
+        range = if range is .Some(known) {
+            .Some((std.num.min(known.0, first), std.num.max(known.1, last)))
+        } else {
+            .Some((first, last))
+        }
+    }
+    range
+}
+
+/// The columns of the table. Every column can hold NULLs.
+pub fn TableReader.schema(reader: TableReader) -> arrow.Schema {
+    reader.schema.clone()
+}
+
+/// The rows of the table, or 0 when the plan has no columns.
+pub fn TableReader.row_count(reader: TableReader) -> u64 {
+    reader.row_count
+}
+
+/// Reads up to max_rows rows from a row offset on. A chunk past the end of the table is empty.
+/// Reading on from the last chunk continues where it stopped, and any other offset is found by
+/// walking the runs of one segment. An .idf file is loaded when its first row is needed, and each of
+/// its segments is released after its last row.
+pub fn TableReader.read_chunk(
+    mut reader: TableReader,
+    row_offset: u64,
+    max_rows: u64,
+    load_file: (str) -> Vec<u8> from { load_file } fails E,
+) -> arrow.RecordBatch fails { Error, E } {
+    let count = std.num.min(max_rows, reader.row_count.saturating_sub(row_offset))
+    let arrays: Vec<arrow.Array> = Vec.with_capacity(reader.columns.len())
+    let ids = std.mem.take(mut reader.ids)
+    for column in mut reader.columns {
+        ids.clear()
+        read_column_ids(mut column, row_offset, count, mut ids, load_file)?
+        arrays.push(decode_values(column.values, ids)?)
+    }
+    reader.ids = move ids
+    arrow.RecordBatch.with_row_count(reader.schema.clone(), move arrays, count) catch { _ => fail Error { kind: .BadBatch, at: 0 } }
+}
+
+priv fn ColumnReader.row_count(column: ColumnReader) -> u64 {
+    if column.places.is_empty() { 0 } else { column.places[column.places.len() - 1].end_row }
+}
+
+/// Appends the data IDs of rows that the column has, across segments and partitions.
+priv fn read_column_ids(
+    mut column: ColumnReader,
+    row_offset: u64,
+    count: u64,
+    mut ids: Vec<u32>,
+    load_file: (str) -> Vec<u8> from { load_file } fails E,
+) fails { Error, E } {
+    let row = row_offset
+    let end = row_offset + count
+    while row < end {
+        seek_row(mut column, row)
+        load_segment(mut column, load_file)?
+
+        let place = column.places[column.place].clone()
+        let first_row = place.end_row - place.segment.row_count
+        let active = column.loaded.parts.len() - 1
+        let skipped = row - first_row - column.cursor.row
+        skip_rows(column.loaded.parts[active], place.segment, mut column.cursor, skipped)?
+
+        let taken = std.num.min(end, place.end_row) - row
+        append_data_ids(column.loaded.parts[active], place.segment, mut column.cursor, taken, mut ids)?
+        row += taken
+        if row == place.end_row { column.loaded.parts.truncate(active) }
+    }
+}
+
+/// Moves to the segment that holds a row. The cursor stays where it is unless it is past the row or
+/// in another segment.
+priv fn seek_row(mut column: ColumnReader, row: u64) {
+    let low: u64 = 0
+    let high = column.places.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if column.places[middle].end_row <= row { low = middle + 1 } else { high = middle }
+    }
+    let first_row = column.places[low].end_row - column.places[low].segment.row_count
+    if low != column.place || first_row + column.cursor.row > row { column.cursor = RunCursor {} }
+    column.place = low
+}
+
+/// Makes the current segment the last loaded part. The segments before it are released, and the
+/// file is loaded only when it does not hold the segment any more.
+priv fn load_segment(
+    mut column: ColumnReader,
+    load_file: (str) -> Vec<u8> from { load_file } fails E,
+) fails { Error, E } {
+    let file = column.places[column.place].file
+    let needed = column.file_segments[file] - column.places[column.place].file_segment
+    if column.loaded.file != file || column.loaded.parts.len() < needed {
+        column.loaded = LoadedFile { file, parts: [] }
+        let parts = split_segments(load_file(column.files[file].path)?, column.file_segments[file])?
+        parts.reverse()
+        column.loaded.parts = move parts
+    }
+    column.loaded.parts.truncate(needed)
+}

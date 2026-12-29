@@ -1,0 +1,170 @@
+/// Column names from the CREATE TABLE statements in a SQLite schema.
+namespace bloodpbi.vertipaq
+
+/// One table of the schema. Tables this reader cannot scan keep their name and are not readable.
+@derive(Eq, Show)
+pub struct TableSchema {
+    pub name: str
+    pub columns: Vec<str>
+    pub is_readable: bool
+    priv root_page: u64
+    priv rowid_column: Option<u64>
+}
+
+/// One token of a statement.
+@derive(Eq, Show)
+priv enum SqlToken {
+    Word(str)
+    Quoted(str)
+    Symbol(u8)
+}
+
+/// Reads the columns of a CREATE TABLE statement. A single INTEGER primary key is the rowid.
+priv fn parse_create_table(name: str, root_page: u64, sql: str) -> TableSchema fails { Error } {
+    let schema = TableSchema { name: name.clone(), columns: [], is_readable: root_page != 0, root_page, rowid_column: .None }
+    let tokens = scan_sql(sql)?
+    if tokens.len() > 1 && is_word(tokens[1], "VIRTUAL") {
+        schema.is_readable = false
+        return schema
+    }
+
+    let .Some(open) = tokens.find_index({ token => token == SqlToken.Symbol('(') }) else { fail Error { kind: .BadSchema, at: 0 } }
+    let integer_columns: Vec<u64> = []
+    let start = open + 1
+    let depth: u64 = 1
+    let at = start
+    while depth > 0 {
+        if at >= tokens.len() { fail Error { kind: .BadSchema, at: 0 } }
+
+        let token = tokens[at]
+        let ends_definition = depth == 1 && (token == SqlToken.Symbol(',') || token == SqlToken.Symbol(')'))
+        if ends_definition {
+            add_definition(tokens[start..at], mut schema, mut integer_columns)?
+            start = at + 1
+        }
+        if token == SqlToken.Symbol('(') { depth += 1 }
+        if token == SqlToken.Symbol(')') { depth -= 1 }
+        at += 1
+    }
+    if tokens[at..].any({ token => is_word(token, "WITHOUT") }) { schema.is_readable = false }
+    schema
+}
+
+/// Adds one column definition or table constraint to a schema.
+priv fn add_definition(tokens: [SqlToken], mut schema: TableSchema, mut integer_columns: Vec<u64>) fails { Error } {
+    if tokens.len() == 0 { fail Error { kind: .BadSchema, at: 0 } }
+
+    if is_constraint(tokens[0]) {
+        let .Some(column) = lone_primary_key(tokens) else { return }
+        let index = schema.columns.find_index { name => bloodpbi.model.eq_ignore_ascii_case(name, column) }
+        if index is .Some(found) && integer_columns.contains(found) { schema.rowid_column = .Some(found) }
+        return
+    }
+
+    let index = schema.columns.len()
+    schema.columns.push(token_text(tokens[0])?)
+    let is_integer = tokens.len() > 1 && is_word(tokens[1], "INTEGER") && (tokens.len() == 2 || !is_type_word(tokens[2]))
+    if is_integer { integer_columns.push(index) }
+
+    for at in 1..tokens.len() {
+        if is_word(tokens[at], "AS") || is_word(tokens[at], "GENERATED") { schema.is_readable = false }
+        let is_primary = is_word(tokens[at], "PRIMARY") && at + 1 < tokens.len() && is_word(tokens[at + 1], "KEY")
+        let is_descending = at + 2 < tokens.len() && is_word(tokens[at + 2], "DESC")
+        if is_primary && is_integer && !is_descending { schema.rowid_column = .Some(index) }
+    }
+}
+
+/// The column of a PRIMARY KEY table constraint that names exactly one.
+priv fn lone_primary_key(tokens: [SqlToken]) -> Option<str> {
+    for at in 0..tokens.len() {
+        if !is_word(tokens[at], "PRIMARY") || at + 3 >= tokens.len() { continue }
+
+        let is_list = tokens[at + 2] == SqlToken.Symbol('(')
+        if !is_list || tokens[at + 3..].any({ token => token == SqlToken.Symbol(',') }) { return .None }
+        return (try token_text(tokens[at + 3])).ok()
+    }
+    .None
+}
+
+priv fn is_constraint(token: SqlToken) -> bool {
+    for keyword in ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"] {
+        if is_word(token, keyword) { return true }
+    }
+    false
+}
+
+/// Whether a token continues a type name instead of starting a column constraint.
+priv fn is_type_word(token: SqlToken) -> bool {
+    if token is .Symbol(_) { return true }
+    for keyword in ["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS"] {
+        if is_word(token, keyword) { return false }
+    }
+    true
+}
+
+priv fn is_word(token: SqlToken, keyword: str) -> bool {
+    if token is .Word(text) { bloodpbi.model.eq_ignore_ascii_case(text, keyword) } else { false }
+}
+
+priv fn token_text(token: SqlToken) -> str fails { Error } {
+    match token {
+        .Word(text) | .Quoted(text) => text.clone(),
+        .Symbol(_) => fail Error { kind: .BadSchema, at: 0 },
+    }
+}
+
+/// Splits a statement into words, quoted names and symbols, dropping space and comments.
+priv fn scan_sql(sql: str) -> Vec<SqlToken> fails { Error } {
+    let text: [u8] = sql
+    let tokens: Vec<SqlToken> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = text[at]
+        if std.bytes.is_space(byte) {
+            at += 1
+        } else if text[at..].starts_with(b"--") {
+            at = std.bytes.find_byte(text, at, text.len(), '\n')
+        } else if text[at..].starts_with(b"/*") {
+            at = std.num.min(std.bytes.find(text, at + 2, text.len(), b"*/") + 2, text.len())
+        } else if byte == '[' {
+            let end = std.bytes.find_byte(text, at, text.len(), ']')
+            if end == text.len() { fail Error { kind: .BadSchema, at: 0 } }
+            tokens.push(.Quoted(sql[at + 1..end].clone()))
+            at = end + 1
+        } else if byte == '"' || byte == '`' || byte == '\'' {
+            tokens.push(.Quoted(take_quoted(sql, mut at)?))
+        } else if is_name_byte(byte) {
+            let start = at
+            while at < text.len() && is_name_byte(text[at]) {
+                at += 1
+            }
+            tokens.push(.Word(sql[start..at].clone()))
+        } else {
+            tokens.push(.Symbol(byte))
+            at += 1
+        }
+    }
+    tokens
+}
+
+/// Reads a quoted name, where a doubled quote stands for one.
+priv fn take_quoted(sql: str, mut at: u64) -> str fails { Error } {
+    let text: [u8] = sql
+    let quote = text[at]
+    let name = ""
+    at += 1
+    while true {
+        let end = std.bytes.find_byte(text, at, text.len(), quote)
+        if end == text.len() { fail Error { kind: .BadSchema, at: 0 } }
+        name.push(sql[at..end])
+        at = end + 1
+        if at >= text.len() || text[at] != quote { break }
+        name.push(sql[end..at])
+        at += 1
+    }
+    name
+}
+
+priv fn is_name_byte(byte: u8) -> bool {
+    byte >= 0x80 || byte == '_' || byte == '$' || byte >= '0' && byte <= '9' || byte >= 'A' && byte <= 'Z' || byte >= 'a' && byte <= 'z'
+}

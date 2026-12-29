@@ -1,0 +1,149 @@
+/// Locates the chunks of a DataModel stream without decoding a block.
+namespace bloodpbi.xpress9
+
+/// The most chunks an index holds. Power BI writes chunks of 2 MiB, so 64 GiB take 32,768 of them.
+const MAX_INDEXED_CHUNKS: u64 = 1_048_576
+
+/// A run of bytes in the output of a stream.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub offset: u64
+    pub size: u64
+}
+
+/// One chunk of a stream. The offset at is where its 8-byte header lies in the stream.
+@derive(Copy, Eq, Show)
+pub struct ChunkSpan {
+    pub at: u64
+    pub output_offset: u64
+    pub encoded_bytes: u32
+    pub original_bytes: u32
+}
+
+/// The chunks that share one window, and the output they decode to. No match reaches into another session.
+@derive(Copy, Eq, Show)
+pub struct SessionSpan {
+    pub first_chunk: u64
+    pub chunk_count: u64
+    pub output: ByteRange
+}
+
+/// Where the sessions and chunks of a stream lie, in stream order.
+@derive(Eq, Show)
+pub struct StreamIndex {
+    pub kind: StreamKind
+    pub stream_bytes: u64
+    pub output_bytes: u64 = 0
+    pub sessions: Vec<SessionSpan> = []
+    pub chunks: Vec<ChunkSpan> = []
+}
+
+/// Indexes a stream in memory. The output it declares never passes max_output_bytes.
+pub fn StreamIndex.open(bytes: [u8], max_output_bytes: u64) -> StreamIndex fails { Error } {
+    StreamIndex.open_at(bytes.len(), max_output_bytes, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+/// Indexes a stream through read_at, which returns the count bytes at an offset of the stream. Only
+/// the banner and the 8-byte header of every chunk are read.
+pub fn StreamIndex.open_at(
+    stream_bytes: u64,
+    max_output_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> StreamIndex fails { Error, E } {
+    let head = read_exactly(0, std.num.min(stream_bytes, BANNER_BYTES + THREAD_HEADER_BYTES), read_at)?
+    let .Some(kind) = detect_stream(head) else { fail Error { kind: .UnknownBanner, at: 0 } }
+
+    let index = StreamIndex { kind, stream_bytes }
+    let at = BANNER_BYTES
+    if kind is .SingleThreaded {
+        add_session(mut index, mut at, .None, max_output_bytes, read_at)?
+        return index
+    }
+
+    let layout = parse_thread_layout(head, stream_bytes)?
+    at += THREAD_HEADER_BYTES
+    for group in chunk_groups(layout) {
+        for _ in 0..group.threads {
+            add_session(mut index, mut at, .Some(group.chunks_per_thread), max_output_bytes, read_at)?
+        }
+    }
+    index
+}
+
+/// The position of the session that holds an offset of the output.
+pub fn StreamIndex.find_session(index: StreamIndex, output_offset: u64) -> Option<u64> {
+    if output_offset >= index.output_bytes { return .None }
+
+    let low: u64 = 0
+    let high = index.sessions.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if index.sessions[middle].output.offset <= output_offset { low = middle + 1 } else { high = middle }
+    }
+    .Some(low - 1)
+}
+
+/// Adds the chunks of one session, which holds chunk_count of them or lasts until the stream ends,
+/// and moves the offset past it.
+priv fn add_session(
+    mut index: StreamIndex,
+    mut at: u64,
+    chunk_count: Option<u64>,
+    max_output_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { Error, E } {
+    let first_chunk = index.chunks.len()
+    let start = index.output_bytes
+    while has_chunk(index, at, chunk_count, index.chunks.len() - first_chunk) {
+        if index.chunks.len() == MAX_INDEXED_CHUNKS { fail Error { kind: .TooManyChunks, at } }
+        if index.stream_bytes - at < CHUNK_HEADER_BYTES { fail Error { kind: .Truncated, at } }
+
+        let head = read_exactly(at, CHUNK_HEADER_BYTES, read_at)?
+        let chunk = parse_chunk(head, at, index.stream_bytes, index.output_bytes, max_output_bytes)?
+        index.chunks.push(ChunkSpan {
+            at
+            output_offset: index.output_bytes
+            encoded_bytes: (chunk.end - chunk.body).to_u32()
+            original_bytes: chunk.original_bytes.to_u32()
+        })
+        index.output_bytes += chunk.original_bytes
+        at = chunk.end
+    }
+    index.sessions.push(SessionSpan {
+        first_chunk
+        chunk_count: index.chunks.len() - first_chunk
+        output: ByteRange { offset: start, size: index.output_bytes - start }
+    })
+}
+
+/// Whether a session with this many chunks, or one that lasts until the stream ends, has another.
+priv fn has_chunk(index: StreamIndex, at: u64, chunk_count: Option<u64>, chunk_index: u64) -> bool {
+    if chunk_count is .Some(count) { chunk_index < count } else { at < index.stream_bytes }
+}
+
+/// Threads that each wrote the same number of chunks.
+@derive(Copy)
+priv struct ChunkGroup {
+    threads: u64
+    chunks_per_thread: u64
+}
+
+/// The groups of a multithreaded stream that hold chunks, in stream order.
+priv fn chunk_groups(layout: ThreadLayout) -> Vec<ChunkGroup> {
+    let groups = [
+        ChunkGroup { threads: layout.prefix_threads, chunks_per_thread: layout.prefix_chunks_per_thread },
+        ChunkGroup { threads: layout.main_threads, chunks_per_thread: layout.main_chunks_per_thread },
+    ].to_vec()
+    groups.filter { group => group.chunks_per_thread > 0 }
+}
+
+/// Calls read_at and refuses an answer of another length.
+priv fn read_exactly(
+    at: u64,
+    count: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    let bytes = read_at(at, count)?
+    if bytes.len() != count { fail Error { kind: .Truncated, at } }
+    bytes
+}

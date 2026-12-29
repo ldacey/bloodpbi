@@ -1,0 +1,19 @@
+/// JSON, Arrow IPC, Parquet and TMDL exporter for catalogs and table rows. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.export"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "bloodpbi.audit" }
+        Dep { name: "bloodpbi.tmdl" }
+        Dep { name: "bloodpbi.xpress9" }
+        Dep { name: "bloodpbi.abf" }
+        Dep { name: "bloodpbi.vertipaq" }
+        Dep { name: "arrow", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "parquet", source: .Blood }
+        Dep { name: "bloodpbi.testfixtures" }
+    ]
+}

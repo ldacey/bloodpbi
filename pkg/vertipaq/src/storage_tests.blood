@@ -1,0 +1,269 @@
+/// Tests for segment headers, storage footprints and whole DataModel parts.
+namespace bloodpbi.vertipaq
+
+priv fn push_segment(mut bytes: Vec<u8>, rows: u64, distinct: u64, is_hybrid: bool) {
+    bytes.push_str("<1:CS\u{0}")
+    bytes.push_u64_le(rows)
+    bytes.push_u64_le(0)
+    bytes.push_u32_le(if is_hybrid { 0xABA5A } else { 0xABA56 })
+    bytes.push_u32_le(1)
+    if is_hybrid { bytes.resize_u8(bytes.len() + 25, 9) }
+    bytes.push_u32_le(3)
+
+    bytes.push_str("<1:SS\u{0}")
+    bytes.push_u64_le(distinct)
+    bytes.push_u32_le(3)
+    bytes.push_u32_le(2 + distinct.to_u32())
+    bytes.resize_u8(bytes.len() + 37, 0)
+    bytes.push_str("SS:1>\u{0}")
+
+    bytes.push(if is_hybrid { 1 } else { 0 })
+    if is_hybrid {
+        bytes.push_str("<1:CS\u{0}")
+        bytes.resize_u8(bytes.len() + 17, 0)
+        bytes.push_str("CS:1>\u{0}")
+    }
+    bytes.push_str("CS:1>\u{0}")
+}
+
+/// Builds an .idfmeta file whose first segment uses hybrid run-length compression.
+priv fn segment_file(rows: [u64]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str("<1:CP\u{0}")
+    bytes.push_u64_le(rows.len())
+    for index in 0..rows.len() {
+        push_segment(mut bytes, rows[index], 5 + index, index == 0)
+    }
+    bytes.push_str("CP:1>\u{0}")
+    bytes
+}
+
+priv fn sample_files() -> Vec<bloodpbi.model.VirtualFile> {
+    let files: Vec<bloodpbi.model.VirtualFile> = []
+    for pair in [
+        ("Sales (10).tbl/80.prt/a.idf", 100u64),
+        ("Sales (10).tbl/81.prt/a.idf", 50),
+        ("Sales (10).tbl/80.prt/a.idfmeta", 9),
+        ("Sales (10).tbl/80.prt/0.Sales (10).Date Key (21).0.idf", 40),
+        ("Sales (10).tbl/0.Sales (10).Date Key (21).dictionary", 70),
+        ("Date (11).tbl/82.prt/0.Date (11).Date (24).0.idf", 30),
+        ("H$$Sales (10)$$Order Key (20)$$(40).tbl/1.prt/pos.idf", 11),
+        ("R$$Sales (10)$$rel (30)$$(41).tbl/1.prt/index.idf", 13),
+        ("U$$Date (11)$$Calendar (31)$$(42).tbl/1.prt/count.idf", 17),
+        ("Date (11).tbl/month.hidx", 19),
+        ("H$$Sales (10)$$Date Key (21)$$(45).tbl/1.prt/0.H$$Sales (10)$$Date Key (21).POS_TO_ID.0.idf", 23),
+        ("Sales (10).tbl/80.prt/0.Sales (10).Net Amount (USD) (22).0.idf", 29),
+        ("Sales (10).tbl/3.H$$Sales (10)$$Order Key (20).hidx", 31),
+        ("R$$Sales (10)$$rel (30)$$(41).tbl/1.prt/0.R$$Sales (10)$$rel (30).INDEX.0.idf", 37),
+        ("U$$Date (11)$$Calendar (31)$$(42).tbl/1.prt/0.U$$Date (11)$$Calendar (31).PARENT_POS.0.idf", 41),
+        ("Unknown (99).tbl/1.prt/0.Unknown (99).Gone (98).0.idf", 1000),
+        ("0.CryptKey.bin", 144),
+    ] {
+        files.push(bloodpbi.model.VirtualFile { path: pair.0.clone(), bytes: Vec.zeroed_u8(pair.1) })
+    }
+    files
+}
+
+priv fn sample_footprints() -> Vec<bloodpbi.model.TableFootprint> {
+    [
+        bloodpbi.model.TableFootprint {
+            table: "Sales"
+            row_count: 1000
+            relationship_bytes: 50
+            columns: [
+                bloodpbi.model.ColumnFootprint { column: "Order Key", encoding_hint: "Value", distinct_count: 900, data_bytes: 150, hierarchy_bytes: 42 },
+                bloodpbi.model.ColumnFootprint { column: "Date Key", encoding_hint: "Hash", distinct_count: 30, data_bytes: 40, dictionary_bytes: 70, hierarchy_bytes: 23 },
+                bloodpbi.model.ColumnFootprint { column: "Net Amount", encoding_hint: "Default", data_bytes: 29 },
+                bloodpbi.model.ColumnFootprint { column: "RowNumber-1" },
+            ]
+        },
+        bloodpbi.model.TableFootprint {
+            table: "Date"
+            row_count: 365
+            user_hierarchy_bytes: 58
+            columns: [
+                bloodpbi.model.ColumnFootprint { column: "Date", distinct_count: 365, data_bytes: 30 },
+                bloodpbi.model.ColumnFootprint { column: "Month", distinct_count: 12, hierarchy_bytes: 19 },
+                bloodpbi.model.ColumnFootprint { column: "Month Number" },
+            ]
+        },
+        bloodpbi.model.TableFootprint { table: "Time Calc", columns: [bloodpbi.model.ColumnFootprint { column: "Name" }] },
+    ]
+}
+
+test "segment headers add their rows" {
+    assert read_segments(segment_file([1000, 24]))? == SegmentSummary { segment_count: 2, row_count: 1024, distinct_count: 6, min_data_id: 3, max_data_id: 8 }
+    assert read_segments(segment_file([]))? == SegmentSummary { segment_count: 0, row_count: 0, distinct_count: 0, min_data_id: 0, max_data_id: 0 }
+}
+
+test "damaged segment headers are refused" {
+    let bytes = segment_file([1000, 24])
+    for length in 0..bytes.len() {
+        assert (try read_segments(bytes[..length])).is_err()
+    }
+
+    let missing = bytes.clone()
+    missing[6] = 3
+    let .Some(error) = (try read_segments(missing)).err() else { fail NotFound {} }
+    assert error.kind is .BadSegments
+
+    let overflow = segment_file([std.u64.MAX, 1])
+    assert (try read_segments(overflow)).is_err()
+}
+
+test "every file counts towards one object" {
+    let metadata = unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)?
+    let files = [StoredFile { path: file.path.clone(), size: file.bytes.len() } for file in sample_files()]
+    let summary = measure_storage(metadata, files)?
+    assert summary.tables == sample_footprints()
+    assert summary.metadata_sqlite_bytes == metadata.len()
+    assert summary.total_bytes() == 511
+}
+
+test "file paths match without case and with either slash" {
+    let metadata = unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)?
+    let summary = measure_storage(metadata, [StoredFile { path: "SALES (10).TBL\\80.PRT\\A.IDF", size: 7 }])?
+    assert summary.tables[0].columns[0].data_bytes == 7
+}
+
+test "segment headers give row and distinct counts when the metadata has none" {
+    let metadata = unpack(OLDER_DATABASE, OLDER_DATABASE_BYTES)?
+    let files = [
+        StoredFile { path: "Sales (10).tbl/80.prt/0.Sales (10).Order Key (20).0.idfmeta", size: 300, segments: .Some(read_segments(segment_file([600]))?) },
+        StoredFile { path: "Sales (10).tbl/80.prt/0.Sales (10).Date Key (21).0.idfmeta", size: 300, segments: .Some(read_segments(segment_file([500]))?) },
+        StoredFile { path: "Sales (10).tbl/81.prt/0.Sales (10).Order Key (20).0.idfmeta", size: 300, segments: .Some(read_segments(segment_file([400, 5]))?) },
+        StoredFile { path: "R$$Sales (10)$$rel (30)$$(41).tbl/1.prt/0.R$$Sales (10)$$rel (30).INDEX.0.idfmeta", size: 9, segments: .Some(read_segments(segment_file([9999]))?) },
+    ]
+    let summary = measure_storage(metadata, files)?
+    assert summary.tables[0].row_count == 1005
+    assert summary.tables[1].row_count == 0
+    assert [column.distinct_count for column in summary.tables[0].columns] == [6, 5, 0, 0]
+    assert summary.total_bytes() == 0
+    assert summary.tables[0].columns[0].encoding_hint == "Value"
+}
+
+test "recorded distinct counts win over segment headers" {
+    let metadata = unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)?
+    let segments = read_segments(segment_file([600, 600]))?
+    let summary = measure_storage(metadata, [
+        StoredFile { path: "Sales (10).tbl/80.prt/a.idfmeta", size: 300, segments: .Some(segments) },
+        StoredFile { path: "Sales (10).tbl/80.prt/0.Sales (10).Net Amount (22).0.idfmeta", size: 300, segments: .Some(segments) },
+        StoredFile { path: "Sales (10).tbl/81.prt/0.Sales (10).Net Amount (22).0.idfmeta", size: 300, segments: .Some(read_segments(segment_file([1]))?) },
+    ])?
+    assert [column.distinct_count for column in summary.tables[0].columns] == [900, 30, 6, 0]
+    assert summary.tables[0].row_count == 1000
+}
+
+test "uppercase extensions are recognized" {
+    let files = [
+        bloodpbi.model.VirtualFile { path: "METADATA.SQLITEDB", bytes: unpack(OLDER_DATABASE, OLDER_DATABASE_BYTES)? },
+        bloodpbi.model.VirtualFile { path: "MODEL.0.DB.XML", bytes: b"<Load><CompatibilityLevel>1550</CompatibilityLevel></Load>" },
+        bloodpbi.model.VirtualFile { path: "SALES (10).TBL/80.PRT/0.SALES (10).ORDER KEY (20).0.IDF", bytes: b"12345678" },
+        bloodpbi.model.VirtualFile { path: "SALES (10).TBL/80.PRT/0.SALES (10).ORDER KEY (20).0.IDFMETA", bytes: segment_file([600, 24]) },
+    ]
+    let data = read_data_model(bloodpbi.testfixtures.build_uncompressed_abf(files), 1_000_000)?
+    assert data.model.compatibility_level == 1550
+    for storage in [data.storage, read_storage(files)?] {
+        assert storage.tables[0].row_count == 624
+        assert storage.tables[0].columns[0].distinct_count == 6
+        assert storage.tables[0].columns[0].data_bytes == 8
+        assert storage.total_bytes() == 8
+    }
+}
+
+test "object ids come from the last parentheses" {
+    assert last_object_id("0.sales (10).net (usd) (22).0.idf") == .Some(22)
+    assert last_object_id("a (12") is .None
+    assert last_object_id("a 12)") is .None
+    assert last_object_id("a (x) ()") is .None
+    assert last_object_id("a (99999999999999999999)") is .None
+    assert last_object_id("") is .None
+    assert after_version("12.h$$a (1)") == "h$$a (1)"
+    assert after_version("h$$a") == "h$$a"
+}
+
+test "a whole backup gives the model and its storage" {
+    let files = sample_files()
+    files.push(bloodpbi.model.VirtualFile { path: "metadata.sqlitedb", bytes: unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)? })
+    files.push(bloodpbi.model.VirtualFile {
+        path: "model.0.db.xml"
+        bytes: b"<Load xmlns:d='u'><Database><d:CompatibilityLevel>1601</d:CompatibilityLevel></Database></Load>"
+    })
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let data = read_data_model(image, 1_000_000)?
+    assert data.model.compatibility_level == 1601
+    assert data.model.tables.len() == 3
+    assert data.storage.tables == sample_footprints()
+    assert data.storage.compression == "none"
+    assert data.storage.compressed_bytes == 0
+    assert data.storage.decompressed_abf_bytes == image.len()
+    assert data.storage.metadata_sqlite_bytes == MODEL_DATABASE_BYTES
+    assert read_storage(files)?.tables == sample_footprints()
+}
+
+/// The files of a whole model, with segment headers and more data than one chunk holds.
+priv fn model_files() -> Vec<bloodpbi.model.VirtualFile> fails { std.Malformed, std.compress.deflate.Error } {
+    let files = sample_files()
+    files.push(bloodpbi.model.VirtualFile { path: "metadata.sqlitedb", bytes: unpack(OLDER_DATABASE, OLDER_DATABASE_BYTES)? })
+    files.push(bloodpbi.model.VirtualFile { path: "Sales (10).tbl/1.prt/0.Sales (10).Order Key (20).0.idf", bytes: Vec.filled(30_000, 6) })
+    files.push(bloodpbi.model.VirtualFile { path: "Sales (10).tbl/1.prt/0.Sales (10).Order Key (20).0.idfmeta", bytes: segment_file([600, 24]) })
+    files.push(bloodpbi.model.VirtualFile { path: "model.0.db.xml", bytes: b"<Load><CompatibilityLevel>1550</CompatibilityLevel></Load>" })
+    files
+}
+
+test "every compression of a backup gives the same model and storage" {
+    let files = model_files()?
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let whole = read_backup(bloodpbi.abf.open(image, 1_000_000)?)?
+    assert whole.model.compatibility_level == 1550
+    assert whole.storage.tables[0].row_count == 624
+    for case in [
+        (image.clone(), "none"),
+        (bloodpbi.testfixtures.build_literal_stream(image, 4000, .SingleThreaded), "xpress9"),
+        (bloodpbi.testfixtures.build_literal_stream(image, 4000, .MultiThreaded), "xpress9-multithreaded"),
+    ] {
+        let data = read_data_model(case.0, image.len())?
+        assert data.model == whole.model
+        assert data.storage.tables == whole.storage.tables
+        assert data.storage.metadata_sqlite_bytes == OLDER_DATABASE_BYTES
+        assert data.storage.decompressed_abf_bytes == image.len()
+        assert data.storage.compression == case.1
+        assert data.storage.compressed_bytes == if case.1 == "none" { 0 } else { case.0.len() }
+    }
+}
+
+test "read_data_model loads only the files that describe the model" {
+    let described = [file.path.clone() for file in model_files()? if is_description(file.path)]
+    assert described == [
+        "Sales (10).tbl/80.prt/a.idfmeta",
+        "metadata.sqlitedb",
+        "Sales (10).tbl/1.prt/0.Sales (10).Order Key (20).0.idfmeta",
+        "model.0.db.xml",
+    ]
+    assert is_description("a/METADATA.SQLITEDB") && is_description("A.0.DB.XML") && is_description("A.IDFMETA")
+    assert !is_description("metadata.sqlitedb/a.idf") && !is_description("a.dictionary") && !is_description("a.xml")
+}
+
+test "a DataModel past its limit or without metadata is refused" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(model_files()?)
+    let stream = bloodpbi.testfixtures.build_literal_stream(image, 4000, .MultiThreaded)
+    let refusals: Vec<str> = []
+    for case in [(image.clone(), image.len() - 1), (stream, image.len() - 1), (bloodpbi.testfixtures.build_uncompressed_abf(sample_files()), 1_000_000)] {
+        try { read_data_model(case.0, case.1)?; refusals.push("none") } catch {
+            bloodpbi.xpress9.Error { kind, .. } => refusals.push("$kind"),
+            bloodpbi.abf.Error { kind, .. } => refusals.push("$kind"),
+            Error { kind, .. } => refusals.push("$kind"),
+        }
+    }
+    assert refusals == ["Kind.TooLarge", "Kind.OutputTooLarge", "Kind.MissingMetadata"]
+}
+
+test "a backup without metadata is refused" {
+    assert (try read_storage(sample_files())).err() == .Some(Error { kind: .MissingMetadata, at: 0 })
+    let backup = bloodpbi.abf.open(bloodpbi.testfixtures.build_uncompressed_abf(sample_files()), 1_000_000)?
+    let failure = try { read_backup(backup)?; false } catch {
+        Error { kind, .. } => kind is .MissingMetadata
+        bloodpbi.abf.Error { .. } => false
+    }
+    assert failure
+}

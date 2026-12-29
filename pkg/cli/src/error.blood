@@ -1,0 +1,49 @@
+/// Typed failures of the command line program.
+namespace bloodpbi.cli
+
+/// Why a command stopped, apart from a failed file operation.
+@derive(Eq, Show)
+priv enum Error {
+    /// The input is not a Power BI artifact, or it is damaged.
+    Decode { path: str, cause: bloodpbi.frontend.Error }
+    /// The .pbip file is not a JSON object.
+    BadProjectFile { path: str }
+    /// The report of a .pbip file names a model folder that is not there.
+    MissingModel { path: str }
+    /// The folder holds more files or bytes than the program reads.
+    TooLarge { path: str }
+    /// The input holds no semantic model to convert.
+    NoModel { path: str }
+    /// The input is an artifact without a DataModel, which is the only part that stores rows.
+    NoRows { path: str }
+    /// The model has no table with this name.
+    UnknownTable { path: str, table: str }
+    /// The table has no column with this name.
+    UnknownColumn { table: str, column: str }
+    /// A batch has to hold at least one row.
+    NoBatchRows
+    /// The output folder already holds a definition, which a second one would mix with.
+    OutputExists { path: str }
+    /// A table does not fit the file format.
+    Export { table: str, cause: bloodpbi.export.Error }
+}
+
+/// The failure as one line for the terminal.
+priv fn error_message(error: Error) -> str {
+    match error {
+        .Decode { path, cause: .UnknownFormat { .. } } => "$path: not a Power BI file or project",
+        .Decode { path, cause: .Ambiguous { first, second } } => "$path: holds more than one project: $first and $second",
+        .Decode { path, cause } => "$path: cannot decode: $cause",
+        .BadProjectFile { path } => "$path: not a .pbip project file",
+        .MissingModel { path } => "$path: the report names this model folder, but it is not one",
+        .TooLarge { path } => "$path: too many files or bytes to read",
+        .NoModel { path } => "$path: holds no semantic model",
+        .NoRows { path } => "$path: stores no table rows",
+        .UnknownTable { path, table } => "$path: has no table $table",
+        .UnknownColumn { table, column } => "table $table: has no column $column",
+        .NoBatchRows => "--batch-rows: has to be at least 1",
+        .OutputExists { path } => "$path: already exists",
+        .Export { table, cause: .EmptySchema } => "table $table: has no columns, which Parquet cannot store; use --format ipc",
+        .Export { table, cause } => "table $table: cannot export: $cause",
+    }
+}

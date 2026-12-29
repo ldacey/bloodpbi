@@ -1,0 +1,35 @@
+/// Bounded little-endian readers for untrusted binary input.
+namespace bloodpbi.model
+
+/// Reads a little-endian u16 at a byte offset.
+pub fn read_u16_le(bytes: [u8], at: u64) -> u16 fails { DecodeError } {
+    require_bytes(bytes, at, 2)?
+    std.bytes.load_u16_le(bytes, at)
+}
+
+/// Reads a little-endian u32 at a byte offset.
+pub fn read_u32_le(bytes: [u8], at: u64) -> u32 fails { DecodeError } {
+    require_bytes(bytes, at, 4)?
+    std.bytes.load_u32_le(bytes, at)
+}
+
+/// Reads a little-endian u64 at a byte offset.
+pub fn read_u64_le(bytes: [u8], at: u64) -> u64 fails { DecodeError } {
+    require_bytes(bytes, at, 8)?
+    std.bytes.load_u64_le(bytes, at)
+}
+
+/// Reads a little-endian i64 at a byte offset.
+pub fn read_i64_le(bytes: [u8], at: u64) -> i64 fails { DecodeError } {
+    require_bytes(bytes, at, 8)?
+    std.bytes.load_i64_le(bytes, at)
+}
+
+/// Reads a little-endian f64 at a byte offset, keeping any NaN payload.
+pub fn read_f64_le(bytes: [u8], at: u64) -> f64 fails { DecodeError } {
+    std.f64.from_bits(read_u64_le(bytes, at)?)
+}
+
+priv fn require_bytes(bytes: [u8], at: u64, count: u64) fails { DecodeError } {
+    if at > bytes.len() || bytes.len() - at < count { fail DecodeError { kind: .Truncated, at } }
+}

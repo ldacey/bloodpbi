@@ -1,0 +1,6 @@
+/// Shared Power BI model types and bounded text and binary decoders. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.model"
+    caps: []
+    test_caps: []
+}

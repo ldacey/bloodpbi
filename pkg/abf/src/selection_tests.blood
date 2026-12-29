@@ -1,0 +1,182 @@
+/// Tests for backups opened without holding all of them.
+namespace bloodpbi.abf
+
+/// Limits without a tail, so that the log and every entry need a pass of their own.
+const NO_TAIL: Limits = Limits { max_image_bytes: CAP, tail_bytes: 0 }
+
+/// The backup in every way a DataModel part can store it.
+priv fn stored_forms(image: [u8]) -> Vec<Vec<u8>> {
+    [
+        image.to_vec(),
+        bloodpbi.testfixtures.build_literal_stream(image, 1500, .SingleThreaded),
+        bloodpbi.testfixtures.build_literal_stream(image, 1500, .MultiThreaded),
+    ].to_vec()
+}
+
+priv fn selection_failure(bytes: [u8], limits: Limits) -> Option<Error> {
+    try {
+        open_selected(bytes, limits, { _ => true })?
+        .None
+    } catch {
+        Error { kind, at } => .Some(Error { kind, at })
+        bloodpbi.xpress9.Error { .. } => .None
+    }
+}
+
+test "a selected backup equals the whole backup" {
+    let files = sample_files()
+    for bytes in stored_forms(bloodpbi.testfixtures.build_uncompressed_abf(files)) {
+        let whole = open(bytes, CAP)?
+        for tail_bytes in [0u64, 5, 700, CAP] {
+            let limits = Limits { max_image_bytes: CAP, tail_bytes }
+            let backup = open_selected(bytes, limits, { entry => entry.path.ends_with(".idf") })?
+            assert backup.entries == whole.entries
+            assert backup.object_name == whole.object_name
+            assert backup.compression == whole.compression
+            assert backup.compressed_bytes == whole.compressed_bytes
+            assert backup.image_bytes() == whole.image_bytes()
+            assert backup.read_entry(1)? == files[1].bytes
+            assert backup.read_entry(2)? == b""
+            assert (try backup.read_entry(0)).err() == .Some(Error { kind: .NotLoaded, at: 4096 })
+            assert (try backup.read_entry(3)).err() == .Some(Error { kind: .MissingEntry, at: 0 })
+
+            let all = open_selected(bytes, limits, { _ => true })?
+            assert [all.read_entry(index)? for index in 0..3] == [file.bytes.clone() for file in files]
+            let nothing = open_selected(bytes, limits, { _ => false })?
+            assert nothing.entries == whole.entries && nothing.parts.is_empty()
+        }
+    }
+}
+
+test "backups of Microsoft's encoder open selected" {
+    let single = bloodpbi.model.encode_utf16le("This backup was created using XPress9 compression.\u{0}")
+    push_hex_lines(mut single, SINGLE_THREADED_BODY)?
+    let multi = bloodpbi.model.encode_utf16le("This backup was created using multithreaded XPrs9.\u{0}")
+    push_hex_lines(mut multi, MULTI_THREADED_BODY)?
+    for stream in [single, multi] {
+        let backup = open_selected(stream, NO_TAIL, { entry => entry.path == "metadata.sqlitedb" })?
+        assert backup.entries == open(stream, CAP)?.entries
+        assert backup.read_entry(0)? == b"SQLite"
+        assert (try backup.read_entry(1)).err() is .Some(Error { kind: .NotLoaded, .. })
+    }
+}
+
+test "a selected backup is refused with the errors of the whole one" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    for change in [
+        ("<EncryptionFlag>false", "<EncryptionFlag>true "),
+        ("<DataSize>", "<DataSIZE>"),
+        ("<m_cbOffsetHeader>", "<m_cbOffsetHEADER>"),
+        ("<Size>3</Size><m_cbOffsetHeader>4102<", "<Size>3</Size><m_cbOffsetHeader>4101<"),
+        ("<Size>6</Size><m_cbOffsetHeader>4096<", "<Size>6</Size><m_cbOffsetHeader>4000<"),
+        ("<Size>6</Size><m_cbOffsetHeader>4096<", "<Size>6</Size><m_cbOffsetHeader>9999<"),
+        ("<StoragePath>FILE2<", "<StoragePath>FILE9<"),
+        ("<Path>FILE2</Path><Size>3<", "<Path>FILE2</Path><Size>2<"),
+        ("<Path>FILE2</Path>", "<Path>FILE1</Path>"),
+        ("<Path>LOG</Path>", "<Path>GOL</Path>"),
+        ("<Path>FILE1</Path><Size>6</Size>", "<Path>FILE1</Path><Size>x</Size>"),
+        ("<Path>FILE1</Path>", "<Name>FILE1</Name>"),
+        ("<StoragePath>FILE1</StoragePath>", "<StorageName>FILE1</StorageName>"),
+    ] {
+        let damaged = patch(image, change.0, change.1)?
+        let expected = failure_of(damaged)
+        assert expected.is_some()
+        for bytes in stored_forms(damaged) {
+            assert selection_failure(bytes, NO_TAIL) == expected
+            assert selection_failure(bytes, Limits { max_image_bytes: CAP }) == expected
+        }
+    }
+
+    for length in [0u64, 71, 72, 4095, 4096, 5000, image.len() - 1] {
+        for bytes in stored_forms(image[..length]) {
+            assert selection_failure(bytes, NO_TAIL) == failure_of(bytes)
+        }
+    }
+}
+
+test "damage in an entry that is not loaded is refused" {
+    let files = sample_files()
+    files[1].bytes = Vec.filled(9000, 5)
+    for kind in [bloodpbi.testfixtures.StreamKind.SingleThreaded, bloodpbi.testfixtures.StreamKind.MultiThreaded] {
+        let stream = bloodpbi.testfixtures.build_literal_stream(bloodpbi.testfixtures.build_uncompressed_abf(files), 1500, kind)
+        let magic = [0x2Au8, 0xD7, 0x86, 0x4E]
+        let at = std.bytes.find(stream, 9000, stream.len(), magic)
+        assert at < stream.len()
+        stream[at] ^= 1
+        let whole: Option<bloodpbi.xpress9.Error> = try { open(stream, CAP)?; .None } catch {
+            bloodpbi.xpress9.Error { kind, at } => .Some(bloodpbi.xpress9.Error { kind, at })
+            Error { .. } => .None
+        }
+        let selected: Option<bloodpbi.xpress9.Error> = try { open_selected(stream, NO_TAIL, { _ => false })?; .None } catch {
+            bloodpbi.xpress9.Error { kind, at } => .Some(bloodpbi.xpress9.Error { kind, at })
+            Error { .. } => .None
+        }
+        assert selected == whole
+        assert selected == .Some(bloodpbi.xpress9.Error { kind: .BadMagic, at })
+    }
+}
+
+test "the limits bound the backup, each entry and all entries" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    for bytes in stored_forms(image) {
+        assert selection_failure(bytes, Limits { max_image_bytes: image.len() }) is .None
+        assert open_selected(bytes, Limits { max_image_bytes: image.len(), max_loaded_bytes: 9 }, { _ => true })?.entries.len() == 3
+        assert selection_failure(bytes, Limits { max_loaded_bytes: 8 }) == .Some(Error { kind: .TooLarge, at: 4102 })
+        assert selection_failure(bytes, Limits { max_entry_bytes: 100 }) is .Some(Error { kind: .TooLarge, .. })
+    }
+    assert selection_failure(image, Limits { max_image_bytes: image.len() - 1 }) == .Some(Error { kind: .TooLarge, at: 0 })
+    let refused = try { open_selected(stored_forms(image)[1], Limits { max_image_bytes: image.len() - 1 }, { _ => true })?; false } catch {
+        bloodpbi.xpress9.Error { kind, .. } => kind is .OutputTooLarge
+        Error { .. } => false
+    }
+    assert refused
+
+    let files = sample_files()
+    files[0].bytes = Vec.filled(20_000, 1)
+    let larger = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let limits = Limits { max_entry_bytes: 19_999 }
+    for bytes in stored_forms(larger) {
+        assert selection_failure(bytes, limits) == .Some(Error { kind: .TooLarge, at: 4096 })
+        assert open_selected(bytes, limits, { entry => entry.size < 100 })?.read_entry(1)? == b"\x01\x02\x03"
+    }
+}
+
+test "selected entries keep their own compression" {
+    let stored: Vec<u8> = b"\x18\x00\x0A\x00\xFF\xFF\xFF\x7Fa\x07\x00\x21\x07\x00"
+    let image = bloodpbi.testfixtures.build_uncompressed_abf([bloodpbi.model.VirtualFile { path: "a.xml", bytes: stored }])
+    let flagged = patch(image, "<ApplyCompression>false</ApplyCompression>", "<ApplyCompression>true</ApplyCompression> ")?
+    let sized = patch(flagged, "</LastWriteTime><Size>14<", "</LastWriteTime><Size>24<")?
+    for bytes in stored_forms(sized) {
+        assert open_selected(bytes, NO_TAIL, { _ => true })?.read_entry(0)? == open(sized, CAP)?.read_entry(0)?
+    }
+
+    let damaged = sized.clone()
+    damaged[4096] = 0x19
+    for bytes in stored_forms(damaged) {
+        let failure = (try open_selected(bytes, NO_TAIL, { _ => true })?.read_entry(0)).err()
+        assert failure == (try open(damaged, CAP)?.read_entry(0)).err()
+        assert failure is .Some(Error { kind: .BadEntryData, .. })
+    }
+}
+
+test "entries that share a stored range load once" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf([
+        bloodpbi.model.VirtualFile { path: "a", bytes: b"same" },
+        bloodpbi.model.VirtualFile { path: "b", bytes: b"diff" },
+    ])
+    let shared = patch(image, "<StoragePath>FILE2<", "<StoragePath>FILE1<")?
+    for bytes in stored_forms(shared) {
+        let backup = open_selected(bytes, NO_TAIL, { _ => true })?
+        assert backup.parts.len() == 1
+        assert backup.read_entry(0)? == b"same" && backup.read_entry(1)? == b"same"
+    }
+}
+
+test "an empty entry inside another entry does not block it" {
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    let inside = patch(image, "<Size>0</Size><m_cbOffsetHeader>4105<", "<Size>0</Size><m_cbOffsetHeader>4098<")?
+    for bytes in stored_forms(inside) {
+        let backup = open_selected(bytes, NO_TAIL, { _ => true })?
+        assert backup.read_entry(0)? == b"SQLite" && backup.read_entry(2)? == b""
+    }
+}

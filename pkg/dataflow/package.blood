@@ -1,0 +1,10 @@
+/// Power BI Dataflow (Common Data Model model.json and Fabric Dataflow Gen2) reader. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.dataflow"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "bloodpbi.mashup" }
+    ]
+}

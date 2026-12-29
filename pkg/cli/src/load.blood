@@ -1,0 +1,203 @@
+/// Reads artifacts from files, project folders and .pbip files.
+namespace bloodpbi.cli
+
+/// The largest artifact that is one file: 64 GiB. Only the parts that a command needs are read.
+priv const MAX_FILE_BYTES: u64 = 68_719_476_736
+
+/// The most bytes read for an artifact that is a folder: 4 GiB.
+priv const MAX_FOLDER_BYTES: u64 = 4_294_967_296
+
+/// The most files read for one artifact.
+priv const MAX_INPUT_FILES: u64 = 65_535
+
+/// The files read for one artifact and the bytes it may still read.
+priv struct LoadedFiles {
+    files: Vec<bloodpbi.model.VirtualFile> = []
+    bytes_left: u64 = MAX_FOLDER_BYTES
+}
+
+/// A folder on disk and the path its files get in the artifact.
+priv struct Folder {
+    disk_path: str
+    path: str
+}
+
+/// Reads the artifact at a path: a single file, a project folder, or the project of a .pbip file.
+priv fn load_artifact(
+    path: str,
+) -> bloodpbi.model.Artifact needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let stat = stat_target(path)?
+    if stat.kind is .Dir { return decode_folder(path)? }
+    if bloodpbi.model.to_ascii_lower(path).ends_with(".pbip") { return decode_project(path)? }
+
+    let file = open_input(path)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    bloodpbi.frontend.decode_at(path, size, { at, count => std.sys.Fs.read_exact_at(file, at, count)? }) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        cause => fail .Decode { path: path.clone(), cause }
+    }
+}
+
+/// Opens a regular file that is not too large. A pipe is refused without waiting for its writer.
+priv fn open_input(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let file = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlock)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) { fail std.sys.io(if stat.kind is .Dir { .IsDir } else { .Invalid }, path) }
+    if stat.len > MAX_FILE_BYTES { fail .TooLarge { path: path.clone() } }
+    file
+}
+
+/// The metadata of the file or folder at a path, following symbolic links.
+priv fn stat_target(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn decode_folder(
+    path: str,
+) -> bloodpbi.model.Artifact needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let loaded = LoadedFiles {}
+    read_folder(path, mut loaded)?
+    decode_loaded(path, folder_name(path)?, move loaded)?
+}
+
+/// Reads the report and model folders of a .pbip file, or everything beside it when it has neither.
+priv fn decode_project(
+    path: str,
+) -> bloodpbi.model.Artifact needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let name = bloodpbi.model.path_basename(path)
+    let parent = std.path.parent(path) ?? ""
+    let folder = if parent.is_empty() { "." } else { parent }
+    let project = read_document(path)?
+    let folders = find_project_folders(folder, name[..name.len() - ".pbip".len()], project)?
+
+    let loaded = LoadedFiles {}
+    if folders.is_empty() {
+        read_folder(folder, mut loaded)?
+    } else {
+        read_file(path, name, mut loaded)?
+        for project_folder in folders {
+            read_folder(project_folder, mut loaded)?
+        }
+    }
+    decode_loaded(path, name, move loaded)?
+}
+
+/// Decodes the files that were read, in path order.
+priv fn decode_loaded(
+    path: str,
+    name: str,
+    move loaded: LoadedFiles,
+) -> bloodpbi.model.Artifact fails { Error } {
+    let files = std.mem.replace(mut loaded.files, [])
+    files.sort_by { left, right => left.path.cmp(right.path) }
+    bloodpbi.frontend.decode_files(name, move files) catch { cause => fail .Decode { path: path.clone(), cause } }
+}
+
+/// The report folders a .pbip file names and the model folder they name. A folder that is not named
+/// or does not exist is looked up beside the file by the name of the project. A report whose model
+/// is in neither place is refused, since an audit without the model would find nothing.
+priv fn find_project_folders(
+    folder: str,
+    stem: str,
+    project: std.json.Doc,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let folders: Vec<str> = []
+    if project.root().get("artifacts") is .Some(artifacts) {
+        let entries = artifacts.elems()
+        while entries.next(artifacts) is .Some(entry) {
+            let path = std.path.normalize(std.path.join(folder, text_at(entry, ["report", "path"])))
+            if is_project_folder(path, [".report"])? && !folders.contains(path) { folders.push(path) }
+        }
+    }
+    let named_report = std.path.join(folder, "$stem.Report")
+    if folders.is_empty() && is_project_folder(named_report, [".report"])? { folders.push(named_report) }
+
+    let candidates: Vec<str> = []
+    for report_folder in folders {
+        let definition = std.path.join(report_folder, "definition.pbir")
+        if !std.sys.Fs.exists(definition)? { continue }
+
+        let model_path = text_at(read_document(definition)?.root(), ["datasetReference", "byPath", "path"])
+        if !model_path.is_empty() { candidates.push(std.path.normalize(std.path.join(report_folder, model_path))) }
+    }
+    let named_model_count = candidates.len()
+    candidates.push(std.path.join(folder, "$stem.SemanticModel"))
+    candidates.push(std.path.join(folder, "$stem.Dataset"))
+    for candidate in candidates {
+        if is_project_folder(candidate, [".semanticmodel", ".dataset"])? {
+            folders.push(candidate.clone())
+            return folders
+        }
+    }
+    if named_model_count > 0 { fail .MissingModel { path: candidates[0].clone() } }
+    folders
+}
+
+/// Whether a path is a folder whose name ends with one of these lowercase suffixes.
+priv fn is_project_folder(
+    path: str,
+    suffixes: [str],
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = bloodpbi.model.to_ascii_lower(bloodpbi.model.path_basename(path))
+    if !suffixes.any({ suffix => name.ends_with(suffix) }) || !std.sys.Fs.exists(path)? { return false }
+    stat_target(path)?.kind is .Dir
+}
+
+/// Reads a JSON file of a project.
+priv fn read_document(path: str) -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FOLDER_BYTES)?
+    let document = std.json.Doc.new()
+    try {
+        document.parse_into(bloodpbi.model.decode_text_auto(bytes)?)?
+    } catch {
+        bloodpbi.model.DecodeError { .. } | std.json.Bad { .. } => fail .BadProjectFile { path: path.clone() },
+    }
+    if !document.root().is_object() { fail .BadProjectFile { path: path.clone() } }
+    document
+}
+
+/// The text at the end of a chain of properties, with forward slashes, or an empty string.
+priv fn text_at(node: std.json.DocNode, keys: [str]) -> str {
+    if keys.is_empty() { return bloodpbi.model.normalize_slash_path(node.as_str() ?? "") }
+
+    let .Some(child) = node.get(keys[0]) else { return "" }
+    text_at(child, keys[1..])
+}
+
+/// The name of a folder, also for a path such as . or ..
+priv fn folder_name(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    bloodpbi.model.path_basename(std.sys.Fs.resolve(path)?)
+}
+
+/// Adds every file below a folder, under the name of that folder. Hidden folders and symbolic links
+/// to folders are skipped.
+priv fn read_folder(path: str, mut loaded: LoadedFiles) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let pending = [Folder { disk_path: path.clone(), path: folder_name(path)? }].to_vec()
+    while (try pending.pop()).ok() is .Some(folder) {
+        for entry in std.sys.Fs.list(folder.disk_path)? {
+            let disk_path = std.path.join(folder.disk_path, entry.name)
+            let entry_path = std.path.join(folder.path, entry.name)
+            if entry.kind is .Dir {
+                if !entry.name.starts_with(".") { pending.push(Folder { disk_path, path: entry_path }) }
+            } else if stat_target(disk_path)?.kind is .File {
+                read_file(disk_path, entry_path, mut loaded)?
+            }
+        }
+    }
+}
+
+/// Adds one file under the given path in the artifact.
+priv fn read_file(
+    disk_path: str,
+    path: str,
+    mut loaded: LoadedFiles,
+) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if loaded.files.len() == MAX_INPUT_FILES || stat_target(disk_path)?.len > loaded.bytes_left {
+        fail .TooLarge { path: disk_path.clone() }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(disk_path, loaded.bytes_left)?
+    loaded.bytes_left -= bytes.len()
+    loaded.files.push(bloodpbi.model.VirtualFile { path: path.clone(), bytes: bytes.into_vec() })
+}

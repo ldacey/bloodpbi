@@ -1,0 +1,177 @@
+/// Detects the format of Power BI files and dispatches to their decoders.
+namespace bloodpbi.frontend
+
+/// The largest file that decode_at reads whole: 1 GiB.
+priv const MAX_WHOLE_FILE_BYTES: u64 = 1_073_741_824
+
+/// Decodes one file. The content and the file name decide the format.
+pub fn decode(path: str, bytes: [u8]) -> bloodpbi.model.Artifact fails { Error } {
+    let .Some(kind) = detect_kind(path, bytes) else { fail .UnknownFormat { path: path.clone() } }
+    decode_as(path, kind, bytes)?
+}
+
+/// Decodes a file of total_bytes through read_at, which returns the count bytes at an offset of the
+/// file. An archive or a DataModel can be larger than memory: only the parts that describe the model
+/// and the report are held, and damage in the table data stays unseen. Any other file is read whole.
+pub fn decode_at(
+    path: str,
+    total_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> bloodpbi.model.Artifact fails { Error, E } {
+    let head = read_file_bytes(path, 0, std.num.min(total_bytes, bloodpbi.xpress9.BANNER_BYTES), read_at)?
+    if archive_kind(path, head) is .Some(kind) {
+        let archive = open_archive_at(total_bytes, read_at)?
+        return decode_parts(path, kind, move archive, read_at)?
+    }
+
+    if bloodpbi.abf.detect_compression(head).is_some() {
+        let artifact = bloodpbi.model.Artifact { kind: .Abf, name: artifact_name(path) }
+        add_data_model_at(mut artifact, total_bytes, read_at)?
+        return artifact
+    }
+
+    if total_bytes > MAX_WHOLE_FILE_BYTES {
+        fail .Archive { path: path.clone(), cause: .EntryTooLarge { size: total_bytes, limit: MAX_WHOLE_FILE_BYTES } }
+    }
+    decode(path, read_file_bytes(path, 0, total_bytes, read_at)?)?
+}
+
+priv fn read_file_bytes(
+    path: str,
+    at: u64,
+    count: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    read_exactly(at, count, read_at) catch {
+        Error.Archive { cause, .. } => fail .Archive { path: path.clone(), cause },
+        _ => ?
+    }
+}
+
+/// Decodes one file as the kind that ArtifactKind.from_name reads from the hint. An empty hint
+/// detects the format.
+pub fn decode_with_hint(name: str, kind_hint: str, bytes: [u8]) -> bloodpbi.model.Artifact fails { Error } {
+    if kind_hint.is_empty() { return decode(name, bytes)? }
+
+    let .Some(kind) = bloodpbi.model.ArtifactKind.from_name(kind_hint) else {
+        fail .UnknownHint { hint: kind_hint.clone() }
+    }
+    decode_as(name, kind, bytes)?
+}
+
+priv fn decode_as(
+    path: str,
+    kind: bloodpbi.model.ArtifactKind,
+    bytes: [u8],
+) -> bloodpbi.model.Artifact fails { Error } {
+    let artifact = bloodpbi.model.Artifact { kind, name: artifact_name(path) }
+    match kind {
+        .Pbix | .Pbit => {
+            let archive = open_archive(bytes)?
+            return decode_parts(path, kind, move archive, { at, count => bytes[at..at + count].to_vec() })?
+        }
+        .Pbip | .Pbir => {
+            let files = [bloodpbi.model.VirtualFile { path: path.clone(), bytes: bytes.to_vec() }].to_vec()
+            return decode_files(path, move files)?
+        }
+        .Bim => artifact.semantic_model = .Some(read_tmsl(bytes)?),
+        .Tmdl => {
+            let file_path = if has_extension(path, ".tmdl") { path.clone() } else { "$path.tmdl" }
+            let files = [bloodpbi.model.VirtualFile { path: file_path, bytes: bytes.to_vec() }]
+            artifact.semantic_model = .Some(read_tmdl(files)?)
+        }
+        .ReportLayout => {
+            artifact.report = .Some(bloodpbi.pbir.parse_layout_bytes(bytes) catch { cause => fail .Report { cause } })
+        }
+        .DataMashup => artifact.mashup = .Some(read_mashup(bytes)?),
+        .Dataflow => add_dataflow(mut artifact, bytes)?,
+        .Abf => add_data_model(mut artifact, bytes)?,
+        .MetadataSqlite => add_metadata(mut artifact, bytes, [])?,
+    }
+    artifact
+}
+
+/// The last segment of a path.
+priv fn artifact_name(path: str) -> str {
+    bloodpbi.model.path_basename(bloodpbi.model.normalize_slash_path(path))
+}
+
+/// Whether a path ends with this lowercase extension.
+priv fn has_extension(path: str, extension: str) -> bool {
+    bloodpbi.model.to_ascii_lower(path).ends_with(extension)
+}
+
+priv fn read_tmsl(bytes: [u8]) -> bloodpbi.model.SemanticModel fails { Error } {
+    bloodpbi.tmsl.parse_bytes(bytes) catch { cause => fail .Tmsl { cause } }
+}
+
+priv fn read_tmdl(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticModel fails { Error } {
+    bloodpbi.tmdl.parse(files) catch { cause => fail .Tmdl { cause } }
+}
+
+priv fn read_mashup(bytes: [u8]) -> bloodpbi.model.MashupPackage fails { Error } {
+    bloodpbi.mashup.decode(bytes) catch { cause => fail .Mashup { cause } }
+}
+
+priv fn add_dataflow(mut artifact: bloodpbi.model.Artifact, bytes: [u8]) fails { Error } {
+    let decoded = bloodpbi.dataflow.parse_bytes(bytes) catch { cause => fail .Dataflow { cause } }
+    artifact.semantic_model = decoded.semantic_model
+    artifact.mashup = decoded.mashup
+}
+
+/// Adds the model and the storage of a DataModel part.
+priv fn add_data_model(mut artifact: bloodpbi.model.Artifact, bytes: [u8]) fails { Error } {
+    let decoded = bloodpbi.vertipaq.read_data_model(bytes, bloodpbi.abf.DEFAULT_MAX_IMAGE_BYTES) catch {
+        bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
+        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+        bloodpbi.vertipaq.Error { kind, at } => fail .Metadata { cause: bloodpbi.vertipaq.Error { kind, at } },
+    }
+    artifact.semantic_model = .Some(decoded.model.clone())
+    artifact.storage = .Some(decoded.storage.clone())
+}
+
+/// Adds the model and the storage of a DataModel part of part_bytes. Only the files that describe
+/// the model are held.
+priv fn add_data_model_at(
+    mut artifact: bloodpbi.model.Artifact,
+    part_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { Error, E } {
+    let backup = bloodpbi.abf.open_selected_at(part_bytes, bloodpbi.abf.Limits {}, read_at, { entry => is_description(entry.path) }) catch {
+        bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
+        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+        _ => ?
+    }
+    let decoded = bloodpbi.vertipaq.read_backup(backup) catch {
+        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
+        bloodpbi.vertipaq.Error { kind, at } => fail .Metadata { cause: bloodpbi.vertipaq.Error { kind, at } },
+    }
+    artifact.semantic_model = .Some(decoded.model.clone())
+    artifact.storage = .Some(decoded.storage.clone())
+}
+
+/// Whether vertipaq.read_backup reads the content of a file and not only its size.
+priv fn is_description(path: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), "metadata.sqlitedb")
+        || has_extension(path, ".db.xml")
+        || has_extension(path, ".idfmeta")
+}
+
+/// Adds the model and the storage that metadata.sqlitedb describes. The files are the rest of the
+/// unpacked backup, and without them only row and value counts are known.
+priv fn add_metadata(
+    mut artifact: bloodpbi.model.Artifact,
+    metadata: [u8],
+    files: [bloodpbi.model.VirtualFile],
+) fails { Error } {
+    try {
+        artifact.semantic_model = .Some(bloodpbi.vertipaq.read_semantic_model(metadata)?)
+        artifact.storage = .Some(if files.is_empty() {
+            bloodpbi.vertipaq.measure_storage(metadata, [])?
+        } else {
+            bloodpbi.vertipaq.read_storage(files)?
+        })
+    } catch {
+        cause => fail .Metadata { cause }
+    }
+}

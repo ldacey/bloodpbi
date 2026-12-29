@@ -1,0 +1,104 @@
+/// Small artifacts in every format, shared by the frontend tests.
+namespace bloodpbi.frontend
+
+/// A metadata.sqlitedb with the table Sales (ID 10) and its Int64 column Amount (ID 20), written by
+/// Python's sqlite3 module and stored as raw Deflate data in hex.
+const METADATA_DATABASE: str = """
+    0b0ef4c92c495548cb2fca4d2c51306660626064647050506060606005621606046041e333321006ac0c7a3337f20219cc0c
+    db18186733ba01292a80465e6676714949c6c6d292c4a49c54e7fc9cd2dc3c08c9e21ce4ea18e2aa10e2e8e4e3aa100d118c
+    55d088f6748955f0f40b7175770d520808f2f4750c8a54f0768dd451880e019981240d1472ad28c8c94cce2cf14bcc4d8d55
+    08718d08411274492c490ca92c48856bd00c6662171717676c64053b27044e30a33a062c86df2d080b3593192186aa820df5
+    cd4f49cd01134ca88682c5883514c8712ecd29292d8259028a1b46c60f0c40340a4600e0636461101707a799d43cddd06048
+    fc7f6300a251306200071733837870624e6a3124fe3f3200d12818098057849581519291cb3137bf34af840d00
+    """
+const METADATA_DATABASE_BYTES: u64 = 2_048
+
+const MODEL_TMSL: str = r#"{"name":"Retail","compatibilityLevel":1567,"model":{"tables":[{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}],"measures":[{"name":"Total","expression":"SUM(Sales[Amount])"}]}]}}"#
+
+const MODEL_DATAFLOW: str = r#"{"name":"RetailFlow","version":"1.0","pbi:mashup":{"fastCombine":false,"document":"section Section1;\r\nshared Sales = let Source = 1 in Source;\r\n"},"entities":[{"$type":"LocalEntity","name":"Sales","attributes":[{"name":"Amount","dataType":"int64"}]}]}"#
+
+const MODEL_TMDL: str = "table Sales\n\n\tmeasure Total = SUM(Sales[Amount])\n\n\tcolumn Amount\n\t\tdataType: int64\n"
+
+const LAYOUT: str = r#"{"id":0,"sections":[{"name":"p1","displayName":"Overview","visualContainers":[]}]}"#
+
+const SECTION: str = "section Section1;\r\n\r\nshared Region = \"EU\";\r\n"
+
+priv fn metadata_database() -> Vec<u8> fails { std.Malformed, std.compress.deflate.Error } {
+    let packed: Vec<u8> = []
+    for line in METADATA_DATABASE.lines() {
+        packed.push_hex_decoded(line.trim())?
+    }
+    std.compress.deflate.inflate_raw(packed, METADATA_DATABASE_BYTES)?
+}
+
+/// The files of an unpacked DataModel whose column Amount takes 40 data and 70 dictionary bytes.
+priv fn data_model_files() -> Vec<bloodpbi.model.VirtualFile> fails { std.Malformed, std.compress.deflate.Error } {
+    [
+        bloodpbi.model.VirtualFile { path: "metadata.sqlitedb", bytes: metadata_database()? },
+        bloodpbi.model.VirtualFile {
+            path: "Sales (10).tbl/1.prt/0.Sales (10).Amount (20).0.idf"
+            bytes: Vec.filled(40, 1)
+        },
+        bloodpbi.model.VirtualFile {
+            path: "Sales (10).tbl/0.Sales (10).Amount (20).dictionary"
+            bytes: Vec.filled(70, 2)
+        },
+    ].to_vec()
+}
+
+priv fn data_model() -> Vec<u8> fails { std.Malformed, std.compress.deflate.Error } {
+    bloodpbi.testfixtures.build_uncompressed_abf(data_model_files()?)
+}
+
+/// A binary DataMashup with one query and without permissions or metadata.
+priv fn mashup_stream() -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("Formulas/Section1.m", SECTION, .Deflated)?
+    let package = archive.to_bytes()
+
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(package.len().to_u32())
+    bytes.push_bytes(package)
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(0)
+    bytes
+}
+
+/// The same DataMashup inside the XML element that a workbook holds, as UTF-16LE with a mark.
+priv fn mashup_xml() -> Vec<u8> fails { zip.Error } {
+    let encoded = std.enc.base64_str(mashup_stream()?, .Standard)
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-16\"?><DataMashup xmlns=\"http://schemas.microsoft.com/DataMashup\">$encoded</DataMashup>"
+    let bytes: Vec<u8> = b"\xFF\xFE"
+    bytes.push_bytes(bloodpbi.model.encode_utf16le(xml))
+    bytes
+}
+
+priv fn text_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+/// The files of a PBIR definition below a folder that is empty or ends with a slash.
+priv fn pbir_files(folder: str) -> Vec<bloodpbi.model.VirtualFile> {
+    [
+        text_file("${folder}definition/report.json", "{}"),
+        text_file("${folder}definition/pages/pages.json", r#"{"pageOrder":["p1"]}"#),
+        text_file("${folder}definition/pages/p1/page.json", r#"{"name":"p1","displayName":"Overview"}"#),
+        text_file(
+            "${folder}definition/pages/p1/visuals/v1/visual.json",
+            r#"{"name":"v1","visual":{"visualType":"card"}}"#,
+        ),
+    ].to_vec()
+}
+
+priv fn archive_of(files: [bloodpbi.model.VirtualFile]) -> Vec<u8> fails { zip.Error } {
+    archive_with(files, .Deflated)?
+}
+
+priv fn archive_with(files: [bloodpbi.model.VirtualFile], method: zip.Method) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for file in files {
+        archive.put(file.path, file.bytes, method)?
+    }
+    archive.to_bytes()
+}

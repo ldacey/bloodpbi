@@ -1,0 +1,262 @@
+/// Finds model fields inside query expressions.
+namespace bloodpbi.pbir
+
+/// The bytes of field references that one report, page or visual may hold. Names repeat in every
+/// reference, so a small input could otherwise fill the memory.
+priv const MAX_FIELD_BYTES: u64 = 67_108_864
+
+/// One model field an expression reads.
+priv struct Field {
+    kind: bloodpbi.model.FieldRefKind
+    table: str
+    name: str
+    hierarchy: str = ""
+}
+
+/// The names an expression can use: the From aliases of each open query, innermost last, and the
+/// fields behind each named select item. An alias of a subquery maps to an empty entity name.
+priv struct QueryNames {
+    scopes: Vec<std.BTreeMap<str, str>>
+    selects: std.BTreeMap<str, Vec<Field>>
+    used_bytes: u64 = 0
+}
+
+/// Field references in the order found, without repeats.
+priv struct RefList {
+    refs: Vec<bloodpbi.model.FieldRef>
+    seen: std.BTreeSet<str>
+    used_bytes: u64 = 0
+}
+
+/// What the source of a field expression names.
+priv enum FieldSource {
+    Entity { name: str }
+    Variation { entity: str, column: str }
+    Derived
+    Unresolved
+}
+
+priv fn new_query_names() -> QueryNames {
+    QueryNames { scopes: [], selects: std.BTreeMap.new() }
+}
+
+priv fn new_ref_list() -> RefList {
+    RefList { refs: [], seen: std.BTreeSet.new() }
+}
+
+/// The references of a finished list, or a failure when the input held too many.
+priv fn finish_refs(list: RefList, path: str) -> Vec<bloodpbi.model.FieldRef> fails { Error } {
+    if list.used_bytes > MAX_FIELD_BYTES { fail Error { kind: .TooManyFields, path: path.clone() } }
+    list.refs.clone()
+}
+
+/// The memory one field takes, with a fixed part for its record.
+priv fn field_bytes(field: Field) -> u64 {
+    64 + field.table.len() + field.name.len() + field.hierarchy.len()
+}
+
+/// Adds a field while the names have room for it.
+priv fn push_field(mut names: QueryNames, mut fields: Vec<Field>, move field: Field) {
+    if names.used_bytes > MAX_FIELD_BYTES { return }
+    names.used_bytes += field_bytes(field)
+    fields.push(field)
+}
+
+/// Adds one reference for each field unless the list already holds it.
+priv fn add_fields(mut list: RefList, fields: [Field], origin: bloodpbi.model.RefOrigin, role: str) {
+    for field in fields {
+        if list.used_bytes > MAX_FIELD_BYTES { return }
+        list.used_bytes += field_bytes(field) + role.len()
+        let key = "${field.kind.as_str()} ${origin.as_str()} "
+        key.push("${field.table.len()} ${field.name.len()} ${field.hierarchy.len()}\n")
+        key.push(field.table)
+        key.push(field.name)
+        key.push(field.hierarchy)
+        key.push(role)
+        if list.seen.insert(key) {
+            list.refs.push(bloodpbi.model.FieldRef {
+                kind: field.kind
+                origin
+                table: field.table.clone()
+                name: field.name.clone()
+                hierarchy: field.hierarchy.clone()
+                role: role.clone()
+            })
+        }
+    }
+}
+
+/// Adds a reference for every field below a node.
+priv fn add_node(
+    mut list: RefList,
+    node: Option<std.json.DocNode>,
+    mut names: QueryNames,
+    origin: bloodpbi.model.RefOrigin,
+    role: str,
+) {
+    let .Some(root) = node else { return }
+    let fields: Vec<Field> = []
+    collect_fields(root, mut names, mut fields)
+    add_fields(mut list, fields, origin, role)
+    if names.used_bytes > MAX_FIELD_BYTES { list.used_bytes = names.used_bytes }
+}
+
+/// Collects the fields below a node. The JSON parser bounds the nesting this follows.
+priv fn collect_fields(node: std.json.DocNode, mut names: QueryNames, mut fields: Vec<Field>) {
+    if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            collect_fields(item, mut names, mut fields)
+        }
+        return
+    }
+    if !node.is_object() { return }
+
+    let has_scope = open_scope(node, mut names)
+    if !collect_expression(node, mut names, mut fields) {
+        let members = node.fields()
+        while members.next(node) is .Some(member) {
+            collect_fields(member.value, mut names, mut fields)
+        }
+    }
+    if has_scope { let _ = names.scopes.try_pop() }
+}
+
+/// Opens a scope for the From list of a query and reports whether the node has one.
+priv fn open_scope(node: std.json.DocNode, mut names: QueryNames) -> bool {
+    let .Some(from) = property(node, "From") else { return false }
+    if !from.is_array() { return false }
+
+    let aliases = std.BTreeMap.new<str, str>()
+    let entries = from.elems()
+    while entries.next(from) is .Some(entry) {
+        let alias = loose_text(entry, "Name")
+        if !alias.is_empty() { aliases.insert(alias, loose_text(entry, "Entity")) }
+    }
+    names.scopes.push(aliases)
+    true
+}
+
+/// Reads a node that is itself a field expression and reports whether it was one.
+priv fn collect_expression(node: std.json.DocNode, mut names: QueryNames, mut fields: Vec<Field>) -> bool {
+    if property(node, "Column") is .Some(column) && is_property_expression(column) {
+        push_property(column, .Column, mut names, mut fields)
+        return true
+    }
+    if property(node, "Measure") is .Some(measure) && is_property_expression(measure) {
+        push_property(measure, .Measure, mut names, mut fields)
+        return true
+    }
+    if property(node, "HierarchyLevel") is .Some(level)
+        && property(level, "Expression") is .Some(expression)
+        && property(expression, "Hierarchy") is .Some(hierarchy) {
+        push_hierarchy_level(hierarchy, loose_text(level, "Level"), mut names, mut fields)
+        return true
+    }
+    if property(node, "Aggregation") is .Some(aggregation)
+        && property(aggregation, "Expression") is .Some(argument) {
+        let start = fields.len()
+        collect_fields(argument, mut names, mut fields)
+        for index in start..fields.len() {
+            if fields[index].kind is .Column { fields[index].kind = .Aggregation }
+        }
+        return true
+    }
+    if property(node, "SelectRef") is .Some(reference) {
+        if names.used_bytes > MAX_FIELD_BYTES { return true }
+        if names.selects.get_cloned(loose_text(reference, "ExpressionName")) is .Some(selected) {
+            for field in move selected {
+                push_field(mut names, mut fields, field)
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn nested_text(node: std.json.DocNode, key: str, child_key: str) -> str {
+    let .Some(child) = property(node, key) else { return "" }
+    loose_text(child, child_key)
+}
+
+priv fn is_property_expression(node: std.json.DocNode) -> bool {
+    !loose_text(node, "Property").is_empty() && property(node, "Expression") is .Some(_)
+}
+
+priv fn push_property(
+    node: std.json.DocNode,
+    kind: bloodpbi.model.FieldRefKind,
+    mut names: QueryNames,
+    mut fields: Vec<Field>,
+) {
+    let name = loose_text(node, "Property")
+    match read_source(node, names) {
+        .Entity(entity) => push_field(mut names, mut fields, Field { kind, table: entity.clone(), name }),
+        .Variation { entity, .. } => push_field(mut names, mut fields, Field { kind, table: entity.clone(), name }),
+        .Derived => {}
+        .Unresolved => push_field(mut names, mut fields, Field { kind: .Unknown, table: "", name }),
+    }
+}
+
+/// Adds a hierarchy level. A level of an automatic date hierarchy also reads its base column.
+priv fn push_hierarchy_level(
+    node: std.json.DocNode,
+    level: str,
+    mut names: QueryNames,
+    mut fields: Vec<Field>,
+) {
+    let hierarchy = loose_text(node, "Hierarchy")
+    match read_source(node, names) {
+        .Entity(entity) => {
+            let field = Field { kind: .HierarchyLevel, table: entity.clone(), name: level.clone(), hierarchy }
+            push_field(mut names, mut fields, field)
+        }
+        .Variation { entity, column } => {
+            let field = Field { kind: .HierarchyLevel, table: entity.clone(), name: level.clone(), hierarchy }
+            push_field(mut names, mut fields, field)
+            push_field(mut names, mut fields, Field { kind: .Column, table: entity.clone(), name: column.clone() })
+        }
+        .Derived => {}
+        .Unresolved => {
+            push_field(mut names, mut fields, Field { kind: .Unknown, table: "", name: level.clone(), hierarchy })
+        }
+    }
+}
+
+/// The source below the Expression property of a field expression.
+priv fn read_source(node: std.json.DocNode, names: QueryNames) -> FieldSource {
+    let .Some(expression) = property(node, "Expression") else { return .Derived }
+    if property(expression, "SourceRef") is .Some(reference) { return read_source_ref(reference, names) }
+    let .Some(variation) = property(expression, "PropertyVariationSource") else { return .Derived }
+    let .Some(base) = property(variation, "Expression") else { return .Derived }
+    let .Some(reference) = property(base, "SourceRef") else { return .Derived }
+    match read_source_ref(reference, names) {
+        .Entity(entity) => .Variation { entity: entity.clone(), column: loose_text(variation, "Property") },
+        .Variation { .. } | .Derived => .Derived,
+        .Unresolved => .Unresolved,
+    }
+}
+
+priv fn read_source_ref(reference: std.json.DocNode, names: QueryNames) -> FieldSource {
+    let entity = loose_text(reference, "Entity")
+    if !entity.is_empty() { return .Entity(entity) }
+
+    let alias = loose_text(reference, "Source")
+    let index = names.scopes.len()
+    while index > 0 {
+        index -= 1
+        if names.scopes[index].get_view(alias) is .Some(resolved) {
+            return if resolved.is_empty() { .Derived } else { .Entity(resolved.to_owned()) }
+        }
+    }
+    .Unresolved
+}
+
+/// The field a query reference such as Sales.Amount spells, for a projection without an expression.
+priv fn field_of_query_ref(query_ref: str) -> Field {
+    let dot = query_ref.find(".") catch { NotFound {} => query_ref.len() }
+    if dot == query_ref.len() || query_ref.contains("(") {
+        return Field { kind: .Unknown, table: "", name: query_ref.clone() }
+    }
+    Field { kind: .Unknown, table: query_ref[..dot].clone(), name: query_ref[dot + 1..].clone() }
+}

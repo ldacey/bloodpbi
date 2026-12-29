@@ -1,0 +1,243 @@
+/// Turns the data IDs of a column into Arrow arrays.
+namespace bloodpbi.vertipaq
+
+/// Currency values are stored as integers that count ten-thousandths.
+const CURRENCY_SCALE: i8 = 4
+/// The days from 1899-12-30, where column dates start, to 1970-01-01.
+const UNIX_EPOCH_DAY: f64 = 25569.0
+const NANOSECONDS_PER_DAY: i64 = 86_400_000_000_000
+const MICROSECONDS_PER_DAY: i64 = 86_400_000_000
+/// The days on either side of 1970-01-01 that an i64 can count in nanoseconds.
+const MAX_NANOSECOND_DAYS: f64 = 106_751.0
+/// The days on either side of 1970-01-01 that this build converts at all.
+const MAX_MICROSECOND_DAYS: f64 = 100_000_000.0
+/// Day fractions are rounded to this many parts, which is finer than a double can tell apart.
+const DAY_FRACTION_PARTS: f64 = 10_000_000_000_000.0
+
+/// The Arrow type a column decodes to.
+@derive(Copy, Eq, Show)
+priv enum ColumnType {
+    Int64
+    Float64
+    Boolean
+    Decimal
+    Nanoseconds
+    Microseconds
+    Text
+}
+
+/// How a value-encoded column computes a value: the data ID plus base_id, divided by magnitude.
+/// For integer types the same step is a multiplication and an exact division.
+@derive(Copy, Eq, Show)
+priv struct ValueScale {
+    base_id: i64
+    magnitude: f64
+    multiplier: i64
+    divisor: i64
+}
+
+/// Everything needed to turn a data ID into a value. A column without a scale uses its dictionary.
+priv struct ColumnValues {
+    kind: ColumnType
+    dictionary: Dictionary
+    scale: Option<ValueScale>
+}
+
+/// Reads the scale of a value-encoded column, whose magnitude or its inverse is a whole number.
+priv fn read_scale(base_id: i64, magnitude: f64) -> ValueScale fails { Error } {
+    let is_fraction = magnitude < 1.0
+    let factor = if is_fraction { 1.0 / magnitude } else { magnitude }
+    let whole = factor.round()
+    let is_whole = factor > 0.0 && factor < 1.0e18 && (factor - whole).abs() <= factor * 1.0e-9
+    if !is_whole { fail Error { kind: .UnsupportedEncoding, at: 0 } }
+
+    let steps = whole.to_i64()
+    ValueScale { base_id, magnitude, multiplier: if is_fraction { steps } else { 1 }, divisor: if is_fraction { 1 } else { steps } }
+}
+
+/// Chooses the Arrow type of a column from its model type and from how it stores its values. The range
+/// holds the smallest and largest data ID of a value-encoded column.
+priv fn resolve_values(
+    data_type: bloodpbi.model.DataType,
+    move dictionary: Dictionary,
+    scale: Option<ValueScale>,
+    id_range: Option<(u64, u64)>,
+) -> ColumnValues fails { Error } {
+    let has_text = dictionary.kind is .Text
+    let has_reals = dictionary.kind is .Real
+    let kind: ColumnType = match data_type {
+        .String => .Text,
+        .Int64 => .Int64,
+        .Double => .Float64,
+        .Decimal => .Decimal,
+        .Boolean => .Boolean,
+        .DateTime => .Nanoseconds,
+        .Automatic | .Binary | .Unknown | .Variant => untyped_kind(dictionary, scale),
+    }
+    let needs_integers = kind is .Int64 | .Decimal | .Boolean
+    let has_values = scale.is_some() || !(dictionary.kind is .Empty)
+    if has_values && has_text != (kind is .Text) || needs_integers && has_reals { fail Error { kind: .UnsupportedEncoding, at: 0 } }
+
+    let values = ColumnValues { kind, dictionary, scale }
+    if kind is .Nanoseconds && !fits_nanoseconds(values, id_range) { values.kind = .Microseconds }
+    values
+}
+
+/// The type of a column whose model type does not say what it stores.
+priv fn untyped_kind(dictionary: Dictionary, scale: Option<ValueScale>) -> ColumnType {
+    match dictionary.kind {
+        .Long => .Int64,
+        .Real => .Float64,
+        .Text => .Text,
+        .Empty => if scale.is_some() { .Float64 } else { .Text },
+    }
+}
+
+/// Whether every date of a column fits a nanosecond timestamp.
+priv fn fits_nanoseconds(values: ColumnValues, id_range: Option<(u64, u64)>) -> bool {
+    if values.scale is .Some(scale) {
+        let .Some(range) = id_range else { return true }
+        return is_nanosecond_day(scaled_real(scale, range.0)) && is_nanosecond_day(scaled_real(scale, range.1))
+    }
+    for position in 0..values.dictionary.count {
+        if !is_nanosecond_day(number_at(values.dictionary, position)) { return false }
+    }
+    true
+}
+
+priv fn is_nanosecond_day(day: f64) -> bool {
+    (day - UNIX_EPOCH_DAY).abs() < MAX_NANOSECOND_DAYS
+}
+
+priv fn arrow_type(kind: ColumnType) -> arrow.DataType {
+    match kind {
+        .Int64 => .Int64,
+        .Float64 => .Float64,
+        .Boolean => .Boolean,
+        .Decimal => .Decimal128 { precision: 38, scale: CURRENCY_SCALE },
+        .Nanoseconds => .Timestamp { unit: .Nanosecond, timezone: .None },
+        .Microseconds => .Timestamp { unit: .Microsecond, timezone: .None },
+        .Text => .LargeUtf8,
+    }
+}
+
+priv fn scaled_real(scale: ValueScale, id: u64) -> f64 {
+    scale.base_id.saturating_add(id.to_i64()).to_f64() / scale.magnitude
+}
+
+/// The integer a data ID stands for.
+priv fn long_of(values: ColumnValues, id: u64) -> i64 fails { Error } {
+    let .Some(scale) = values.scale else { return long_at(values.dictionary, find_value(values.dictionary, id)?) }
+    if id < NULL_DATA_ID { fail Error { kind: .BadDataId, at: id } }
+
+    let shifted = scale.base_id.checked_add(id.to_i64()) catch { _ => fail Error { kind: .BadDataId, at: id } }
+    let scaled = shifted.checked_mul(scale.multiplier) catch { _ => fail Error { kind: .BadDataId, at: id } }
+    if scaled % scale.divisor != 0 { fail Error { kind: .BadDataId, at: id } }
+    scaled / scale.divisor
+}
+
+/// The floating-point number a data ID stands for.
+priv fn number_of(values: ColumnValues, id: u64) -> f64 fails { Error } {
+    let .Some(scale) = values.scale else { return number_at(values.dictionary, find_value(values.dictionary, id)?) }
+    if id < NULL_DATA_ID { fail Error { kind: .BadDataId, at: id } }
+    scaled_real(scale, id)
+}
+
+/// The timestamp a data ID stands for. The value counts days from 1899-12-30, and in a negative one
+/// the fraction still counts forward from midnight, as in OLE Automation dates.
+priv fn timestamp_of(values: ColumnValues, id: u64) -> i64 fails { Error } {
+    let stored = number_of(values, id)?
+    let day = if stored < 0.0 { stored.trunc() * 2.0 - stored } else { stored }
+    let unix_day = day - UNIX_EPOCH_DAY
+    let is_nanoseconds = values.kind is .Nanoseconds
+    let is_inside = unix_day.abs() < (if is_nanoseconds { MAX_NANOSECOND_DAYS } else { MAX_MICROSECOND_DAYS })
+    if !is_inside { fail Error { kind: .BadDataId, at: id } }
+
+    let whole = unix_day.trunc()
+    let fraction = ((unix_day - whole) * DAY_FRACTION_PARTS).round_ties_even() / DAY_FRACTION_PARTS
+    if is_nanoseconds { return whole.to_i64() * NANOSECONDS_PER_DAY + (fraction * NANOSECONDS_PER_DAY.to_f64()).to_i64() }
+    whole.to_i64() * MICROSECONDS_PER_DAY + (fraction * MICROSECONDS_PER_DAY.to_f64()).round().to_i64()
+}
+
+/// Decodes the data IDs of a chunk into an array of the column type.
+priv fn decode_values(values: ColumnValues, ids: [u32]) -> arrow.Array fails { Error } {
+    let nulls = read_nulls(ids)
+    match values.kind {
+        .Text => .Binary(decode_texts(values.dictionary, ids, move nulls)?),
+        .Boolean => .Boolean(decode_booleans(values, ids, move nulls)?),
+        .Int64 | .Float64 | .Decimal | .Nanoseconds | .Microseconds => .Primitive(decode_numbers(values, ids, move nulls)?),
+    }
+}
+
+priv fn read_nulls(ids: [u32]) -> arrow.NullBuffer {
+    let is_nullable = false
+    for id in ids {
+        if id.to_u64() == NULL_DATA_ID { is_nullable = true }
+    }
+    if !is_nullable { return arrow.NullBuffer.none(ids.len()) }
+
+    let bitmap = arrow.BitmapBuilder.with_capacity(ids.len())
+    for id in ids {
+        bitmap.append(id.to_u64() != NULL_DATA_ID)
+    }
+    arrow.BitmapBuilder.finish_nulls(move bitmap)
+}
+
+/// Decodes fixed-width values. A NULL leaves zeros in its place.
+priv fn decode_numbers(
+    values: ColumnValues,
+    ids: [u32],
+    move nulls: arrow.NullBuffer,
+) -> arrow.PrimitiveArray fails { Error } {
+    let data_type = arrow_type(values.kind)
+    let width: u64 = if values.kind is .Decimal { 16 } else { 8 }
+    let bytes = std.bytes.Bytes.with_capacity(ids.len() * width)
+    for stored in ids {
+        let id = stored.to_u64()
+        if id == NULL_DATA_ID {
+            bytes.push_u64_le(0)
+            if width == 16 { bytes.push_u64_le(0) }
+            continue
+        }
+        match values.kind {
+            .Float64 => bytes.push_u64_le(number_of(values, id)?.to_bits()),
+            .Nanoseconds | .Microseconds => bytes.push_u64_le(timestamp_of(values, id)?.to_u64()),
+            .Int64 | .Decimal | .Boolean | .Text => {
+                let number = long_of(values, id)?
+                bytes.push_u64_le(number.to_u64())
+                if width == 16 { bytes.push_u64_le(if number < 0 { std.u64.MAX } else { 0 }) }
+            }
+        }
+    }
+    arrow.PrimitiveArray.from_parts(move data_type, arrow.Buffer.from_bytes(move bytes), move nulls, 0, ids.len()) catch { _ => fail Error { kind: .BadBatch, at: 0 } }
+}
+
+priv fn decode_booleans(
+    values: ColumnValues,
+    ids: [u32],
+    move nulls: arrow.NullBuffer,
+) -> arrow.BooleanArray fails { Error } {
+    let bitmap = arrow.BitmapBuilder.with_capacity(ids.len())
+    for stored in ids {
+        let id = stored.to_u64()
+        bitmap.append(id != NULL_DATA_ID && long_of(values, id)? != 0)
+    }
+    arrow.BooleanArray.from_parts(arrow.BitmapBuilder.finish_buffer(move bitmap), move nulls, 0, ids.len()) catch { _ => fail Error { kind: .BadBatch, at: 0 } }
+}
+
+priv fn decode_texts(
+    dictionary: Dictionary,
+    ids: [u32],
+    move nulls: arrow.NullBuffer,
+) -> arrow.BinaryArray fails { Error } {
+    let offsets = std.bytes.Bytes.with_capacity((ids.len() + 1) * 8)
+    let text = std.bytes.Bytes.new()
+    offsets.push_u64_le(0)
+    for stored in ids {
+        let id = stored.to_u64()
+        if id != NULL_DATA_ID { text.push_bytes(text_bytes_at(dictionary, find_value(dictionary, id)?)) }
+        offsets.push_u64_le(text.len())
+    }
+    let data = arrow.Buffer.from_bytes(move text)
+    arrow.BinaryArray.from_parts(.LargeUtf8, arrow.Buffer.from_bytes(move offsets), move data, move nulls, 0, ids.len()) catch { _ => fail Error { kind: .BadBatch, at: 0 } }
+}

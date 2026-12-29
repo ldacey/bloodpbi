@@ -1,0 +1,776 @@
+/// Tests for the TMDL parser and emitter.
+namespace bloodpbi.tmdl
+
+priv fn tmdl_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+priv fn parse_text(text: str) -> bloodpbi.model.SemanticModel fails { Error } {
+    parse([tmdl_file("model.tmdl", text)])?
+}
+
+priv fn failure_of(text: str) -> Option<Error> {
+    (try parse_text(text)).err()
+}
+
+priv fn failure_at(kind: Error.Kind, line: u64) -> Option<Error> {
+    .Some(Error { kind, path: "model.tmdl", line })
+}
+
+priv fn text_of(files: [bloodpbi.model.VirtualFile], path: str) -> str fails { std.Malformed } {
+    for file in files {
+        if file.path == path { return file.bytes.to_str()? }
+    }
+    ""
+}
+
+priv const DATABASE_FILE: str = "database Retail\n\tcompatibilityLevel: 1567\n"
+
+priv const MODEL_FILE: str = """
+    /// Retail model
+    model Model
+    \tculture: en-US
+    \tdefaultMode: directQuery
+    \tdataAccessOptions
+    \t\tlegacyRedirects
+    \t\treturnErrorValuesAsNull
+
+    annotation PBI_QueryOrder = ["Sales"]
+
+    ref table 'Net Sales'
+    ref table Calendar
+
+    ref cultureInfo en-US
+    """
+
+priv const SALES_FILE: str = """
+    /// Facts
+    ///
+    ///  indented
+    table 'Net Sales'
+    \tlineageTag: t-1
+    \tisPrivate: true
+
+    \t/// Sum of sales
+    \tmeasure 'It''s = "total"' =
+    \t\t\tVAR x =
+    \t\t\t    SUM('Net Sales'[Amount])
+
+    \t\t\tRETURN x
+    \t\tformatString: "$$"#,0
+    \t\tdisplayFolder: " My ""Amazing"" Measures"
+    \t\tisHidden
+    \t\tformatStringDefinition = SELECTEDMEASURE()
+
+    \t\tannotation Note = ```
+    \t\t\t\tskipped
+    \t\tnot indented
+    \t\t\t\t```
+
+    \tmeasure Fenced = ```
+    \t\t\t  1 +
+    \t\t\t2
+
+    \t\t\t```
+    \t\tlineageTag: m-2
+
+    \tcolumn Amount
+    \t\tDataType: Decimal
+    \t\tisNullable: false
+    \t\tsummarizeBy: sum
+    \t\tsourceColumn: Net Amount
+    \t\tsortByColumn: 'Sort Order'
+
+    \t\tchangedProperty = IsHidden
+
+    \tcolumn 'Sort Order' = [Amount] * 2
+    \t\tisKey: TRUE
+
+    \thierarchy Dates
+    \t\tdisplayFolder: Time
+
+    \t\tlevel Year
+    \t\t\tlineageTag: l-1
+    \t\t\tcolumn: 'Sort Order'
+
+    \t\tlevel Amount
+    \t\t\tcolumn: Amount
+
+    \tpartition 'Net Sales-1' = m
+    \t\tmode: import
+    \t\tsource =
+    \t\t\t\tlet
+    \t\t\t\t    Source = 1
+    \t\t\t\tin
+    \t\t\t\t    Source
+
+    \tpartition Lake = entity
+    \t\tmode: directLake
+    \t\tsource
+    \t\t\tentityName: sales
+    \t\t\tschemaName: dbo
+    \t\t\texpressionSource: 'Database Query'
+
+    \tpartition Native = query
+    \t\tsource
+    \t\t\tquery = SELECT 1
+    \t\t\tdataSource: Sql
+
+    """
+
+priv const CALENDAR_FILE: str = """
+    table Calendar
+    \tisHidden
+
+    \tcolumn Date
+    \t\tdataType: dateTime
+    \t\tisNameInferred
+    \t\tsourceColumn: [Date]
+
+    \tcalculationGroup
+    \t\tprecedence: 1
+
+    \t\t/// To date
+    \t\tcalculationItem YTD =
+    \t\t\t\tCALCULATE(
+    \t\t\t\t\tSELECTEDMEASURE()
+    \t\t\t\t)
+    \t\t\tordinal: -1
+    \t\t\tformatStringDefinition = "0"
+
+    \tpartition Calendar = calculated
+    \t\tsource = CALENDARAUTO()
+    """
+
+priv const ROOT_OBJECTS_FILE: str = """
+    relationship 0a-1
+    \tisActive: false
+    \tcrossFilteringBehavior: bothDirections
+    \tfromCardinality: one
+    \ttoCardinality: many
+    \trelyOnReferentialIntegrity
+    \tjoinOnDateBehavior: datePartOnly
+    \tfromColumn: 'Net Sales'.'Order.Date'
+    \ttoColumn: Calendar.Date
+
+    /// Host name
+    expression Server = "localhost" meta [IsParameterQuery=true]
+    \tlineageTag: e-1
+    \tqueryGroup: 'Query Parameters'
+
+    \tannotation PBI_ResultType = Text
+
+    role 'Store Manager'
+    \tmodelPermission: read
+
+    \ttablePermission Calendar =
+    \t\t\t[Date]
+    \t\t\t> TODAY()
+
+    \ttablePermission 'Net Sales'
+
+    \tmember a@example.com
+    \t\tidentityProvider: AzureAD
+    """
+
+priv fn sample_files() -> Vec<bloodpbi.model.VirtualFile> {
+    [
+        tmdl_file("Retail.SemanticModel/definition/tables/Calendar.tmdl", CALENDAR_FILE),
+        tmdl_file("Retail.SemanticModel/definition/tables/Net Sales.tmdl", SALES_FILE),
+        tmdl_file("Retail.SemanticModel/definition/model.tmdl", MODEL_FILE),
+        tmdl_file("Retail.SemanticModel/definition/database.tmdl", DATABASE_FILE),
+        tmdl_file("Retail.SemanticModel/definition/other.TMDL", ROOT_OBJECTS_FILE),
+        tmdl_file("Retail.SemanticModel/definition.pbism", "{}"),
+    ].to_vec()
+}
+
+test "reads database and model properties and orders tables by ref" {
+    let model = parse(sample_files())?
+    assert model.name == "Retail"
+    assert model.compatibility_level == 1567
+    assert model.culture == "en-US"
+    assert model.default_mode == .DirectQuery
+    assert model.description == "Retail model"
+    assert model.tables[0].name == "Net Sales"
+    assert model.tables[1].name == "Calendar"
+}
+
+test "reads measures with multi-line, fenced and quoted parts" {
+    let table = parse(sample_files())?.tables[0].clone()
+    assert table.description == "Facts\n\n indented"
+    assert table.lineage_tag == "t-1"
+    assert table.is_private
+    assert table.measures == [
+        bloodpbi.model.Measure {
+            name: "It's = \"total\""
+            expression: "VAR x =\n    SUM('Net Sales'[Amount])\n\nRETURN x"
+            description: "Sum of sales"
+            format_string: "\"$$\"#,0"
+            format_string_expression: "SELECTEDMEASURE()"
+            display_folder: " My \"Amazing\" Measures"
+            is_hidden: true
+        },
+        bloodpbi.model.Measure { name: "Fenced", expression: "  1 +\n2\n", lineage_tag: "m-2" },
+    ]
+}
+
+test "reads columns, hierarchies and partitions" {
+    let table = parse(sample_files())?.tables[0].clone()
+    assert table.columns == [
+        bloodpbi.model.Column {
+            name: "Amount"
+            data_type: .Decimal
+            source_column: "Net Amount"
+            summarize_by: "sum"
+            sort_by_column: "Sort Order"
+            is_nullable: false
+        },
+        bloodpbi.model.Column { name: "Sort Order", kind: .Calculated, expression: "[Amount] * 2", is_key: true },
+    ]
+    assert table.hierarchies == [bloodpbi.model.Hierarchy {
+        name: "Dates"
+        display_folder: "Time"
+        levels: [
+            bloodpbi.model.HierarchyLevel { name: "Year", column: "Sort Order", ordinal: 0 },
+            bloodpbi.model.HierarchyLevel { name: "Amount", column: "Amount", ordinal: 1 },
+        ]
+    }]
+    assert table.partitions == [
+        bloodpbi.model.Partition {
+            name: "Net Sales-1"
+            mode: .Import
+            expression: "let\n    Source = 1\nin\n    Source"
+        },
+        bloodpbi.model.Partition {
+            name: "Lake"
+            kind: .Entity
+            mode: .DirectLake
+            entity_name: "sales"
+            schema_name: "dbo"
+            expression_source: "Database Query"
+        },
+        bloodpbi.model.Partition { name: "Native", kind: .Query, expression: "SELECT 1", data_source: "Sql" },
+    ]
+}
+
+test "reads calculation groups and calculated tables" {
+    let table = parse(sample_files())?.tables[1].clone()
+    assert table.is_hidden
+    assert table.columns[0].kind == .CalculatedTableColumn
+    assert table.columns[0].source_column == "[Date]"
+    assert table.partitions[0].expression == "CALENDARAUTO()"
+    assert table.calculation_items == [bloodpbi.model.CalculationItem {
+        name: "YTD"
+        expression: "CALCULATE(\n\tSELECTEDMEASURE()\n)"
+        format_string_expression: "\"0\""
+        description: "To date"
+        ordinal: -1
+    }]
+}
+
+test "reads relationships, roles and shared expressions" {
+    let model = parse(sample_files())?
+    assert model.relationships == [bloodpbi.model.Relationship {
+        name: "0a-1"
+        from_table: "Net Sales"
+        from_column: "Order.Date"
+        to_table: "Calendar"
+        to_column: "Date"
+        from_cardinality: .One
+        to_cardinality: .Many
+        cross_filter: .BothDirections
+        is_active: false
+        relies_on_referential_integrity: true
+    }]
+    assert model.roles == [bloodpbi.model.Role {
+        name: "Store Manager"
+        model_permission: "read"
+        table_permissions: [
+            bloodpbi.model.TablePermission { table: "Calendar", filter_expression: "[Date]\n> TODAY()" },
+            bloodpbi.model.TablePermission { table: "Net Sales" },
+        ]
+        members: ["a@example.com"]
+    }]
+    assert model.expressions == [bloodpbi.model.SharedExpression {
+        name: "Server"
+        expression: "\"localhost\" meta [IsParameterQuery=true]"
+        description: "Host name"
+        query_group: "Query Parameters"
+        lineage_tag: "e-1"
+    }]
+}
+
+test "the sample model round trips" {
+    let model = parse(sample_files())?
+    let files = emit(model)
+    assert parse(files)? == model
+    assert emit(parse(files)?) == files
+}
+
+test "space indentation and CRLF line endings read like tabs" {
+    let expected = parse(sample_files())?
+    let spaced: Vec<bloodpbi.model.VirtualFile> = []
+    let windows: Vec<bloodpbi.model.VirtualFile> = []
+    for file in sample_files() {
+        let text = file.bytes.to_str()?
+        windows.push(tmdl_file(file.path, text.replace("\n", "\r\n")))
+        spaced.push(tmdl_file(file.path, text.replace("\tSELECTEDMEASURE()", "~").replace("\t", "  ").replace("~", "\tSELECTEDMEASURE()")))
+    }
+    assert parse(windows)? == expected
+    assert parse(spaced)? == expected
+}
+
+test "one file can hold the database, the model and nested tables" {
+    let model = parse_text("createOrReplace\n\n\tdatabase D\n\n\tmodel M\n\n\t\ttable T\n\t\t\tisHidden\n\n\ttable U\n")?
+    assert model.name == "D"
+    assert model.tables == [bloodpbi.model.Table { name: "T", is_hidden: true }, bloodpbi.model.Table { name: "U" }]
+    assert parse_text("model Finance\n")?.name == "Finance"
+}
+
+test "partial declarations add to one table" {
+    let model = parse([
+        tmdl_file("a.tmdl", "table T\n\tcolumn A\n"),
+        tmdl_file("b.tmdl", "ref table T\n\tmeasure M = 1\n\nref table Missing\n"),
+    ])?
+    assert model.tables == [bloodpbi.model.Table {
+        name: "T"
+        columns: [bloodpbi.model.Column { name: "A" }]
+        measures: [bloodpbi.model.Measure { name: "M", expression: "1" }]
+    }]
+}
+
+test "a property expression may start one level below its key" {
+    let text = "table T\n\tpartition P = m\n\t\tsource =\n\t\t\tlet\n\t\t\t\tx = 1\n\t\t\tin x\n\t\tmode: import\n"
+    let partition = parse_text(text)?.tables[0].partitions[0].clone()
+    assert partition.expression == "let\n\tx = 1\nin x"
+    assert partition.mode == .Import
+}
+
+test "an equals sign without an expression reads as empty" {
+    let model = parse_text("table T\n\tmeasure M =\n\t\tisHidden\n\tmeasure N =\n")?
+    assert model.tables[0].measures == [
+        bloodpbi.model.Measure { name: "M", is_hidden: true },
+        bloodpbi.model.Measure { name: "N" },
+    ]
+}
+
+test "emits the documented layout" {
+    let model = bloodpbi.model.SemanticModel {
+        name: "Retail Sales"
+        culture: "en-US"
+        compatibility_level: 1600
+        tables: [
+            bloodpbi.model.Table {
+                name: "Sales"
+                columns: [bloodpbi.model.Column { name: "Key", data_type: .Int64, source_column: "Key" }]
+                measures: [bloodpbi.model.Measure {
+                    name: "Sales Amount"
+                    expression: "SUMX(\n\tSales,\n\t1\n)"
+                    description: "Total"
+                    format_string: "#,0"
+                }]
+                partitions: [bloodpbi.model.Partition { name: "Sales", mode: .Import, expression: "let\n  a = 1\nin\n  a" }]
+            },
+            bloodpbi.model.Table { name: "Order.Date" },
+        ]
+    }
+    let files = emit(model)
+    assert files.map({ file => file.path.clone() }) == [
+        "definition/database.tmdl",
+        "definition/model.tmdl",
+        "definition/tables/Sales.tmdl",
+        "definition/tables/Order.Date.tmdl",
+    ]
+    assert text_of(files, "definition/database.tmdl")? == "database 'Retail Sales'\n\tcompatibilityLevel: 1600\n"
+    assert text_of(files, "definition/model.tmdl")? == "model Model\n\tculture: en-US\n\nref table Sales\nref table 'Order.Date'\n"
+    assert text_of(files, "definition/tables/Sales.tmdl")? == """
+        table Sales
+
+        \t/// Total
+        \tmeasure 'Sales Amount' =
+        \t\t\tSUMX(
+        \t\t\t\tSales,
+        \t\t\t\t1
+        \t\t\t)
+        \t\tformatString: #,0
+
+        \tcolumn Key
+        \t\tdataType: int64
+        \t\tsourceColumn: Key
+
+        \tpartition Sales = m
+        \t\tmode: import
+        \t\tsource =
+        \t\t\t\tlet
+        \t\t\t\t  a = 1
+        \t\t\t\tin
+        \t\t\t\t  a
+
+        """
+}
+
+test "emitted paths sit below the definition folder" {
+    let model = parse(sample_files())?
+    let files = emit(model)
+    assert files.map({ file => file.path.clone() }) == [
+        "definition/database.tmdl",
+        "definition/model.tmdl",
+        "definition/relationships.tmdl",
+        "definition/expressions.tmdl",
+        "definition/roles/Store Manager.tmdl",
+        "definition/tables/Net Sales.tmdl",
+        "definition/tables/Calendar.tmdl",
+    ]
+    assert parse(files)? == model
+}
+
+test "comment lines leave the sample model unchanged" {
+    let expected = parse(sample_files())?
+    let commented: Vec<bloodpbi.model.VirtualFile> = []
+    for file in sample_files() {
+        let text = "// = ```\n  // odd indent\n//\n${file.bytes.to_str()?}\n\t\t\t// last"
+        commented.push(tmdl_file(file.path, text))
+    }
+    assert parse(commented)? == expected
+}
+
+test "comments between entries are skipped at any indentation" {
+    let text = """
+        // header
+        /// Facts
+        // inside a description
+        \t\t// deeper
+        /// more
+        // before the object
+        table T
+        // column zero
+        \t// note
+        \tisHidden
+        \t\t\t// deeper than the property
+
+        \t/// Total
+        \t// why
+        \tmeasure M = 1
+        \t\t// formatString: "0"
+        \t\tlineageTag: m-1
+        // still in M
+        \t\tdisplayFolder: https://example.com//x
+
+        \tcolumn C
+        \t\t//dataType: string
+        \t\tdataType: int64
+        """
+    assert parse_text(text)?.tables == [bloodpbi.model.Table {
+        name: "T"
+        description: "Facts\nmore"
+        is_hidden: true
+        measures: [bloodpbi.model.Measure {
+            name: "M"
+            expression: "1"
+            description: "Total"
+            display_folder: "https://example.com//x"
+            lineage_tag: "m-1"
+        }]
+        columns: [bloodpbi.model.Column { name: "C", data_type: .Int64 }]
+    }]
+}
+
+test "comments inside expressions stay in the text" {
+    let text = "table T\n\tmeasure A =\n\t\t\t// first\n\t\t\tSUM(x) // tail\n\t\t\t// last\n\t\t// outside\n\t\tisHidden\n\tmeasure B = ```\n// raw\n\t\t\t1\n\t\t\t```\n"
+    let measures = parse_text(text)?.tables[0].measures.clone()
+    assert measures[0].expression == "// first\nSUM(x) // tail\n// last"
+    assert measures[0].is_hidden
+    assert measures[1].expression == "// raw\n1"
+}
+
+test "comments do not end skipped objects or open a ref" {
+    let text = "perspective P\n\tperspectiveTable T\n// note = ```\n\t\tincludeAll\n\nref table T\n\t// not a body\nref table U\n\ntable U\ntable T\n"
+    let model = parse_text(text)?
+    assert model.tables.map({ table => table.name.clone() }) == ["T", "U"]
+}
+
+test "comments do not set the indentation width" {
+    let text = " // one space\ntable T\n   // three spaces\n    isHidden\n    column C\n        isKey\n"
+    let table = parse_text(text)?.tables[0].clone()
+    assert table.is_hidden
+    assert table.columns == [bloodpbi.model.Column { name: "C", is_key: true }]
+}
+
+test "a comment does not hide a fault" {
+    assert failure_of("// a\ntable T\n\t// b\n\t\tisHidden\n") == failure_at(.InvalidIndent, 4)
+    assert failure_of("/// text\n// note\n\ntable T\n") == failure_at(.InvalidSyntax, 2)
+    assert failure_of("/// text\n// note") == failure_at(.InvalidSyntax, 2)
+    assert failure_of("// only a comment\n") == .Some(Error { kind: .MissingModel })
+}
+
+test "file names are safe and unique" {
+    let table_names = ["A/B", "a/b", "A/B", "..", "", "CON:", "x-2", "X", "x"]
+    let model = bloodpbi.model.SemanticModel {
+        tables: [bloodpbi.model.Table { name: name.clone() } for name in table_names]
+    }
+    let paths = emit(model).map { file => file.path.clone() }
+    assert paths[2..] == [
+        "definition/tables/A%2FB.tmdl",
+        "definition/tables/a%2Fb-2.tmdl",
+        "definition/tables/A%2FB-3.tmdl",
+        "definition/tables/%2E%2E.tmdl",
+        "definition/tables/unnamed.tmdl",
+        "definition/tables/CON%3A.tmdl",
+        "definition/tables/x-2.tmdl",
+        "definition/tables/X.tmdl",
+        "definition/tables/x-3.tmdl",
+    ]
+    assert bloodpbi.model.file_stem(std.text.repeat("\u{E9}", 5000)).len() == bloodpbi.model.MAX_STEM_BYTES
+}
+
+test "expressions keep whitespace, fences and carriage returns" {
+    let expressions = [
+        " leading",
+        "trailing ",
+        "\n",
+        "\n\nblank edges\n\n",
+        "a\n   \nb",
+        "a \n\tb",
+        "a\r\nb\r\nc",
+        "a\n```\nb \n`````",
+        "```",
+        "```\na",
+        "a\n```\nb",
+        "= 1",
+        "/// not a description\ntable X",
+        "\t\ttabs\n    spaces",
+        "a\n    b\n\tc",
+        "// first\n\t// second\nSUM(x) // third\n//",
+    ]
+    for expression in expressions {
+        let model = bloodpbi.model.SemanticModel {
+            expressions: [bloodpbi.model.SharedExpression { name: "E", expression: expression.clone(), description: expression.clone() }]
+            tables: [bloodpbi.model.Table {
+                name: "T"
+                description: expression.clone()
+                partitions: [bloodpbi.model.Partition { name: "P", expression: expression.clone() }]
+                columns: [bloodpbi.model.Column { name: "C", format_string: expression.clone() }]
+            }]
+        }
+        assert parse(emit(model))? == model
+    }
+}
+
+/// A small deterministic number source for generated models.
+priv fn next_random(mut state: u64, limit: u64) -> u64 {
+    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (state >> 33) % limit
+}
+
+priv fn random_text(mut state: u64, alphabet: [str]) -> str {
+    let text = ""
+    for _ in 0..next_random(mut state, 7) {
+        text.push(alphabet[next_random(mut state, alphabet.len())])
+    }
+    text
+}
+
+priv const TEXT_PIECES: [str; 17] = [
+    " ", "\t", "\n", "\r", "\"", "'", "```", "=", ":", ".", "//", "///", "a", "B1", "\u{E9}", "ref", "source",
+]
+
+priv const NAME_PIECES: [str; 12] = [" ", "\t", "\r", "\"", "'", "`", "=", ":", ".", "x", "Y_2", "\u{1F600}"]
+
+priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
+    let column = bloodpbi.model.Column {
+        name: random_text(mut state, NAME_PIECES)
+        kind: bloodpbi.model.ColumnKind.ALL[next_random(mut state, 4)]
+        data_type: bloodpbi.model.DataType.ALL[next_random(mut state, 10)]
+        source_column: random_text(mut state, TEXT_PIECES)
+        expression: random_text(mut state, TEXT_PIECES)
+        description: random_text(mut state, TEXT_PIECES)
+        format_string: random_text(mut state, TEXT_PIECES)
+        display_folder: random_text(mut state, TEXT_PIECES)
+        data_category: random_text(mut state, TEXT_PIECES)
+        summarize_by: random_text(mut state, TEXT_PIECES)
+        sort_by_column: random_text(mut state, NAME_PIECES)
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+        is_hidden: next_random(mut state, 2) == 0
+        is_key: next_random(mut state, 2) == 0
+        is_nullable: next_random(mut state, 2) == 0
+    }
+    let measure = bloodpbi.model.Measure {
+        name: random_text(mut state, NAME_PIECES)
+        expression: random_text(mut state, TEXT_PIECES)
+        description: random_text(mut state, TEXT_PIECES)
+        format_string: random_text(mut state, TEXT_PIECES)
+        format_string_expression: random_text(mut state, TEXT_PIECES)
+        display_folder: random_text(mut state, TEXT_PIECES)
+        data_type: bloodpbi.model.DataType.ALL[next_random(mut state, 10)]
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+        is_hidden: next_random(mut state, 2) == 0
+    }
+    let partition = bloodpbi.model.Partition {
+        name: random_text(mut state, NAME_PIECES)
+        kind: bloodpbi.model.PartitionKind.ALL[next_random(mut state, 8)]
+        mode: bloodpbi.model.StorageMode.ALL[next_random(mut state, 6)]
+        expression: random_text(mut state, TEXT_PIECES)
+        data_source: random_text(mut state, NAME_PIECES)
+        entity_name: random_text(mut state, TEXT_PIECES)
+        schema_name: random_text(mut state, TEXT_PIECES)
+        expression_source: random_text(mut state, NAME_PIECES)
+    }
+    let level = bloodpbi.model.HierarchyLevel {
+        name: random_text(mut state, NAME_PIECES)
+        column: random_text(mut state, NAME_PIECES)
+        ordinal: next_random(mut state, 3)
+    }
+    let hierarchy = bloodpbi.model.Hierarchy {
+        name: random_text(mut state, NAME_PIECES)
+        levels: [level]
+        description: random_text(mut state, TEXT_PIECES)
+        display_folder: random_text(mut state, TEXT_PIECES)
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+        is_hidden: next_random(mut state, 2) == 0
+    }
+    let item = bloodpbi.model.CalculationItem {
+        name: random_text(mut state, NAME_PIECES)
+        expression: random_text(mut state, TEXT_PIECES)
+        format_string_expression: random_text(mut state, TEXT_PIECES)
+        description: random_text(mut state, TEXT_PIECES)
+        ordinal: next_random(mut state, 5).to_i64() - 2
+    }
+    bloodpbi.model.Table {
+        name: "$index${random_text(mut state, NAME_PIECES)}"
+        columns: [column]
+        measures: [measure]
+        partitions: [partition]
+        hierarchies: [hierarchy]
+        calculation_items: [item]
+        description: random_text(mut state, TEXT_PIECES)
+        data_category: random_text(mut state, TEXT_PIECES)
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+        is_hidden: next_random(mut state, 2) == 0
+        is_private: next_random(mut state, 2) == 0
+    }
+}
+
+priv fn random_model(mut state: u64) -> bloodpbi.model.SemanticModel {
+    let relationship = bloodpbi.model.Relationship {
+        name: random_text(mut state, NAME_PIECES)
+        from_table: random_text(mut state, NAME_PIECES)
+        from_column: random_text(mut state, NAME_PIECES)
+        to_table: random_text(mut state, NAME_PIECES)
+        to_column: random_text(mut state, NAME_PIECES)
+        from_cardinality: bloodpbi.model.Cardinality.ALL[next_random(mut state, 3)]
+        to_cardinality: bloodpbi.model.Cardinality.ALL[next_random(mut state, 3)]
+        cross_filter: bloodpbi.model.CrossFilter.ALL[next_random(mut state, 3)]
+        is_active: next_random(mut state, 2) == 0
+        relies_on_referential_integrity: next_random(mut state, 2) == 0
+    }
+    let permission = bloodpbi.model.TablePermission {
+        table: random_text(mut state, NAME_PIECES)
+        filter_expression: random_text(mut state, TEXT_PIECES)
+    }
+    let roles = [bloodpbi.model.Role {
+        name: "$index${random_text(mut state, NAME_PIECES)}"
+        description: random_text(mut state, TEXT_PIECES)
+        model_permission: random_text(mut state, TEXT_PIECES)
+        table_permissions: [permission.clone()]
+        members: [random_text(mut state, NAME_PIECES)]
+    } for index in 0..next_random(mut state, 4)]
+    let expression = bloodpbi.model.SharedExpression {
+        name: random_text(mut state, NAME_PIECES)
+        expression: random_text(mut state, TEXT_PIECES)
+        description: random_text(mut state, TEXT_PIECES)
+        query_group: random_text(mut state, NAME_PIECES)
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+    }
+    bloodpbi.model.SemanticModel {
+        name: random_text(mut state, NAME_PIECES)
+        description: random_text(mut state, TEXT_PIECES)
+        culture: random_text(mut state, TEXT_PIECES)
+        compatibility_level: next_random(mut state, 1700)
+        default_mode: bloodpbi.model.StorageMode.ALL[next_random(mut state, 6)]
+        tables: [random_table(mut state, index) for index in 0..next_random(mut state, 4)]
+        relationships: [relationship]
+        roles
+        expressions: [expression]
+    }
+}
+
+test "generated models round trip" (seed: u64) {
+    let state = seed.wrapping_mul(7919).wrapping_add(17)
+    for _ in 0..200 {
+        let model = random_model(mut state)
+        let files = emit(model)
+        assert parse(files)? == model
+        assert emit(parse(files)?) == files
+    }
+}
+
+test "arbitrary text parses or fails with a typed error" (seed: u64) {
+    let state = seed.wrapping_mul(104_729).wrapping_add(3)
+    let pieces = [
+        "table", "measure", "column", "partition", "source", "model", "ref", "role", " ", "\t", "\n", "\n\t", "\n\t\t",
+        "=", ":", "'", "\"", "```", "//", "///", "x", "hierarchy", "level", "calculationGroup",
+    ]
+    let refused: u64 = 0
+    for _ in 0..500 {
+        let text = ""
+        for _ in 0..40 {
+            text.push(pieces[next_random(mut state, pieces.len())])
+        }
+        if failure_of(text) is .Some(error) {
+            assert error.path.is_empty() || error.line > 0
+            refused += 1
+        }
+    }
+    assert refused > 0
+}
+
+test "missing models are refused" {
+    assert (try parse([])).err() == .Some(Error { kind: .MissingModel })
+    assert failure_of("") == .Some(Error { kind: .MissingModel })
+    assert (try parse([tmdl_file("a.txt", "table T")])).err() == .Some(Error { kind: .MissingModel })
+}
+
+test "malformed syntax is refused at its line" {
+    assert failure_of("table 'Sales\n") == failure_at(.InvalidSyntax, 1)
+    assert failure_of("table Sales Amount\n") == failure_at(.InvalidSyntax, 1)
+    assert failure_of("table\n") == failure_at(.InvalidSyntax, 1)
+    assert failure_of("table T\n\n\t'x'\n") == failure_at(.InvalidSyntax, 3)
+    assert failure_of("table T\n\t/ note\n") == failure_at(.InvalidSyntax, 2)
+    assert failure_of("/// text\n\ntable T\n") == failure_at(.InvalidSyntax, 1)
+    assert failure_of("/// text") == failure_at(.InvalidSyntax, 1)
+    assert failure_of("table T\n\tlineageTag\n") == failure_at(.InvalidSyntax, 2)
+    assert failure_of("table T\n\tcolumn C\n\t\tsortByColumn: 'a'b'\n") == failure_at(.InvalidSyntax, 3)
+    assert failure_of("relationship r\n\tfromColumn: Sales\n") == failure_at(.InvalidSyntax, 2)
+    assert failure_of("ref\n") == failure_at(.InvalidSyntax, 1)
+}
+
+test "malformed indentation is refused at its line" {
+    assert failure_of("\ttable T\n") == failure_at(.InvalidIndent, 1)
+    assert failure_of("table T\n\t\tisHidden\n") == failure_at(.InvalidIndent, 2)
+    assert failure_of("table T\n    isHidden\n      isPrivate\n") == failure_at(.InvalidIndent, 3)
+    assert failure_of("table T\n\tmeasure M = 1\n\t\t\t+ 2\n") == failure_at(.InvalidIndent, 3)
+    assert failure_of("table T\n\t/// a\n/// b\n\tcolumn C\n") == failure_at(.InvalidIndent, 3)
+}
+
+test "malformed values are refused at their line" {
+    assert failure_of("table T\n\tisHidden: maybe\n") == failure_at(.UnknownValue, 2)
+    assert failure_of("table T\n\tcolumn C\n\t\tdataType: text\n") == failure_at(.UnknownValue, 3)
+    assert failure_of("table T\n\tcolumn C\n\t\ttype: other\n") == failure_at(.UnknownValue, 3)
+    assert failure_of("table T\n\tpartition P = other\n") == failure_at(.UnknownValue, 2)
+    assert failure_of("database\n\tcompatibilityLevel: high\n") == failure_at(.UnknownValue, 2)
+    assert failure_of("model M\n\tdefaultMode: none\n") == failure_at(.UnknownValue, 2)
+    assert failure_of("table T\n\thierarchy H\n\t\tlevel L\n") == failure_at(.MissingValue, 3)
+    assert failure_of("relationship r\n\tfromColumn: A.B\n") == failure_at(.MissingValue, 1)
+}
+
+test "open fences and duplicate objects are refused" {
+    assert failure_of("table T\n\tmeasure M = ```\n\t\t\t1\n") == failure_at(.UnterminatedExpression, 2)
+    assert failure_of("annotation A = ```\n") == failure_at(.UnterminatedExpression, 1)
+    assert failure_of("table T\n\tmeasure M = 1\n\tmeasure M = 2\n") == failure_at(.DuplicateObject, 3)
+    assert failure_of("role R\n\nrole R\n") == failure_at(.DuplicateObject, 3)
+}
+
+test "undecodable files are refused by name" {
+    let file = bloodpbi.model.VirtualFile { path: "bad.tmdl", bytes: b"table \xFF" }
+    assert (try parse([file])).err() == .Some(Error { kind: .InvalidText, path: "bad.tmdl" })
+}

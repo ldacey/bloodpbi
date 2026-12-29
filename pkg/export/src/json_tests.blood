@@ -1,0 +1,99 @@
+/// Tests that the JSON encoders write RFC 8259 text that parses back.
+namespace bloodpbi.export
+
+test "text is escaped and parses back unchanged" {
+    let awkward = "quote \" slash \\ tab \t line \n nul \0 bell \u{7} Größe \u{1F600}"
+    let json = new_json()
+    open_json(mut json, '{')
+    put_text(mut json, awkward, awkward)
+    put_texts(mut json, "list", ["a", awkward.clone()])
+    close_json(mut json, '}')
+    let text = finish_json(json)
+    let root = std.json.Cursor.new(text)
+    assert root.field(awkward)?.as_str()? == awkward
+    assert root.field("list")?.index(1)?.as_str()? == awkward
+}
+
+test "numbers that JSON cannot hold become null" {
+    let json = new_json()
+    open_json(mut json, '{')
+    put_real(mut json, "nan", std.f64.from_bits(0x7FF8000000000000))
+    put_real(mut json, "infinite", 1.0 / 0.0)
+    put_real(mut json, "small", 1.5e-7)
+    put_integer(mut json, "least", std.i64.MIN)
+    put_count(mut json, "most", std.u64.MAX)
+    close_json(mut json, '}')
+    assert finish_json(json) == r#"{"nan":null,"infinite":null,"small":1.5e-7,"least":-9223372036854775808,"most":18446744073709551615}"#
+}
+
+test "inspect describes every part of an artifact" {
+    let text = to_inspect_json(full_artifact())
+    let pretty = std.json.format_pretty(text)?
+    assert pretty.len() > text.len()
+
+    let root = std.json.Cursor.new(text)
+    assert root.field("kind")?.as_str()? == "pbix"
+    let model = root.field("semantic_model")?
+    assert model.field("compatibility_level")?.as_u64()? == 1567
+    let sales = model.field("tables")?.index(0)?
+    assert sales.field("columns")?.index(2)?.field("expression")?.as_str()? == "[Amount] * 0.2"
+    assert sales.field("measures")?.index(0)?.field("name")?.as_str()? == "Total \"Net\" Umsätze"
+    assert sales.field("calculation_items")?.index(0)?.field("ordinal")?.as_i64()? == -1
+    assert model.field("roles")?.index(1)?.field("members")?.index(1)?.as_str()? == "b@example.com"
+    let visual = root.field("report")?.field("pages")?.index(0)?.field("visuals")?.index(0)?
+    assert visual.field("x")?.as_f64()? == 10.5
+    assert visual.field("field_refs")?.index(1)?.field("origin")?.as_str()? == "sort"
+    assert !root.field("mashup")?.field("queries")?.index(0)?.field("is_load_enabled")?.as_bool()?
+    assert root.field("storage")?.field("total_bytes")?.as_u64()? == 562
+    assert root.field("files")?.index(0)?.field("byte_count")?.as_u64()? == 3
+    assert root.field("diagnostics")?.index(0)?.field("severity")?.as_str()? == "warning"
+}
+
+test "inspect writes null for a missing part" {
+    assert to_inspect_json(bloodpbi.model.Artifact { kind: .Bim })
+        == r#"{"kind":"bim","name":"","semantic_model":null,"report":null,"mashup":null,"storage":null,"files":[],"diagnostics":[]}"#
+}
+
+test "audit JSON holds the counts and each finding" {
+    let report = bloodpbi.audit.run(full_artifact())
+    let text = to_audit_json(report)
+    let root = std.json.Cursor.new(text)
+    assert root.field("artifact_name")?.as_str()? == "retail.pbix"
+    assert root.field("counts")?.field("columns")?.as_u64()? == 4
+    assert root.field("counts")?.field("errors")?.as_u64()? == report.error_count
+    let first = root.field("findings")?.index(0)?
+    assert first.field("rule_id")?.as_str()? == "broken-visual-ref"
+    assert first.field("object_name")?.as_str()? == "Sales[Gone]"
+    assert first.field("severity")?.as_str()? == "error"
+}
+
+test "JSON Lines hold one parseable object on each line" {
+    let artifact = full_artifact()
+    let report = bloodpbi.audit.run(artifact)
+    let findings = to_audit_jsonl(report)
+    assert findings.ends_with("\n")
+    let finding_lines = findings.lines()
+    assert finding_lines.len() == report.findings.len()
+    for position in 0..finding_lines.len() {
+        let line = std.json.Cursor.new(finding_lines[position])
+        assert line.field("artifact_name")?.as_str()? == "retail.pbix"
+        assert line.field("message")?.as_str()? == report.findings[position].message
+    }
+
+    let expressions = bloodpbi.audit.extract_expressions(artifact)
+    let expression_lines = to_expressions_jsonl(expressions).lines()
+    assert expression_lines.len() == expressions.len()
+    for position in 0..expression_lines.len() {
+        let line = std.json.Cursor.new(expression_lines[position])
+        assert line.field("id")?.as_str()? == expressions[position].id
+        assert line.field("source_lang")?.as_str()? == expressions[position].source_lang
+        assert line.field("mode")?.as_str()? == expressions[position].mode
+        assert line.field("kind")?.as_str()? == expressions[position].kind
+        assert line.field("table")?.as_str()? == expressions[position].table
+        assert line.field("name")?.as_str()? == expressions[position].name
+        assert line.field("path")?.as_str()? == expressions[position].path
+        assert line.field("expression")?.as_str()? == expressions[position].expression
+        assert line.field("text")?.as_str()? == expressions[position].expression
+    }
+    assert to_expressions_jsonl([]) == ""
+}

@@ -1,0 +1,423 @@
+/// Tests for the legacy layout and PBIR readers.
+namespace bloodpbi.pbir
+
+priv fn json_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+/// A JSON string literal that holds a whole document.
+priv fn quoted(json: str) -> str {
+    std.json.encode(json)
+}
+
+priv fn field_ref(
+    kind: bloodpbi.model.FieldRefKind,
+    origin: bloodpbi.model.RefOrigin,
+    table: str,
+    name: str,
+    role: str,
+) -> bloodpbi.model.FieldRef {
+    bloodpbi.model.FieldRef { kind, origin, table: table.clone(), name: name.clone(), role: role.clone() }
+}
+
+priv fn layout_failure(text: str) -> Option<Error> {
+    (try parse_layout(text)).err()
+}
+
+priv const FROM: str = r#"[{"Name":"s","Entity":"Sales","Type":0},{"Name":"d","Entity":"Date","Type":0}]"#
+
+priv const YEAR: str = r#"{"Column":{"Expression":{"SourceRef":{"Source":"d"}},"Property":"Year"}}"#
+
+priv const TOTAL: str = r#"{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Total"}}"#
+
+priv const AMOUNT_SUM: str = r#"{"Aggregation":{"Expression":{"Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Amount"}},"Function":0}}"#
+
+priv const REGION_BY_ENTITY: str = r#"{"Column":{"Expression":{"SourceRef":{"Entity":"Store"}},"Property":"Region"}}"#
+
+/// A select item: an expression with its query name.
+priv fn select_item(expression: str, name: str) -> str {
+    "${expression[..expression.len() - 1]},\"Name\":${quoted(name)}}"
+}
+
+priv fn chart_config() -> str {
+    let config = "{\"name\":\"v1\",\"parentGroupName\":\"g1\",\"singleVisual\":{\"visualType\":\"barChart\","
+    config.push("\"projections\":{\"Category\":[{\"queryRef\":\"Date.Year\",\"active\":true}],")
+    config.push("\"Y\":[{\"queryRef\":\"Sum(Sales.Amount)\"},{\"queryRef\":\"Sales.Total\"}],\"Tooltips\":[{\"queryRef\":\"Sales.Total\"}]},")
+    config.push("\"prototypeQuery\":{\"Version\":2,\"From\":$FROM,\"Select\":[")
+    config.push(select_item(YEAR, "Date.Year"))
+    config.push(",")
+    config.push(select_item(AMOUNT_SUM, "Sum(Sales.Amount)"))
+    config.push(",")
+    config.push(select_item(TOTAL, "Sales.Total"))
+    config.push("],\"Where\":[{\"Condition\":{\"In\":{\"Expressions\":[$YEAR],\"Values\":[[{\"Literal\":{\"Value\":\"2024L\"}}]]}}}],")
+    config.push("\"OrderBy\":[{\"Direction\":2,\"Expression\":$TOTAL}]},")
+    config.push("\"objects\":{\"dataPoint\":[{\"properties\":{\"fill\":{\"expr\":{\"SelectRef\":{\"ExpressionName\":\"Sales.Total\"}}}}}]},")
+    config.push("\"vcObjects\":{\"title\":[{\"properties\":{\"show\":{\"expr\":{\"Literal\":{\"Value\":\"true\"}}},")
+    config.push("\"text\":{\"expr\":{\"Literal\":{\"Value\":\"'It''s sales'\"}}}}}]}}}")
+    config
+}
+
+priv fn sample_layout() -> str {
+    let filter = "[{\"name\":\"f\",\"expression\":$REGION_BY_ENTITY,\"filter\":{\"Version\":2,\"From\":[{\"Name\":\"x\",\"Entity\":\"Store\"}],\"Where\":[{\"Condition\":{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"x\"}},\"Property\":\"City\"}}}]}}]"
+    let bookmarks = "{\"bookmarks\":[{\"explorationState\":{\"filters\":{\"byExpr\":[{\"expression\":$REGION_BY_ENTITY}]}}}]}"
+    let layout = "{\"id\":0,\"publicCustomVisuals\":[\"PBI_CV_1\"],"
+    layout.push("\"resourcePackages\":[{\"resourcePackage\":{\"name\":\"Chiclet\",\"type\":0}},{\"resourcePackage\":{\"name\":\"SharedResources\",\"type\":2}}],")
+    layout.push("\"filters\":${quoted(filter)},\"config\":${quoted(bookmarks)},\"sections\":[")
+    layout.push("{\"name\":\"S2\",\"displayName\":\"Hidden\",\"ordinal\":1,\"config\":${quoted("{\"visibility\":1}")},\"visualContainers\":[]},")
+    layout.push("{\"name\":\"S1\",\"displayName\":\"Overview\",\"ordinal\":0,\"width\":1280,\"height\":720.5,\"filters\":${quoted(filter)},\"visualContainers\":[")
+    layout.push("{\"x\":10,\"y\":20.5,\"width\":300,\"height\":200,\"config\":${quoted(chart_config())},\"filters\":${quoted(filter)}},")
+    let group = "{\"name\":\"g1\",\"layouts\":[{\"id\":0,\"position\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4}}],\"singleVisualGroup\":{\"displayName\":\"Group 1\",\"isHidden\":true}}"
+    layout.push("{\"config\":${quoted(group)}}]}]}")
+    layout
+}
+
+test "reads layout pages in ordinal order" {
+    let report = parse_layout(sample_layout())?
+    assert report.custom_visuals == ["PBI_CV_1", "Chiclet"]
+    assert report.pages.len() == 2
+    assert report.pages[0].id == "S1"
+    assert report.pages[0].display_name == "Overview"
+    assert report.pages[0].width == 1280.0
+    assert report.pages[0].height == 720.5
+    assert !report.pages[0].is_hidden
+    assert report.pages[1].is_hidden
+    assert report.pages[1].ordinal == 1
+}
+
+test "reads layout report and page references" {
+    let report = parse_layout(sample_layout())?
+    assert report.field_refs == [
+        field_ref(.Column, .ReportFilter, "Store", "Region", ""),
+        field_ref(.Column, .ReportFilter, "Store", "City", ""),
+        field_ref(.Column, .Bookmark, "Store", "Region", ""),
+    ]
+    assert report.pages[0].field_refs == [
+        field_ref(.Column, .PageFilter, "Store", "Region", ""),
+        field_ref(.Column, .PageFilter, "Store", "City", ""),
+    ]
+}
+
+test "resolves prototype query aliases for every origin" {
+    let visual = parse_layout(sample_layout())?.pages[0].visuals[0].clone()
+    assert visual.id == "v1"
+    assert visual.visual_type == "barChart"
+    assert visual.title == "It's sales"
+    assert visual.parent_group == "g1"
+    assert visual.x == 10.0
+    assert visual.y == 20.5
+    assert visual.width == 300.0
+    assert visual.height == 200.0
+    assert !visual.is_hidden
+    assert visual.field_refs == [
+        field_ref(.Column, .Projection, "Date", "Year", "Category"),
+        field_ref(.Aggregation, .Projection, "Sales", "Amount", "Y"),
+        field_ref(.Measure, .Projection, "Sales", "Total", "Y"),
+        field_ref(.Measure, .Projection, "Sales", "Total", "Tooltips"),
+        field_ref(.Measure, .Sort, "Sales", "Total", ""),
+        field_ref(.Column, .VisualFilter, "Date", "Year", ""),
+        field_ref(.Measure, .Formatting, "Sales", "Total", ""),
+        field_ref(.Column, .VisualFilter, "Store", "Region", ""),
+        field_ref(.Column, .VisualFilter, "Store", "City", ""),
+    ]
+}
+
+test "reads visual groups with their layout position" {
+    let group = parse_layout(sample_layout())?.pages[0].visuals[1].clone()
+    assert group == bloodpbi.model.Visual {
+        id: "g1"
+        visual_type: "group"
+        title: "Group 1"
+        x: 1.0
+        y: 2.0
+        width: 3.0
+        height: 4.0
+        is_hidden: true
+    }
+}
+
+test "layout bytes decode from UTF-16 and UTF-8" {
+    let expected = parse_layout(sample_layout())?
+    assert parse_layout_bytes(sample_layout())? == expected
+    assert parse_layout_bytes(bloodpbi.model.encode_utf16le(sample_layout()))? == expected
+    assert parse_layout("\u{FEFF}${sample_layout()}")? == expected
+}
+
+/// A layout with one page and one visual with this config and extra container properties.
+priv fn single_visual(config: str, extra: str) -> str {
+    "{\"sections\":[{\"visualContainers\":[{\"config\":${quoted(config)}$extra}]}]}"
+}
+
+test "saved query and data transforms stand in for a prototype query" {
+    let config = "{\"singleVisual\":{\"visualType\":\"card\",\"display\":{\"mode\":\"hidden\"},\"projections\":{\"Values\":[{\"queryRef\":\"Sales.Total\"},{\"queryRef\":\"Date.Year\"},{\"queryRef\":\"Old.Field\"},{\"queryRef\":\"Min(Old.Field)\"}]}}}"
+    let query = "{\"Commands\":[{\"SemanticQueryDataShapeCommand\":{\"Query\":{\"From\":$FROM,\"Select\":[${select_item(TOTAL, "Sales.Total")}],\"OrderBy\":[{\"Expression\":$YEAR}]}}}]}"
+    let transforms = "{\"selects\":[{\"queryName\":\"Date.Year\",\"roles\":{\"Values\":true},\"expr\":{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Date\"}},\"Property\":\"Year\"}}}]}"
+    let extra = ",\"query\":${quoted(query)},\"dataTransforms\":${quoted(transforms)}"
+    let visual = parse_layout(single_visual(config, extra))?.pages[0].visuals[0].clone()
+    assert visual.is_hidden
+    assert visual.id == "0"
+    assert visual.field_refs == [
+        field_ref(.Measure, .Projection, "Sales", "Total", "Values"),
+        field_ref(.Column, .Projection, "Date", "Year", "Values"),
+        field_ref(.Unknown, .Projection, "Old", "Field", "Values"),
+        field_ref(.Unknown, .Projection, "", "Min(Old.Field)", "Values"),
+        field_ref(.Column, .Sort, "Date", "Year", ""),
+    ]
+
+    let bare = single_visual("{\"singleVisual\":{\"visualType\":\"card\"}}", ",\"dataTransforms\":${quoted(transforms)}")
+    assert parse_layout(bare)?.pages[0].visuals[0].field_refs == [
+        field_ref(.Column, .Projection, "Date", "Year", "Values"),
+    ]
+}
+
+test "embedded documents may be plain JSON" {
+    let layout = "{\"filters\":[],\"config\":{},\"sections\":[{\"config\":{\"visibility\":1},\"visualContainers\":[{\"config\":${chart_config()}}]}]}"
+    let report = parse_layout(layout)?
+    assert report.pages[0].is_hidden
+    assert report.pages[0].visuals[0].field_refs.len() == 7
+}
+
+test "hierarchy levels and unprojected selects are references" {
+    let level = "{\"HierarchyLevel\":{\"Expression\":{\"Hierarchy\":{\"Expression\":{\"SourceRef\":{\"Source\":\"d\"}},\"Hierarchy\":\"Calendar\"}},\"Level\":\"Month\"}}"
+    let automatic = "{\"HierarchyLevel\":{\"Expression\":{\"Hierarchy\":{\"Expression\":{\"PropertyVariationSource\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Name\":\"Variation\",\"Property\":\"OrderDate\"}},\"Hierarchy\":\"Date Hierarchy\"}},\"Level\":\"Year\"}}"
+    let lost = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"zz\"}},\"Property\":\"Lost\"}}"
+    let config = "{\"singleVisual\":{\"projections\":{\"Rows\":[{\"queryRef\":\"L\"},{\"queryRef\":\"A\"}]},\"prototypeQuery\":{\"From\":$FROM,\"Select\":[${select_item(level, "L")},${select_item(automatic, "A")},${select_item(lost, "X")}]}}}"
+    assert parse_layout(single_visual(config, ""))?.pages[0].visuals[0].field_refs == [
+        bloodpbi.model.FieldRef {
+            kind: .HierarchyLevel
+            origin: .Projection
+            table: "Date"
+            name: "Month"
+            hierarchy: "Calendar"
+            role: "Rows"
+        },
+        bloodpbi.model.FieldRef {
+            kind: .HierarchyLevel
+            origin: .Projection
+            table: "Sales"
+            name: "Year"
+            hierarchy: "Date Hierarchy"
+            role: "Rows"
+        },
+        field_ref(.Column, .Projection, "Sales", "OrderDate", "Rows"),
+        field_ref(.Unknown, .Projection, "", "Lost", ""),
+    ]
+}
+
+test "subquery aliases resolve inside their own scope" {
+    let inner = "{\"Query\":{\"From\":[{\"Name\":\"s\",\"Entity\":\"Store\"}],\"Select\":[{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"Region\"},\"Name\":\"field\"}]}}"
+    let outer = "[{\"filter\":{\"From\":[{\"Name\":\"subquery\",\"Expression\":{\"Subquery\":$inner},\"Type\":2},{\"Name\":\"s\",\"Entity\":\"Sales\"}],\"Where\":[{\"Condition\":{\"In\":{\"Expressions\":[$TOTAL,{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"subquery\"}},\"Property\":\"field\"}}],\"Table\":{\"SourceRef\":{\"Source\":\"subquery\"}}}}}]}}]"
+    let report = parse_layout("{\"filters\":${quoted(outer)},\"sections\":[]}")?
+    assert report.field_refs == [
+        field_ref(.Column, .ReportFilter, "Store", "Region", ""),
+        field_ref(.Measure, .ReportFilter, "Sales", "Total", ""),
+    ]
+}
+
+test "malformed layouts name the faulty property" {
+    assert layout_failure("{") is .Some(Error { kind: .InvalidJson, .. })
+    assert layout_failure("[]") == .Some(Error { kind: .WrongType })
+    assert layout_failure("{}") == .Some(Error { kind: .MissingValue, path: "sections" })
+    assert layout_failure("{\"sections\":{}}") == .Some(Error { kind: .WrongType, path: "sections" })
+    assert layout_failure("{\"sections\":[1]}") == .Some(Error { kind: .WrongType, path: "sections[0]" })
+    assert layout_failure("{\"sections\":[],\"filters\":\"[\"}")
+        is .Some(Error { kind: .InvalidJson, path: "filters", .. })
+    assert layout_failure("{\"sections\":[],\"filters\":\"{}\"}") == .Some(Error { kind: .WrongType, path: "filters" })
+    assert layout_failure("{\"sections\":[],\"config\":4}") == .Some(Error { kind: .WrongType, path: "config" })
+    assert layout_failure("{\"sections\":[{\"visualContainers\":[{},{\"config\":\"{\\\"name\\\":\"}]}]}")
+        is .Some(Error { kind: .InvalidJson, path: "sections[0].visualContainers[1].config", .. })
+    assert layout_failure("{\"sections\":[{\"visualContainers\":[{\"x\":\"left\"}]}]}")
+        == .Some(Error { kind: .WrongType, path: "sections[0].visualContainers[0].x" })
+    assert (try parse_layout_bytes(b"\xFF\xFE{")).err() == .Some(Error { kind: .InvalidText, at: 3 })
+}
+
+test "null layout properties count as unset" {
+    let report = parse_layout("{\"filters\":null,\"publicCustomVisuals\":null,\"sections\":[{\"name\":null,\"displayName\":null,\"width\":null,\"visualContainers\":[{\"x\":null,\"config\":null}]}]}")?
+    assert report.pages == [bloodpbi.model.ReportPage { id: "0", visuals: [bloodpbi.model.Visual { id: "0" }] }]
+}
+
+test "deeply nested embedded JSON is refused" {
+    let deep = std.text.repeat("[", 5000)
+    assert layout_failure("{\"sections\":[],\"filters\":\"$deep\"}") is .Some(Error { kind: .InvalidJson, .. })
+}
+
+test "references that multiply past the limit are refused" {
+    let entity = std.text.repeat("E", 100_000)
+    let columns = std.text.repeat("{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"e\"}},\"Property\":\"P\"}},", 1000)
+    let query = "{\"From\":[{\"Name\":\"e\",\"Entity\":\"$entity\"}],\"Where\":[${columns}{}]}"
+    assert layout_failure("{\"sections\":[],\"filters\":[{\"filter\":$query}]}") == .Some(Error { kind: .TooManyFields })
+
+    let config = "{\"singleVisual\":{\"prototypeQuery\":$query}}"
+    assert layout_failure(single_visual(config, ""))
+        == .Some(Error { kind: .TooManyFields, path: "sections[0].visualContainers[0]" })
+}
+
+test "odd shapes inside visuals are ignored" {
+    let config = "{\"singleVisual\":{\"projections\":{\"A\":3,\"B\":[1,{\"queryRef\":7}]},\"prototypeQuery\":{\"From\":5,\"Select\":{\"x\":1},\"OrderBy\":\"y\"},\"vcObjects\":{\"title\":\"t\"},\"objects\":[[{\"Column\":1}],{\"Aggregation\":{\"Expression\":null}}]}}"
+    let visual = parse_layout(single_visual(config, ""))?.pages[0].visuals[0].clone()
+    assert visual.field_refs == []
+    assert visual.title == ""
+}
+
+priv const VISUAL_FILE: str = """
+    {
+      "name": "v1",
+      "position": { "x": 5, "y": 6.5, "z": 1, "width": 100, "height": 50, "tabOrder": 0 },
+      "parentGroupName": "g1",
+      "isHidden": true,
+      "visual": {
+        "visualType": "lineChart",
+        "query": {
+          "queryState": {
+            "Category": { "projections": [
+              { "field": { "Column": { "Expression": { "SourceRef": { "Entity": "Date" } }, "Property": "Year" } },
+                "queryRef": "Date.Year", "active": true }
+            ] },
+            "Y": { "projections": [
+              { "field": { "Aggregation": { "Expression": { "Column": { "Expression": { "SourceRef": { "Entity": "Sales" } }, "Property": "Amount" } }, "Function": 0 } },
+                "queryRef": "Sum(Sales.Amount)" },
+              { "queryRef": "Sales.Gone" }
+            ] }
+          },
+          "sortDefinition": { "sort": [
+            { "field": { "Measure": { "Expression": { "SourceRef": { "Entity": "Sales" } }, "Property": "Total" } }, "direction": "Descending" }
+          ], "isDefaultSort": true }
+        },
+        "objects": { "line": [ { "properties": { "color": { "solid": { "color": { "expr": {
+          "Measure": { "Expression": { "SourceRef": { "Entity": "Sales" } }, "Property": "Color" } } } } } },
+          "selector": { "metadata": "Sum(Sales.Amount)" } },
+          { "properties": { "width": { "expr": { "SelectRef": { "ExpressionName": "Sum(Sales.Amount)" } } } } } ] },
+        "visualContainerObjects": { "title": [ { "properties": { "text": { "expr": { "Literal": { "Value": "'Trend'" } } } } } ] }
+      },
+      "filterConfig": { "filters": [
+        { "name": "f", "field": { "Column": { "Expression": { "SourceRef": { "Entity": "Store" } }, "Property": "Region" } },
+          "filter": { "Version": 2, "From": [ { "Name": "s", "Entity": "Store", "Type": 0 } ],
+            "Where": [ { "Condition": { "Not": { "Expression": { "In": { "Expressions": [
+              { "Column": { "Expression": { "SourceRef": { "Source": "s" } }, "Property": "Region" } } ], "Values": [] } } } } } ] } }
+      ] }
+    }
+    """
+
+priv const FIELD_FILTER: str = r#"{"filters":[{"name":"f","field":{"Column":{"Expression":{"SourceRef":{"Entity":"Date"}},"Property":"Month"}}}]}"#
+
+priv fn pbir_files() -> Vec<bloodpbi.model.VirtualFile> {
+    let root = "work/Sales.Report"
+    [
+        json_file("$root/definition/pages/p2/visuals/v1/visual.json", VISUAL_FILE),
+        json_file("$root/definition/pages/p2/visuals/g1/visual.json", "{\"name\":\"g1\",\"visualGroup\":{\"displayName\":\"Top\",\"groupMode\":\"ScaleMode\"}}"),
+        json_file("$root/definition/pages/p2/visuals/v1/mobile.json", "{}"),
+        json_file("$root/definition/pages/p1/page.json", "{\"name\":\"p1\",\"displayName\":\"Details\",\"visibility\":\"HiddenInViewMode\"}"),
+        json_file("$root/definition/pages/p2/page.json", "{\"name\":\"p2\",\"displayName\":\"Overview\",\"width\":1280,\"height\":720,\"filterConfig\":$FIELD_FILTER}"),
+        json_file("$root/definition/pages/p0/page.json", "{\"displayName\":\"Unlisted\"}"),
+        json_file("$root/definition/pages/pages.json", "{\"pageOrder\":[\"p2\",\"p1\"],\"activePageName\":\"p2\"}"),
+        json_file("$root/definition/report.json", "{\"publicCustomVisuals\":[\"CV\"],\"resourcePackages\":[{\"name\":\"Gantt\",\"type\":\"CustomVisual\"},{\"name\":\"SharedResources\",\"type\":\"SharedResources\"}],\"filterConfig\":$FIELD_FILTER}"),
+        json_file("$root/definition/bookmarks/b1.bookmark.json", "{\"explorationState\":{\"filters\":{\"byExpr\":[{\"expression\":$REGION_BY_ENTITY}]}}}"),
+        json_file("$root/definition/bookmarks/bookmarks.json", "{\"items\":[{\"name\":\"b1\"}]}"),
+        json_file("$root\\definition.pbir", "{\"version\":\"4.0\",\"datasetReference\":{\"byPath\":{\"path\":\"../Sales.SemanticModel\"}}}"),
+    ].to_vec()
+}
+
+priv fn replace_file(
+    mut files: Vec<bloodpbi.model.VirtualFile>,
+    suffix: str,
+    text: str,
+) -> Option<Error> {
+    for file in mut files {
+        if file.path.ends_with(suffix) { file.bytes = std.bytes.of_str(text) }
+    }
+    (try parse(files)).err()
+}
+
+test "reads PBIR report properties and page order" {
+    let report = parse(pbir_files())?
+    assert report.name == "Sales"
+    assert report.dataset_path == "../Sales.SemanticModel"
+    assert report.custom_visuals == ["CV", "Gantt"]
+    assert report.field_refs == [
+        field_ref(.Column, .ReportFilter, "Date", "Month", ""),
+        field_ref(.Column, .Bookmark, "Store", "Region", ""),
+    ]
+    assert report.pages.map({ page => page.id.clone() }) == ["p2", "p1", "p0"]
+    assert report.pages[0].ordinal == 0
+    assert report.pages[2].ordinal == 2
+    assert report.pages[0].width == 1280.0
+    assert report.pages[0].display_name == "Overview"
+    assert report.pages[0].field_refs == [field_ref(.Column, .PageFilter, "Date", "Month", "")]
+    assert !report.pages[0].is_hidden
+    assert report.pages[1].is_hidden
+}
+
+test "reads PBIR visuals with every reference origin" {
+    let visuals = parse_pbir(pbir_files())?.pages[0].visuals.clone()
+    assert visuals.len() == 2
+    assert visuals[0] == bloodpbi.model.Visual { id: "g1", visual_type: "group", title: "Top" }
+    assert visuals[1] == bloodpbi.model.Visual {
+        id: "v1"
+        visual_type: "lineChart"
+        title: "Trend"
+        parent_group: "g1"
+        x: 5.0
+        y: 6.5
+        width: 100.0
+        height: 50.0
+        is_hidden: true
+        field_refs: [
+            field_ref(.Column, .Projection, "Date", "Year", "Category"),
+            field_ref(.Aggregation, .Projection, "Sales", "Amount", "Y"),
+            field_ref(.Unknown, .Projection, "Sales", "Gone", "Y"),
+            field_ref(.Measure, .Sort, "Sales", "Total", ""),
+            field_ref(.Measure, .Formatting, "Sales", "Color", ""),
+            field_ref(.Aggregation, .Formatting, "Sales", "Amount", ""),
+            field_ref(.Column, .VisualFilter, "Store", "Region", ""),
+        ]
+    }
+}
+
+test "file order does not change a PBIR report" {
+    let files = pbir_files()
+    let expected = parse(files)?
+    files.reverse()
+    assert parse(files)? == expected
+}
+
+test "legacy report projects and extracted layouts use the layout reader" {
+    let project = [
+        json_file("Old.Report/report.json", sample_layout()),
+        json_file("Old.Report/definition.pbir", "{\"datasetReference\":{\"byPath\":{\"path\":\"../Old.Dataset\"},\"byConnection\":null}}"),
+        json_file("Old.Report/.platform", "{\"metadata\":{\"type\":\"Report\",\"displayName\":\"Old report\"}}"),
+    ]
+    let report = parse(project)?
+    assert report.name == "Old report"
+    assert report.dataset_path == "../Old.Dataset"
+    assert report.pages == parse_layout(sample_layout())?.pages
+
+    let extracted = bloodpbi.model.VirtualFile {
+        path: "Report/Layout"
+        bytes: bloodpbi.model.encode_utf16le(sample_layout())
+    }
+    assert parse([extracted])? == parse_layout(sample_layout())?
+
+    let flat = [json_file("report.json", "{\"sections\":[]}"), json_file("definition.pbir", "{\"datasetReference\":{\"byPath\":{\"path\":\"m\"}}}")]
+    assert parse(flat)?.dataset_path == "m"
+}
+
+test "malformed PBIR folders name the file and property" {
+    assert (try parse([])).err() == .Some(Error { kind: .MissingPart, path: "definition/report.json" })
+    assert (try parse_pbir([json_file("report.json", "{}")])).err()
+        == .Some(Error { kind: .MissingPart, path: "definition/report.json" })
+    let root = "work/Sales.Report/definition"
+    assert replace_file(mut pbir_files(), "p2/page.json", "{\"width\":\"wide\"}")
+        == .Some(Error { kind: .WrongType, path: "$root/pages/p2/page.json#width" })
+    assert replace_file(mut pbir_files(), "v1/visual.json", "{\"visual\":")
+        is .Some(Error { kind: .InvalidJson, .. })
+    assert replace_file(mut pbir_files(), "v1/visual.json", "[]")
+        == .Some(Error { kind: .WrongType, path: "$root/pages/p2/visuals/v1/visual.json#" })
+    assert replace_file(mut pbir_files(), "v1/visual.json", "{\"filterConfig\":{\"filters\":{}}}")
+        == .Some(Error { kind: .WrongType, path: "$root/pages/p2/visuals/v1/visual.json#filterConfig.filters" })
+    assert replace_file(mut pbir_files(), "pages.json", "{\"pageOrder\":[1]}")
+        == .Some(Error { kind: .WrongType, path: "$root/pages/pages.json#pageOrder" })
+
+    let orphans = pbir_files().filter { file => !file.path.ends_with("p2/page.json") }
+    assert (try parse(orphans)).err() == .Some(Error { kind: .MissingPart, path: "$root/pages/p2/page.json" })
+    let legacy = [json_file("X.Report/report.json", "{\"sections\":1}")]
+    assert (try parse(legacy)).err() == .Some(Error { kind: .WrongType, path: "X.Report/report.json#sections" })
+}

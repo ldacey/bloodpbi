@@ -1,0 +1,400 @@
+/// Tests for the stream index and the cursor.
+namespace bloodpbi.xpress9
+
+const WINDOW_BYTES: u64 = 65_536
+const NOTHING: ByteRange = ByteRange { offset: 0, size: 0 }
+
+/// Opens a cursor on a stream in memory.
+priv fn open_cursor(bytes: [u8], cap: u64) -> StreamCursor fails { Error } {
+    StreamCursor.new(StreamIndex.open(bytes, cap)?)
+}
+
+/// Reads ranges one after the other with one cursor.
+priv fn read_all(bytes: [u8], ranges: [ByteRange], cap: u64) -> Vec<Vec<u8>> fails { Error } {
+    let cursor = open_cursor(bytes, cap)?
+    [cursor.read(bytes, range)? for range in ranges]
+}
+
+/// Checks a whole stream and returns one range.
+priv fn check_all(bytes: [u8], range: ByteRange, cap: u64) -> Vec<u8> fails { Error } {
+    let cursor = open_cursor(bytes, cap)?
+    cursor.check_at(range, { at, count => bytes[at..at + count].to_vec() })?
+}
+
+priv fn check_failure(bytes: [u8], cap: u64) -> Option<Error> {
+    (try check_all(bytes, NOTHING, cap)).err()
+}
+
+/// A small generator of test numbers.
+priv fn next_number(mut state: u64, limit: u64) -> u64 {
+    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (state >> 33) % limit
+}
+
+priv fn fixture_kind(kind: StreamKind) -> bloodpbi.testfixtures.StreamKind {
+    if kind is .SingleThreaded { .SingleThreaded } else { .MultiThreaded }
+}
+
+/// Adds about this many bytes of literals and matches, many of them as far back as the window allows.
+priv fn push_random_tokens(mut block: bloodpbi.testfixtures.BlockBuilder, session_bytes: u64, count: u64, mut state: u64) {
+    while block.original_bytes < count {
+        let reach = std.num.min(session_bytes + block.original_bytes, WINDOW_BYTES)
+        let choice = next_number(mut state, 8)
+        if reach == 0 || choice < 3 {
+            bloodpbi.testfixtures.push_literal(mut block, next_number(mut state, 256).to_u8())
+        } else {
+            let distance = if choice < 6 { reach - next_number(mut state, std.num.min(reach, 4)) } else { 1 + next_number(mut state, reach) }
+            let length = if choice == 7 { 3 + next_number(mut state, 40_000) } else { 3 + next_number(mut state, 300) }
+            bloodpbi.testfixtures.push_match(mut block, distance, length)
+        }
+    }
+}
+
+/// Builds a stream whose sessions are several windows long.
+priv fn random_stream(kind: StreamKind, mut state: u64) -> Vec<u8> {
+    let session_count: u64 = if kind is .SingleThreaded { 1 } else { 3 }
+    let sessions: Vec<Vec<bloodpbi.testfixtures.BlockBuilder>> = []
+    for _ in 0..session_count {
+        let session: Vec<bloodpbi.testfixtures.BlockBuilder> = []
+        let session_bytes: u64 = 0
+        for _ in 0..4 {
+            let block = bloodpbi.testfixtures.new_block()
+            push_random_tokens(mut block, session_bytes, 1 + next_number(mut state, 150_000), mut state)
+            session_bytes += block.original_bytes
+            session.push(block)
+        }
+        sessions.push(session)
+    }
+    bloodpbi.testfixtures.build_stream(sessions, fixture_kind(kind))
+}
+
+/// Sorted ranges that share no byte. Some of them are empty.
+priv fn random_ranges(output_bytes: u64, mut state: u64) -> Vec<ByteRange> {
+    let ranges: Vec<ByteRange> = []
+    let at = next_number(mut state, output_bytes / 4 + 1)
+    while at < output_bytes {
+        let size = next_number(mut state, std.num.min(output_bytes - at, 90_000) + 1)
+        ranges.push(ByteRange { offset: at, size })
+        at += size + next_number(mut state, 3) * next_number(mut state, output_bytes / 5 + 1)
+        if ranges.len() == 40 { break }
+    }
+    ranges
+}
+
+test "ranges equal the slices of the whole output" (seed: u64) {
+    let state = seed + 1
+    for kind in [StreamKind.SingleThreaded, StreamKind.MultiThreaded] {
+        let stream = random_stream(kind, mut state)
+        let output = decompress_stream(stream, 10_000_000)?
+        let index = StreamIndex.open(stream, 10_000_000)?
+        assert index.output_bytes == output.len() && index.stream_bytes == stream.len()
+        assert index.kind == kind
+
+        let cursor = StreamCursor.new(move index)
+        for _ in 0..4 {
+            for range in random_ranges(output.len(), mut state) {
+                assert cursor.read(stream, range)? == output[range.offset..range.offset + range.size]
+            }
+            let range = random_range(output.len(), mut state)
+            assert check_all(stream, range, 10_000_000)? == output[range.offset..range.offset + range.size]
+        }
+    }
+}
+
+priv fn random_range(output_bytes: u64, mut state: u64) -> ByteRange {
+    let offset = next_number(mut state, output_bytes + 1)
+    ByteRange { offset, size: next_number(mut state, std.num.min(output_bytes - offset, 100_000) + 1) }
+}
+
+test "ranges in any order equal the slices of the whole output" (seed: u64) {
+    let state = seed + 7
+    for kind in [StreamKind.SingleThreaded, StreamKind.MultiThreaded] {
+        let stream = random_stream(kind, mut state)
+        let output = decompress_stream(stream, 10_000_000)?
+        let cursor = open_cursor(stream, 10_000_000)?
+        for _ in 0..25 {
+            let range = random_range(output.len(), mut state)
+            assert cursor.read(stream, range)? == output[range.offset..range.offset + range.size]
+        }
+        assert cursor.read(stream, ByteRange { offset: 0, size: output.len() })? == output
+    }
+}
+
+test "the index adds up to the stream" (seed: u64) {
+    let state = seed + 31
+    for kind in [StreamKind.SingleThreaded, StreamKind.MultiThreaded] {
+        let stream = random_stream(kind, mut state)
+        let index = StreamIndex.open(stream, 10_000_000)?
+        let output_offset: u64 = 0
+        let at = BANNER_BYTES + (if kind is .MultiThreaded { THREAD_HEADER_BYTES } else { 0 })
+        for chunk in index.chunks {
+            assert chunk.at == at && chunk.output_offset == output_offset
+            at += CHUNK_HEADER_BYTES + chunk.encoded_bytes.to_u64()
+            output_offset += chunk.original_bytes.to_u64()
+        }
+        assert at == stream.len() && output_offset == index.output_bytes
+
+        for position in 0..index.sessions.len() {
+            let session = index.sessions[position]
+            assert index.chunks[session.first_chunk].output_offset == session.output.offset
+            assert index.find_session(session.output.offset) == .Some(position)
+            assert index.find_session(session.output.offset + session.output.size - 1) == .Some(position)
+        }
+        assert index.find_session(index.output_bytes) is .None
+    }
+}
+
+/// The reads a source answered.
+@derive(Copy)
+priv struct ReadLog {
+    count: u64 = 0
+    bytes: u64 = 0
+    lowest: u64 = std.u64.MAX
+}
+
+priv fn ReadLog.add(mut log: ReadLog, at: u64, count: u64) {
+    log.count += 1
+    log.bytes += count
+    log.lowest = std.num.min(log.lowest, at)
+}
+
+test "the index reads only the banner and the chunk headers" {
+    let zeros: Vec<u8> = Vec.filled(100_000, 0)
+    let stream = bloodpbi.testfixtures.build_literal_stream(zeros, 10_000, .MultiThreaded)
+    let log = ReadLog {}
+    let index = StreamIndex.open_at(stream.len(), 1_000_000, { at, count =>
+        log.add(at, count)
+        stream[at..at + count].to_vec()
+    })?
+    assert index == StreamIndex.open(stream, 1_000_000)?
+    assert index.chunks.len() == 10
+    assert log.bytes == BANNER_BYTES + THREAD_HEADER_BYTES + 10 * CHUNK_HEADER_BYTES
+}
+
+/// A stream of sessions that each take several reads of the source.
+priv fn wide_stream(session_count: u64, kind: StreamKind) -> Vec<u8> {
+    let sessions: Vec<Vec<bloodpbi.testfixtures.BlockBuilder>> = []
+    for session in 0..session_count {
+        let block = bloodpbi.testfixtures.new_block()
+        for index in 0..1_500_000 {
+            bloodpbi.testfixtures.push_literal(mut block, (index * 31 + session).to_u8())
+        }
+        sessions.push([block].to_vec())
+    }
+    bloodpbi.testfixtures.build_stream(sessions, fixture_kind(kind))
+}
+
+test "ascending ranges read a session once and an earlier one reads it again" {
+    let stream = wide_stream(1, .SingleThreaded)
+    let output = decompress_stream(stream, 10_000_000)?
+    let cursor = open_cursor(stream, 10_000_000)?
+    let log = ReadLog {}
+    let offset: u64 = 0
+    while offset < output.len() {
+        let range = ByteRange { offset, size: std.num.min(output.len() - offset, 70_001) }
+        let part = cursor.read_at(range, { at, count => log.add(at, count); stream[at..at + count].to_vec() })?
+        assert part == output[offset..offset + range.size]
+        offset += range.size
+    }
+    assert log.bytes == stream.len() - BANNER_BYTES - CHUNK_HEADER_BYTES
+
+    let near = ByteRange { offset: output.len() - 60_000, size: 60_000 }
+    let quiet = ReadLog {}
+    assert cursor.read_at(near, { at, count => quiet.add(at, count); stream[at..at + count].to_vec() })? == output[near.offset..]
+    assert quiet.count == 0
+
+    let far = ByteRange { offset: 5, size: 10 }
+    let again = ReadLog {}
+    assert cursor.read_at(far, { at, count => again.add(at, count); stream[at..at + count].to_vec() })? == output[5..15]
+    assert again.lowest == BANNER_BYTES + CHUNK_HEADER_BYTES
+    assert again.bytes <= INPUT_BYTES
+}
+
+test "a seek into another thread reads nothing before it" {
+    let stream = wide_stream(3, .MultiThreaded)
+    let output = decompress_stream(stream, 10_000_000)?
+    let cursor = open_cursor(stream, 10_000_000)?
+    for session in [2u64, 0, 1, 2] {
+        let span = cursor.index.sessions[session]
+        let range = ByteRange { offset: span.output.offset + 100, size: 50 }
+        let log = ReadLog {}
+        let part = cursor.read_at(range, { at, count => log.add(at, count); stream[at..at + count].to_vec() })?
+        assert part == output[range.offset..range.offset + 50]
+        assert log.lowest == cursor.index.chunks[span.first_chunk].at + CHUNK_HEADER_BYTES
+        assert log.bytes <= INPUT_BYTES
+    }
+    let across = ByteRange { offset: 1_499_990, size: 1_500_020 }
+    assert cursor.read(stream, across)? == output[across.offset..across.offset + across.size]
+}
+
+test "a failed read leaves a cursor that can read again" {
+    let stream = wide_stream(1, .SingleThreaded)
+    let output = decompress_stream(stream, 10_000_000)?
+    let cursor = open_cursor(stream, 10_000_000)?
+    assert cursor.read(stream, ByteRange { offset: 0, size: 100_000 })? == output[..100_000]
+
+    let range = ByteRange { offset: 100_000, size: 1_400_000 }
+    let is_refused = try {
+        cursor.read_at(range, { at, count => if at > 0 { fail NotFound {} } else { Vec.filled(count, 0) } })?
+        false
+    } catch {
+        NotFound {} => true
+        Error { .. } => false
+    }
+    assert is_refused
+    assert cursor.read(stream, range)? == output[100_000..]
+
+    let short = (try cursor.read_at(ByteRange { offset: 0, size: 1 }, { _, _ => Vec.new<u8>() })).err()
+    assert short == .Some(Error { kind: .Truncated, at: BANNER_BYTES + CHUNK_HEADER_BYTES })
+    assert cursor.read(stream, ByteRange { offset: 0, size: 9 })? == output[..9]
+}
+
+test "blocks of Microsoft's encoder give the same ranges" {
+    let single = banner("This backup was created using XPress9 compression.")
+    push_chunk(mut single, rows(0, 30).len(), unhex(SESSION_BLOCK_ONE)?)
+    push_chunk(mut single, rows(20, 30).len(), unhex(SESSION_BLOCK_TWO)?)
+    push_chunk(mut single, rows(0, 40).len(), unhex(SESSION_BLOCK_THREE)?)
+    let want = "${rows(0, 30)}${rows(20, 30)}${rows(0, 40)}"
+    let ranges = [ByteRange { offset: 0, size: 1 }, ByteRange { offset: 400, size: 200 }, ByteRange { offset: want.len() - 9, size: 9 }]
+    let parts = read_all(single, ranges, want.len())?
+    assert [part.to_str()? for part in parts] == [want[..1].clone(), want[400..600].clone(), want[want.len() - 9..].clone()]
+    assert check_all(single, ByteRange { offset: 0, size: want.len() }, want.len())?.to_str()? == want
+}
+
+test "a damaged stream fails with the error of the whole decoder" (seed: u64) {
+    let state = seed + 99
+    for kind in [StreamKind.SingleThreaded, StreamKind.MultiThreaded] {
+        let stream = random_stream(kind, mut state)
+        for step in 0..12 {
+            let damaged = stream.clone()
+            let at = if step < 6 { next_number(mut state, std.num.min(damaged.len(), 400)) } else { next_number(mut state, damaged.len()) }
+            damaged[at] ^= (1 + next_number(mut state, 255)).to_u8()
+            let whole = try decompress_stream(damaged, 4_000_000)
+            if whole is .Ok(output) { assert StreamIndex.open(damaged, 4_000_000)?.output_bytes == output.len() }
+            let checked = check_failure(damaged, 4_000_000)
+            if (try StreamIndex.open(damaged, 4_000_000)).is_ok() {
+                assert checked == whole.err()
+            } else {
+                assert checked.is_some() && whole.is_err()
+            }
+            let _ = try read_all(damaged, [ByteRange { offset: 70_000, size: 90_000 }], 4_000_000)
+        }
+
+        let length = next_number(mut state, stream.len())
+        assert check_failure(stream[..length], 4_000_000) == stream_failure_of(stream[..length], 4_000_000)
+        let output_bytes = StreamIndex.open(stream, 10_000_000)?.output_bytes
+        assert check_failure(stream, output_bytes) is .None
+        assert check_failure(stream, output_bytes - 1) == stream_failure_of(stream, output_bytes - 1)
+    }
+}
+
+test "a match cannot reach behind the window after bytes were dropped" {
+    for excess in 0..2 {
+        let first = bloodpbi.testfixtures.new_block()
+        bloodpbi.testfixtures.push_literal(mut first, 7)
+        bloodpbi.testfixtures.push_match(mut first, 1, 5 * WINDOW_BYTES)
+        let second = bloodpbi.testfixtures.new_block()
+        bloodpbi.testfixtures.push_match(mut second, WINDOW_BYTES + excess, 3)
+        let stream = bloodpbi.testfixtures.build_stream([[first, second].to_vec()], .SingleThreaded)
+        let failure = check_failure(stream, 1_000_000)
+        assert failure == stream_failure_of(stream, 1_000_000)
+        assert failure.is_some() == (excess == 1)
+    }
+}
+
+/// A block that repeats one byte.
+priv fn run_block(value: u8, match_count: u64) -> bloodpbi.testfixtures.BlockBuilder {
+    let block = bloodpbi.testfixtures.new_block()
+    bloodpbi.testfixtures.push_literal(mut block, value)
+    for _ in 0..match_count {
+        bloodpbi.testfixtures.push_match(mut block, 1, 8_000_000)
+    }
+    block
+}
+
+test "the window stays small while one block is far larger" {
+    let stream = bloodpbi.testfixtures.build_stream([[run_block(1, 1), run_block(2, 1)].to_vec()], .SingleThreaded)
+    let output_bytes: u64 = 16_000_002
+    let cursor = open_cursor(stream, output_bytes)?
+    assert cursor.read(stream, ByteRange { offset: 7_999_999, size: 4 })? == [1u8, 1, 2, 2]
+    assert cursor.read(stream, ByteRange { offset: output_bytes - 2, size: 2 })? == [2u8, 2]
+    assert cursor.output_end == output_bytes
+    assert cursor.window.cap() <= 4 * WINDOW_BYTES
+}
+
+test "offsets pass four gibibytes" {
+    let sessions = [[run_block(1, 375)].to_vec(), [run_block(2, 375)].to_vec(), [run_block(3, 1)].to_vec()]
+    let stream = bloodpbi.testfixtures.build_stream(sessions, .MultiThreaded)
+    let output_bytes: u64 = 6_008_000_003
+    let cursor = open_cursor(stream, output_bytes)?
+    assert cursor.index.output_bytes == output_bytes
+    assert (try StreamIndex.open(stream, output_bytes - 1)).err() is .Some(Error { kind: .OutputTooLarge, .. })
+    assert cursor.read(stream, ByteRange { offset: 6_000_000_002, size: 3 })? == [3u8, 3, 3]
+    assert cursor.read(stream, ByteRange { offset: 0, size: 3 })? == [1u8, 1, 1]
+}
+
+/// The two sizes in front of a chunk.
+priv fn chunk_header(original_bytes: u64, encoded_bytes: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(original_bytes.to_u32())
+    bytes.push_u32_le(encoded_bytes.to_u32())
+    bytes
+}
+
+test "input offsets pass four gibibytes" {
+    let head = banner("This backup was created using XPress9 compression.")
+    head.resize_u8(BANNER_BYTES + THREAD_HEADER_BYTES, 0)
+    let far: u64 = 4_294_967_295
+    let index = StreamIndex.open_at(BANNER_BYTES + CHUNK_HEADER_BYTES + far + CHUNK_HEADER_BYTES + 100, 10, { at, count =>
+        if at == 0 { head[..count].to_vec() } else if at == BANNER_BYTES { chunk_header(0, far) } else { chunk_header(1, 100) }
+    })?
+    assert index.chunks[1].at == BANNER_BYTES + CHUNK_HEADER_BYTES + far
+    assert index.sessions[0].chunk_count == 2
+}
+
+test "ranges have to lie inside the output" {
+    let stream = bloodpbi.testfixtures.build_literal_stream(b"abcdefghij", 4, .SingleThreaded)
+    let whole = ByteRange { offset: 0, size: 10 }
+    let end = ByteRange { offset: 10, size: 0 }
+    assert read_all(stream, [NOTHING, whole, end, end], 10)? == [Vec.new<u8>(), b"abcdefghij".to_vec(), Vec.new<u8>(), Vec.new<u8>()]
+
+    for range in [
+        ByteRange { offset: 8, size: 3 },
+        ByteRange { offset: 11, size: 0 },
+        ByteRange { offset: 1, size: std.u64.MAX },
+        ByteRange { offset: std.u64.MAX, size: 1 },
+    ] {
+        assert (try read_all(stream, [range], 10)).err() == .Some(Error { kind: .BadRange, at: range.offset })
+        assert (try check_all(stream, range, 10)).err() == .Some(Error { kind: .BadRange, at: range.offset })
+    }
+    assert (try StreamIndex.open(b"", 10)).err() == .Some(Error { kind: .UnknownBanner, at: 0 })
+}
+
+test "an empty stream holds only empty ranges" {
+    for kind in [bloodpbi.testfixtures.StreamKind.SingleThreaded, .MultiThreaded] {
+        let stream = bloodpbi.testfixtures.build_literal_stream(b"", 4, kind)
+        assert StreamIndex.open(stream, 0)?.output_bytes == 0
+        assert read_all(stream, [NOTHING], 0)? == [Vec.new<u8>()]
+        assert (try read_all(stream, [ByteRange { offset: 0, size: 1 }], 0)).err() == .Some(Error { kind: .BadRange, at: 0 })
+    }
+}
+
+test "a partial read skips the threads it does not need" {
+    let stream = bloodpbi.testfixtures.build_literal_stream(b"aaaabbbbccccdddd", 4, .MultiThreaded)
+    let block_bytes = (stream.len() - BANNER_BYTES - THREAD_HEADER_BYTES) / 4
+    let range = ByteRange { offset: 9, size: 2 }
+    for thread in [0u64, 1, 3] {
+        let damaged = stream.clone()
+        damaged[BANNER_BYTES + THREAD_HEADER_BYTES + thread * block_bytes + CHUNK_HEADER_BYTES] ^= 1
+        assert read_all(damaged, [range], 100)? == [b"cc".to_vec()]
+        assert check_failure(damaged, 100) == stream_failure_of(damaged, 100)
+        assert check_failure(damaged, 100) is .Some(Error { kind: .BadMagic, .. })
+    }
+}
+
+test "an index holds a bounded number of chunks" {
+    let stream = banner("This backup was created using XPress9 compression.")
+    stream.resize_u8(BANNER_BYTES + (MAX_INDEXED_CHUNKS + 1) * CHUNK_HEADER_BYTES, 0)
+    assert StreamIndex.open(stream[..stream.len() - CHUNK_HEADER_BYTES], 0)?.chunks.len() == MAX_INDEXED_CHUNKS
+    assert (try StreamIndex.open(stream, 0)).err() == .Some(Error { kind: .TooManyChunks, at: stream.len() - CHUNK_HEADER_BYTES })
+}

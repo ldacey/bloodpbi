@@ -1,0 +1,54 @@
+/// The normalized artifact every decoder produces, with its diagnostics and Power Query package.
+namespace bloodpbi.model
+
+/// One finding. The path names the file, part or object it is about.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: str
+    pub message: str
+    pub path: str = ""
+}
+
+/// One Power Query query from a DataMashup package.
+@derive(Eq, Show)
+pub struct MashupQuery {
+    pub name: str
+    pub expression: str = ""
+    pub description: str = ""
+    pub query_group: str = ""
+    pub result_type: str = ""
+    pub is_load_enabled: bool = true
+}
+
+/// One decoded DataMashup package. The section document is the text of Formulas/Section1.m.
+@derive(Eq, Show)
+pub struct MashupPackage {
+    pub version: u32 = 0
+    pub section_document: str = ""
+    pub metadata_xml: str = ""
+    pub permissions_xml: str = ""
+    pub queries: Vec<MashupQuery> = []
+    pub can_evaluate_future_packages: bool = false
+    pub is_firewall_enabled: bool = true
+}
+
+/// One file held in memory. The path uses forward slashes.
+@derive(Eq, Show)
+pub struct VirtualFile {
+    pub path: str
+    pub bytes: Vec<u8> = []
+}
+
+/// One decoded Power BI artifact. A part the source does not hold is None.
+@derive(Eq, Show)
+pub struct Artifact {
+    pub kind: ArtifactKind
+    pub name: str = ""
+    pub semantic_model: Option<SemanticModel> = .None
+    pub report: Option<Report> = .None
+    pub mashup: Option<MashupPackage> = .None
+    pub storage: Option<StorageSummary> = .None
+    pub files: Vec<VirtualFile> = []
+    pub diagnostics: Vec<Diagnostic> = []
+}
