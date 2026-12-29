@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import cabi_harness
+import conftest
 import fixture_builders
 import pytest
 from cabi_harness import (
@@ -901,3 +902,18 @@ def test_model_session_streams_multiple_tables_and_resizes_buffers(
         assert small_session.tables() == [ROWS_TABLE_NAME, EMPTY_TABLE_NAME]
         assert small_session.read_table(ROWS_TABLE_NAME, stream_format="ipc", batch_rows=7) == expected_rows
         assert small_session.read_table(EMPTY_TABLE_NAME, stream_format="parquet", batch_rows=7) == expected_empty
+
+
+def test_a_missing_binary_fails_only_on_a_ci_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test without its binary is skipped on a developer machine and fails in CI.
+
+    Args:
+        monkeypatch: The pytest patcher of environment variables.
+    """
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="not built"):
+        conftest.report_missing_binary("not built")
+
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(pytest.fail.Exception, match="not built"):
+        conftest.report_missing_binary("not built")

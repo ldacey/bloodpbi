@@ -433,3 +433,39 @@ test "readers refuse an offset that would overflow" {
     assert (try read_u16_le(bytes, std.u64.MAX)).err() == .Some(DecodeError { kind: .Truncated, at: std.u64.MAX })
     assert (try read_u64_le(bytes, std.u64.MAX - 7)).err() == .Some(DecodeError { kind: .Truncated, at: std.u64.MAX - 7 })
 }
+
+test "file stems escape Windows reserved device names" {
+    assert file_stem("CON") == "%43ON"
+    assert file_stem("prn") == "%70rn"
+    assert file_stem("Aux") == "%41ux"
+    assert file_stem("nul") == "%6Eul"
+    assert file_stem("COM0") == "%43OM0"
+    assert file_stem("COM1") == "%43OM1"
+    assert file_stem("com9") == "%63om9"
+    assert file_stem("LPT0") == "%4CPT0"
+    assert file_stem("LPT9") == "%4CPT9"
+    assert file_stem("lpt4") == "%6Cpt4"
+}
+
+test "file stems escape dotted and superscript Windows reserved device names" {
+    assert file_stem("aux.v1") == "%61ux.v1"
+    assert file_stem("CON.parquet") == "%43ON.parquet"
+    assert file_stem("NUL.backup.ipc") == "%4EUL.backup.ipc"
+    assert file_stem("COM1.tmdl") == "%43OM1.tmdl"
+    assert file_stem("COM\u{00B9}") == "%43OM\u{00B9}"
+    assert file_stem("com\u{00B2}") == "%63om\u{00B2}"
+    assert file_stem("COM\u{00B3}.v2") == "%43OM\u{00B3}.v2"
+    assert file_stem("LPT\u{00B9}") == "%4CPT\u{00B9}"
+    assert file_stem("lpt\u{00B2}.parquet") == "%6Cpt\u{00B2}.parquet"
+    assert file_stem("LPT\u{00B3}") == "%4CPT\u{00B3}"
+}
+
+test "file stems leave non-reserved prefixes and multi-byte names unchanged" {
+    for name in ["Console", "NullValues", "Company", "Auxiliary", "COM10", "LPT12", "Printer", "😀", "Sales.v1"] {
+        assert file_stem(name) == name
+    }
+    let pool = StemPool.new()
+    assert pool.unique_stem("CON") == "%43ON"
+    assert pool.unique_stem("CON") == "%43ON-2"
+    assert pool.unique_stem("con") == "%63on"
+}

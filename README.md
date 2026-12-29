@@ -1,6 +1,6 @@
 # bloodpbi
 
-`bloodpbi` reads Power BI files, project folders, and Dataflows on Linux and macOS without Windows or Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, and SQL formulas, convert models to TMDL, and diff two versions of a report.
+`bloodpbi` reads Power BI files, project folders, and Dataflows on Linux, macOS, and Windows without Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, and SQL formulas, convert models to TMDL, and diff two versions of a report.
 
 ## Install
 
@@ -11,8 +11,9 @@ Download a prebuilt archive from [GitHub Releases](https://github.com/ldacey/blo
 | Linux x86_64 | `bloodpbi-linux-x86_64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-linux-x86_64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
 | Linux arm64 | `bloodpbi-linux-arm64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-linux-arm64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
 | macOS Apple Silicon | `bloodpbi-macos-arm64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-macos-arm64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
+| Windows x86_64 | `bloodpbi-windows-x86_64.zip` | `Invoke-WebRequest https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-windows-x86_64.zip -OutFile $env:TEMP\bloodpbi.zip; Expand-Archive $env:TEMP\bloodpbi.zip "$env:LOCALAPPDATA\Programs\bloodpbi" -Force` |
 
-Make sure `~/.local/bin` exists and is on `PATH` (`mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"`), or [build from source](#build-from-source) with `just install`.
+On Linux and macOS, make sure `~/.local/bin` exists and is on `PATH` (`mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"`). On Windows, add `$env:LOCALAPPDATA\Programs\bloodpbi` to user `PATH`. You can also [build from source](#build-from-source) with `just install`.
 
 ## CLI Usage
 
@@ -117,7 +118,7 @@ just install
 just check
 ```
 
-`just install` builds release targets and copies `bloodpbi` into `~/.local/bin` (override with `PREFIX=/custom/dir just install`). Each release archive and `just release` build also produces `libbloodpbi.so` (or `.dylib`), `bloodpbi.h`, and `bloodpbi.wasm` for embedding in C, Rust, Node.js, or browsers (see [docs/cabi-and-wasm.md](docs/cabi-and-wasm.md)).
+`just install` builds release targets and copies `bloodpbi` into `~/.local/bin` (override with `PREFIX=/custom/dir just install`). Each release archive and `just release` build also produces `libbloodpbi.so` (`libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows), `bloodpbi.h`, and `bloodpbi.wasm` for embedding in C, Rust, Node.js, or browsers (see [docs/cabi-and-wasm.md](docs/cabi-and-wasm.md)).
 
 ## Documentation
 

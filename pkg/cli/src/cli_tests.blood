@@ -11,7 +11,7 @@ priv const SALES_DATAFLOW: str = r#"{"name":"RetailFlow","version":"1.0","cultur
 priv const LAYOUT: str = r#"{"sections":[{"name":"p1","displayName":"Overview"}]}"#
 
 priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.make_dir_all(host_parent_or(std.path.host_flavor(), path, "/"))?
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
@@ -147,7 +147,7 @@ test "export-catalog writes every table in the chosen format" {
         }
         let printed = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
         assert printed.len() == 2 * bloodpbi.export.CATALOG_TABLE_NAMES.len()
-        assert printed[0] == "/out/a/tables.parquet"
+        assert printed[0] == join_host_relative(std.path.host_flavor(), "/out/a", "tables.parquet")
         assert std.sys.Fs.list("/out/a")?.len() == printed.len()
     }
 }
@@ -162,8 +162,9 @@ test "a converted model reads back unchanged" {
         assert converted.semantic_model == source.semantic_model
         assert load_artifact("/out/definition")?.semantic_model == source.semantic_model
 
+        let existing = std.path.join_in(std.path.host_flavor(), "/out", "definition")
         assert run(["convert-tmdl", "--out-dir", "/out", "/sales.bim"]) == STATUS_REFUSED
-        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: /out/definition: already exists\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: $existing: already exists\n"
     }
 }
 
@@ -311,7 +312,9 @@ test "a .pbip file only follows report and model folders" {
         put("/secret/definition/model.tmdl", "model Model\n")?
         put("/work/Retail.pbip", r#"{"artifacts":[{"report":{"path":"/secret"}}]}"#)?
         put_report("/work/Retail.Report", "../../secret")?
-        assert load_failure("/work/Retail.pbip")? == .Some(.MissingModel { path: "/secret" })
+        let flavor = std.path.host_flavor()
+        assert load_failure("/work/Retail.pbip")?
+            == .Some(.MissingModel { path: resolve_host_relative(flavor, "/work/Retail.Report", "../../secret") })
     }
 }
 
@@ -319,7 +322,9 @@ test "a .pbip file refuses a missing model but allows a live connection" {
     provide { std.sys.MemFs } {
         put("/work/Retail.pbip", "{}")?
         put_report("/work/Retail.Report", "../Gone.SemanticModel")?
-        assert load_failure("/work/Retail.pbip")? == .Some(.MissingModel { path: "/work/Gone.SemanticModel" })
+        let flavor = std.path.host_flavor()
+        assert load_failure("/work/Retail.pbip")?
+            == .Some(.MissingModel { path: resolve_host_relative(flavor, "/work/Retail.Report", "../Gone.SemanticModel") })
 
         put("/work/Retail.Report/definition.pbir", r#"{"datasetReference":{"byConnection":{}}}"#)?
         let artifact = load_artifact("/work/Retail.pbip")?
@@ -336,13 +341,15 @@ test "damaged project files are refused by name" {
         assert load_failure("/work/b.pbip")? == .Some(.BadProjectFile { path: "/work/b.pbip" })
         put("/work/c.pbip", "{}")?
         put("/work/c.Report/definition.pbir", "{")?
-        assert load_failure("/work/c.pbip")? == .Some(.BadProjectFile { path: "/work/c.Report/definition.pbir" })
+        let definition = std.path.join_in(std.path.host_flavor(), "/work/c.Report", "definition.pbir")
+        assert load_failure("/work/c.pbip")? == .Some(.BadProjectFile { path: definition })
     }
 }
 
 test "a single file may take more bytes than a folder, up to its own limit" {
     assert MAX_FILE_BYTES == 68_719_476_736
     assert (LoadedFiles {}).bytes_left == 4_294_967_296
+    if std.path.host_flavor() is .Windows { return }
     provide { std.sys.Host } {
         let folder = std.test.TempDir.with_prefix("bloodpbi")?
         defer std.test.TempDir.close_quiet(move folder)
@@ -367,7 +374,7 @@ test "reading stops at the byte limit" {
             std.sys.IoError { .. } => .None,
             error => .Some(error),
         }
-        assert refusal == .Some(.TooLarge { path: "/work/a.bin" })
+        assert refusal == .Some(.TooLarge { path: std.path.join_in(std.path.host_flavor(), "/work", "a.bin") })
         assert loaded.files.len() == 1
     }
 }
@@ -377,7 +384,9 @@ test "the real file system gives the same artifact" {
         let folder = std.test.TempDir.with_prefix("bloodpbi")?
         defer std.test.TempDir.close_quiet(move folder)
         put_project(folder.path(), "Retail", "Sales")?
-        std.sys.Fs.symlink("..", folder.join("Retail.Report/loop")?)?
+        if !(std.path.host_flavor() is .Windows) {
+            std.sys.Fs.symlink("..", folder.join("Retail.Report/loop")?)?
+        }
         let artifact = load_artifact(folder.join("Retail.pbip")?)?
         assert table_names(artifact) == ["Sales"]
         assert page_count(artifact) == 1
@@ -385,4 +394,41 @@ test "the real file system gives the same artifact" {
         assert run(["convert-tmdl", "--out-dir", folder.join("out")?, folder.join("Retail.pbip")?]) == STATUS_OK
         assert std.sys.Fs.exists(folder.join("out/definition/tables/Sales.tmdl")?)?
     }
+}
+
+test "host path helpers support Windows paths" {
+    let win = std.path.PathFlavor.Windows
+    assert host_parent_or(win, "C:\\Reports\\Sales.pbip", ".") == "C:\\Reports"
+    assert host_parent_or(win, "C:\\out\\sales.parquet", ".") == "C:\\out"
+    assert host_parent_or(win, "C:\\out\\definition\\tables\\Sales.tmdl", ".") == "C:\\out\\definition\\tables"
+    assert host_parent_or(win, "C:\\sales.parquet", ".") == "C:\\"
+    assert host_parent_or(win, "sales.parquet", ".") == "."
+    assert host_parent_or(win, "C:\\", ".") == "."
+
+    assert join_host_relative(win, "C:\\out", "definition/tables/Sales.tmdl") == "C:\\out\\definition\\tables\\Sales.tmdl"
+    assert join_host_relative(win, "C:\\out\\", "tables.parquet") == "C:\\out\\tables.parquet"
+    assert std.path.join_in(win, "C:\\out", "definition") == "C:\\out\\definition"
+
+    let report_folder = resolve_host_relative(win, "C:\\Reports", "Sales.Report")
+    assert report_folder == "C:\\Reports\\Sales.Report"
+    assert resolve_host_relative(win, report_folder, "../Sales.SemanticModel") == "C:\\Reports\\Sales.SemanticModel"
+    assert resolve_host_relative(win, report_folder, "..\\Sales.SemanticModel") == "C:\\Reports\\Sales.SemanticModel"
+    assert resolve_host_relative(win, "C:\\Users\\alice\\Sales.Report", "../Sales.SemanticModel")
+        == "C:\\Users\\alice\\Sales.SemanticModel"
+    assert resolve_host_relative(win, "C:\\Reports", "reports\\Weekly.Report") == "C:\\Reports\\reports\\Weekly.Report"
+}
+
+test "host path helpers support POSIX paths" {
+    let posix = std.path.PathFlavor.Posix
+    assert host_parent_or(posix, "/reports/Sales.pbip", ".") == "/reports"
+    assert host_parent_or(posix, "/out/sales.parquet", ".") == "/out"
+    assert host_parent_or(posix, "/sales.parquet", ".") == "/"
+    assert host_parent_or(posix, "sales.parquet", ".") == "."
+    assert host_parent_or(posix, "/", ".") == "."
+
+    assert join_host_relative(posix, "/out", "definition/tables/Sales.tmdl") == "/out/definition/tables/Sales.tmdl"
+    assert join_host_relative(posix, "/out", "tables.parquet") == "/out/tables.parquet"
+    assert resolve_host_relative(posix, "/work/Sales.Report", "../Sales.SemanticModel") == "/work/Sales.SemanticModel"
+    assert resolve_host_relative(posix, "/work/Sales.Report", "..\\Sales.SemanticModel") == "/work/Sales.SemanticModel"
+    assert resolve_host_relative(posix, "/work/a", "reports\\Weekly.Report") == "/work/a/reports/Weekly.Report"
 }

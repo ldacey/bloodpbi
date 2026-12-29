@@ -132,7 +132,7 @@ priv fn run_command(
         }
         .ConvertTmdl { out_dir, path } => {
             let .Some(model) = load_artifact(path)?.semantic_model else { fail .NoModel { path: path.clone() } }
-            let definition = std.path.join(out_dir, "definition")
+            let definition = std.path.join_in(std.path.host_flavor(), out_dir, "definition")
             if std.sys.Fs.exists(definition)? { fail .OutputExists { path: definition } }
             write_files(out_dir, bloodpbi.tmdl.emit(model))?
         }
@@ -171,10 +171,11 @@ priv fn write_files(
     out_dir: str,
     files: [bloodpbi.model.VirtualFile],
 ) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
     let written = ""
     for file in files {
-        let path = std.path.join(out_dir, file.path)
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let path = join_host_relative(flavor, out_dir, file.path)
+        std.sys.Fs.make_dir_all(host_parent_or(flavor, path, "."))?
         std.sys.Fs.write_atomic(path, file.bytes)?
         written.push("$path\n")
     }

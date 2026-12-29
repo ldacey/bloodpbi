@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import fixture_builders
 import pytest
 from cabi_harness import BUILD_DIRECTORY, BloodPbiLibrary
+
+
+def report_missing_binary(message: str) -> NoReturn:
+    """Skips a test without its binary, or fails it on a CI runner.
+
+    Args:
+        message: The binary that is missing and how to build it.
+    """
+    if os.environ.get("CI"):
+        pytest.fail(message)
+    pytest.skip(message)
 
 
 @pytest.fixture(scope="session")
@@ -44,11 +57,11 @@ def artifact_paths(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 @pytest.fixture(scope="session")
 def library() -> Iterator[BloodPbiLibrary]:
-    """Opens the shared library, or skips the test when none is built."""
+    """Opens the shared library, or reports that none is built."""
     try:
         open_library = BloodPbiLibrary()
     except FileNotFoundError as error:
-        pytest.skip(str(error))
+        report_missing_binary(str(error))
 
     with open_library:
         yield open_library
@@ -56,10 +69,10 @@ def library() -> Iterator[BloodPbiLibrary]:
 
 @pytest.fixture(scope="session")
 def command_line_path() -> Path:
-    """Finds the command line program, or skips the test when it is not built."""
+    """Finds the command line program, or reports that it is not built."""
     program_path = BUILD_DIRECTORY / ("bloodpbi.exe" if sys.platform == "win32" else "bloodpbi")
     if not program_path.is_file():
-        pytest.skip("Run just cli to build the command line program.")
+        report_missing_binary("Run just cli to build the command line program.")
     return program_path
 
 
@@ -87,5 +100,5 @@ def webassembly_path() -> Path:
             capture_output=True,
         )
     if not module_path.is_file():
-        pytest.skip("Run just wasm to build the WebAssembly module.")
+        report_missing_binary("Run just wasm to build the WebAssembly module.")
     return module_path

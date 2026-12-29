@@ -2,7 +2,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 blood := `if [ -x "$HOME/.blood/bin/blood" ]; then printf "%s" "$HOME/.blood/bin/blood"; elif [ -x "$HOME/.local/blood/blood" ]; then printf "%s" "$HOME/.local/blood/blood"; else command -v blood; fi`
 prefix := env("PREFIX", env("HOME") + "/.local")
-dylib_ext := if os() == "macos" { "dylib" } else { "so" }
+exe_name := if os() == "windows" { "bloodpbi.exe" } else { "bloodpbi" }
+dylib_ext := if os() == "windows" { "dll" } else if os() == "macos" { "dylib" } else { "so" }
+dylib_name := if os() == "windows" { "bloodpbi.dll" } else { "libbloodpbi." + dylib_ext }
 
 default:
     @just --list
@@ -26,6 +28,9 @@ check:
         exit 1
     fi
     "{{blood}}" test
+    rm -rf build/win-ir
+    "{{blood}}" build --target x86_64-pc-windows-msvc --emit ir bloodpbi.cli.main -o build/win-ir
+    rm -rf build/win-ir
     just wasm
     just cabi
     just cli
@@ -33,11 +38,11 @@ check:
 
 cli:
     mkdir -p build
-    "{{blood}}" build bloodpbi.cli.main -o build/bloodpbi
+    "{{blood}}" build bloodpbi.cli.main -o "build/{{exe_name}}"
 
 cabi:
     mkdir -p build
-    "{{blood}}" build bloodpbi.cabi --emit cdylib --emit-header build/bloodpbi.h -o "build/libbloodpbi.{{dylib_ext}}"
+    "{{blood}}" build bloodpbi.cabi --emit cdylib --emit-header build/bloodpbi.h -o "build/{{dylib_name}}"
 
 wasm:
     mkdir -p build
@@ -45,13 +50,13 @@ wasm:
 
 release:
     mkdir -p build
-    "{{blood}}" build --release --opt 3 --lto thin bloodpbi.cli.main -o build/bloodpbi
-    "{{blood}}" build --release --opt 3 --lto thin bloodpbi.cabi --emit cdylib --emit-header build/bloodpbi.h -o "build/libbloodpbi.{{dylib_ext}}"
+    "{{blood}}" build --release --opt 3 --lto thin bloodpbi.cli.main -o "build/{{exe_name}}"
+    "{{blood}}" build --release --opt 3 --lto thin bloodpbi.cabi --emit cdylib --emit-header build/bloodpbi.h -o "build/{{dylib_name}}"
     "{{blood}}" build --release --opt 3 --lto thin bloodpbi.cabi --target wasm32-unknown-unknown --emit cdylib -o build/bloodpbi.wasm
 
 install: release
     mkdir -p "{{prefix}}/bin"
-    install -m 755 build/bloodpbi "{{prefix}}/bin/bloodpbi"
+    install -m 755 "build/{{exe_name}}" "{{prefix}}/bin/{{exe_name}}"
 
 dist target="": release
     #!/usr/bin/env bash
@@ -69,20 +74,20 @@ dist target="": release
     stage="build/dist/bloodpbi-${host_target}"
     rm -rf "$stage"
     mkdir -p "$stage" build/dist
-    install -m 755 build/bloodpbi "$stage/bloodpbi"
-    cp "build/libbloodpbi.{{dylib_ext}}" build/bloodpbi.h build/bloodpbi.wasm LICENSE README.md "$stage/"
+    install -m 755 "build/{{exe_name}}" "$stage/{{exe_name}}"
+    cp "build/{{dylib_name}}" build/bloodpbi.h build/bloodpbi.wasm LICENSE README.md "$stage/"
     if [ "$(uname -s)" = "Darwin" ]; then
-        strip -x "$stage/bloodpbi" "$stage/libbloodpbi.{{dylib_ext}}"
-        codesign --force --sign - --timestamp=none "$stage/bloodpbi" "$stage/libbloodpbi.{{dylib_ext}}"
-        codesign --verify --verbose=2 "$stage/bloodpbi" "$stage/libbloodpbi.{{dylib_ext}}"
-        "$stage/bloodpbi" --help >/dev/null
+        strip -x "$stage/{{exe_name}}" "$stage/{{dylib_name}}"
+        codesign --force --sign - --timestamp=none "$stage/{{exe_name}}" "$stage/{{dylib_name}}"
+        codesign --verify --verbose=2 "$stage/{{exe_name}}" "$stage/{{dylib_name}}"
+        "$stage/{{exe_name}}" --help >/dev/null
         tar --uid 0 --gid 0 --no-xattrs -C "$stage" -czf "build/dist/bloodpbi-${host_target}.tar.gz" \
-            bloodpbi "libbloodpbi.{{dylib_ext}}" bloodpbi.h bloodpbi.wasm LICENSE README.md
+            "{{exe_name}}" "{{dylib_name}}" bloodpbi.h bloodpbi.wasm LICENSE README.md
     else
-        strip "$stage/bloodpbi" "$stage/libbloodpbi.{{dylib_ext}}"
-        "$stage/bloodpbi" --help >/dev/null
+        strip "$stage/{{exe_name}}" "$stage/{{dylib_name}}"
+        "$stage/{{exe_name}}" --help >/dev/null
         tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "build/dist/bloodpbi-${host_target}.tar.gz" \
-            bloodpbi "libbloodpbi.{{dylib_ext}}" bloodpbi.h bloodpbi.wasm LICENSE README.md
+            "{{exe_name}}" "{{dylib_name}}" bloodpbi.h bloodpbi.wasm LICENSE README.md
     fi
     rm -rf "$stage"
     printf '%s\n' "build/dist/bloodpbi-${host_target}.tar.gz"

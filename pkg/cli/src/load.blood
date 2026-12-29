@@ -62,15 +62,40 @@ priv fn decode_folder(
     decode_loaded(path, folder_name(path)?, move loaded)?
 }
 
+/// The parent directory of a host path under flavor, or fallback when empty or at a root.
+priv fn host_parent_or(flavor: std.path.PathFlavor, path: str, fallback: str) -> str {
+    let parent = (try std.path.parent_in(flavor, path)).ok() ?? ""
+    if parent.is_empty() { fallback.clone() } else { parent }
+}
+
+/// Joins a host directory with a forward-slash relative path using flavor separators.
+priv fn join_host_relative(flavor: std.path.PathFlavor, base: str, relative: str) -> str {
+    let adapted = match flavor {
+        .Posix => relative.clone(),
+        .Windows => relative.replace_ascii_byte('/', '\\'),
+    }
+    std.path.join_in(flavor, base, adapted)
+}
+
+/// Resolves a project-relative path (using either slash) against a host directory under flavor.
+priv fn resolve_host_relative(flavor: std.path.PathFlavor, base: str, relative: str) -> str {
+    let slash_path = bloodpbi.model.normalize_slash_path(relative)
+    let adapted = match flavor {
+        .Posix => slash_path,
+        .Windows => slash_path.replace_ascii_byte('/', '\\'),
+    }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, adapted))
+}
+
 /// Reads the report and model folders of a .pbip file, or everything beside it when it has neither.
 priv fn decode_project(
     path: str,
 ) -> bloodpbi.model.Artifact needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let flavor = std.path.host_flavor()
     let name = bloodpbi.model.path_basename(path)
-    let parent = std.path.parent(path) ?? ""
-    let folder = if parent.is_empty() { "." } else { parent }
+    let folder = host_parent_or(flavor, path, ".")
     let project = read_document(path)?
-    let folders = find_project_folders(folder, name[..name.len() - ".pbip".len()], project)?
+    let folders = find_project_folders(flavor, folder, name[..name.len() - ".pbip".len()], project)?
 
     let loaded = LoadedFiles {}
     if folders.is_empty() {
@@ -99,6 +124,7 @@ priv fn decode_loaded(
 /// or does not exist is looked up beside the file by the name of the project. A report whose model
 /// is in neither place is refused, since an audit without the model would find nothing.
 priv fn find_project_folders(
+    flavor: std.path.PathFlavor,
     folder: str,
     stem: str,
     project: std.json.Doc,
@@ -107,24 +133,24 @@ priv fn find_project_folders(
     if project.root().get("artifacts") is .Some(artifacts) {
         let entries = artifacts.elems()
         while entries.next(artifacts) is .Some(entry) {
-            let path = std.path.normalize(std.path.join(folder, text_at(entry, ["report", "path"])))
+            let path = resolve_host_relative(flavor, folder, text_at(entry, ["report", "path"]))
             if is_project_folder(path, [".report"])? && !folders.contains(path) { folders.push(path) }
         }
     }
-    let named_report = std.path.join(folder, "$stem.Report")
+    let named_report = std.path.join_in(flavor, folder, "$stem.Report")
     if folders.is_empty() && is_project_folder(named_report, [".report"])? { folders.push(named_report) }
 
     let candidates: Vec<str> = []
     for report_folder in folders {
-        let definition = std.path.join(report_folder, "definition.pbir")
+        let definition = std.path.join_in(flavor, report_folder, "definition.pbir")
         if !std.sys.Fs.exists(definition)? { continue }
 
         let model_path = text_at(read_document(definition)?.root(), ["datasetReference", "byPath", "path"])
-        if !model_path.is_empty() { candidates.push(std.path.normalize(std.path.join(report_folder, model_path))) }
+        if !model_path.is_empty() { candidates.push(resolve_host_relative(flavor, report_folder, model_path)) }
     }
     let named_model_count = candidates.len()
-    candidates.push(std.path.join(folder, "$stem.SemanticModel"))
-    candidates.push(std.path.join(folder, "$stem.Dataset"))
+    candidates.push(std.path.join_in(flavor, folder, "$stem.SemanticModel"))
+    candidates.push(std.path.join_in(flavor, folder, "$stem.Dataset"))
     for candidate in candidates {
         if is_project_folder(candidate, [".semanticmodel", ".dataset"])? {
             folders.push(candidate.clone())
@@ -174,10 +200,11 @@ priv fn folder_name(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
 /// Adds every file below a folder, under the name of that folder. Hidden folders and symbolic links
 /// to folders are skipped.
 priv fn read_folder(path: str, mut loaded: LoadedFiles) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let flavor = std.path.host_flavor()
     let pending = [Folder { disk_path: path.clone(), path: folder_name(path)? }].to_vec()
     while (try pending.pop()).ok() is .Some(folder) {
         for entry in std.sys.Fs.list(folder.disk_path)? {
-            let disk_path = std.path.join(folder.disk_path, entry.name)
+            let disk_path = std.path.join_in(flavor, folder.disk_path, entry.name)
             let entry_path = std.path.join(folder.path, entry.name)
             if entry.kind is .Dir {
                 if !entry.name.starts_with(".") { pending.push(Folder { disk_path, path: entry_path }) }

@@ -134,7 +134,41 @@ pub fn file_stem(name: str) -> str {
         }
     }
     if bytes.is_empty() { bytes.push_str("unnamed") }
-    std.bytes.Bytes.into_str_lossy(move bytes)
+    let stem = std.bytes.Bytes.into_str_lossy(move bytes)
+    if !is_windows_reserved_stem(stem) { return stem }
+
+    let escaped = std.bytes.Bytes.with_capacity(stem.len() + 2)
+    escaped.push_byte('%')
+    escaped.push_hex(stem.byte(0).to_u64(), 2, .Upper)
+    escaped.push_str(stem[1..])
+    std.bytes.Bytes.into_str_lossy(move escaped)
+}
+
+priv fn is_windows_reserved_stem(stem: str) -> bool {
+    let base_end = std.bytes.find_byte(stem, 0, stem.len(), '.')
+    let base = stem[..base_end]
+    if base.len() == 3 {
+        return eq_ignore_ascii_case(base, "CON")
+            || eq_ignore_ascii_case(base, "PRN")
+            || eq_ignore_ascii_case(base, "AUX")
+            || eq_ignore_ascii_case(base, "NUL")
+    }
+    if base.len() == 4 {
+        let digit = base.byte(3)
+        return digit >= '0' && digit <= '9' && is_numbered_device_prefix(base)
+    }
+    if base.len() == 5 {
+        let tail = base.byte(4)
+        return base.byte(3) == 0xC2
+            && (tail == 0xB9 || tail == 0xB2 || tail == 0xB3)
+            && is_numbered_device_prefix(base)
+    }
+    false
+}
+
+priv fn is_numbered_device_prefix(base: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(base, 0, 3, "COM")
+        || std.bytes.eq_ignore_ascii_case(base, 0, 3, "LPT")
 }
 
 priv fn is_file_name_byte(byte: u8) -> bool {

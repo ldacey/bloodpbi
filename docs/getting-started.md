@@ -4,13 +4,25 @@ This guide covers installing `bloodpbi`, running each CLI subcommand on the samp
 
 ## Install
 
-Download a prebuilt archive (`bloodpbi-linux-x86_64.tar.gz`, `bloodpbi-linux-arm64.tar.gz`, or `bloodpbi-macos-arm64.tar.gz`) from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases) and extract `bloodpbi` into `~/.local/bin`:
+Download a prebuilt archive (`bloodpbi-linux-x86_64.tar.gz`, `bloodpbi-linux-arm64.tar.gz`, `bloodpbi-macos-arm64.tar.gz`, or `bloodpbi-windows-x86_64.zip`) from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases).
+
+On Linux or macOS, extract `bloodpbi` into `~/.local/bin`:
 
 ```bash
 mkdir -p ~/.local/bin
 curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-linux-x86_64.tar.gz \
   | tar -xz -C ~/.local/bin bloodpbi
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+On Windows x86_64 (PowerShell), extract `bloodpbi.exe` and `bloodpbi.dll` into `%LOCALAPPDATA%\Programs\bloodpbi`:
+
+```powershell
+$dir = Join-Path $env:LOCALAPPDATA 'Programs\bloodpbi'
+Invoke-WebRequest -Uri 'https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-windows-x86_64.zip' -OutFile "$env:TEMP\bloodpbi.zip"
+Expand-Archive -Path "$env:TEMP\bloodpbi.zip" -DestinationPath $dir -Force
+Remove-Item "$env:TEMP\bloodpbi.zip"
+$env:PATH = "$dir;$env:PATH"
 ```
 
 To build from source instead, see [Building from Source](#building-from-source) below.
@@ -228,11 +240,24 @@ export PATH="$HOME/.blood/bin:$PATH"
 | Command | Summary | Output |
 |---|---|---|
 | `just install` | Builds optimized release targets and installs `bloodpbi` into `$PREFIX/bin` (default `~/.local/bin`) | `~/.local/bin/bloodpbi` |
-| `just release` | Builds optimized CLI, C11 shared library and header, and WebAssembly module | `build/bloodpbi`, `build/libbloodpbi.so` (or `.dylib`), `build/bloodpbi.h`, `build/bloodpbi.wasm` |
+| `just release` | Builds optimized CLI, C11 shared library and header, and WebAssembly module | `build/bloodpbi` (`bloodpbi.exe` on Windows), `build/libbloodpbi.so` (`libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows), `build/bloodpbi.h`, `build/bloodpbi.wasm` |
 | `just dist` | Packages the stripped release tarball under `build/dist/` | `build/dist/bloodpbi-<target>.tar.gz` |
 | `just cli` / `just cabi` / `just wasm` | Builds an individual target during development | `build/` |
 | `just check` | Runs Blood typechecking, lints, dead-code check, native unit tests, target builds, and differential `pytest` checks against DuckDB, Polars, PyArrow, and `pbixray` | `build/` |
 | `just bench` | Builds release targets and runs `tests/benchmark_pbixray.py` | Benchmark summary |
+
+### Cross-Compiling for Windows x86_64 from Linux or macOS
+
+To cross-compile standalone `bloodpbi.exe` and `bloodpbi.dll` binaries that depend only on inbox Windows system DLLs (with no Visual C++ Redistributable / `VCRUNTIME140.dll` requirement), install `lld-link` and splat the Windows x86_64 SDK and CRT import libraries with [`xwin`](https://github.com/Jake-Shadle/xwin) (`v0.10.0` or newer), shadowing `vcruntime.lib` with static `libvcruntime.lib`:
+
+```bash
+xwin --accept-license --arch x86_64 splat --output /tmp/xwin
+mkdir -p /tmp/xwin-static-vcrt build
+cp /tmp/xwin/crt/lib/x86_64/libvcruntime.lib /tmp/xwin-static-vcrt/vcruntime.lib
+export LIB="/tmp/xwin-static-vcrt;/tmp/xwin/crt/lib/x86_64;/tmp/xwin/sdk/lib/um/x86_64;/tmp/xwin/sdk/lib/ucrt/x86_64"
+blood build --target x86_64-pc-windows-msvc bloodpbi.cli.main -o build/bloodpbi.exe
+blood build --target x86_64-pc-windows-msvc bloodpbi.cabi --emit cdylib --emit-header build/bloodpbi.h -o build/bloodpbi.dll
+```
 
 ## See Also
 

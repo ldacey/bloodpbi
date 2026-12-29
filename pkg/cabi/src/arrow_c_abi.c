@@ -346,7 +346,7 @@ void bloodpbi_c_init_parent_array(
     array->offset = 0;
     array->n_buffers = 1;
     array->n_children = n_children;
-    array->buffers = ARROW_PARENT_NULL_BUFFERS;
+    array->buffers = (const void **)ARROW_PARENT_NULL_BUFFERS;
     array->children = n_children > 0 ? (struct ArrowArray **)(uintptr_t)child_ptrs_addr : NULL;
     array->dictionary = NULL;
     array->release = parent_array_release;

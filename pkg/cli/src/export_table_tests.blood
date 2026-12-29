@@ -193,8 +193,11 @@ test "export-tables exports all data tables from compressed XPress9 models" {
         let packed = bloodpbi.testfixtures.build_literal_stream(raw, 4_096, .SingleThreaded)
         std.sys.Fs.write("/packed.abf", packed)?
 
+        let flavor = std.path.host_flavor()
+        let readings = std.path.join_in(flavor, "/out", "Readings.parquet")
+        let pending = std.path.join_in(flavor, "/out", "Pending.parquet")
         assert run(["export-tables", "--out-dir", "/out", "--batch-rows", "5", "/packed.abf"]) == STATUS_OK
-        assert std.sys.Stdio.Capture.stdout_text()? == "/out/Readings.parquet\n/out/Pending.parquet\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "$readings\n$pending\n"
         assert std.sys.Fs.read("/out/Readings.parquet")? == expected_named_table("Readings", .Parquet, 5)?
         assert std.sys.Fs.read("/out/Pending.parquet")? == expected_named_table("Pending", .Parquet, 5)?
         assert std.sys.Fs.list("/out")?.len() == 2
@@ -214,9 +217,13 @@ test "export-tables supports table subsets, IPC format and unique stems" {
             "--format", "ipc",
             "/sales.abf",
         ]
+        let flavor = std.path.host_flavor()
+        let expected = "${std.path.join_in(flavor, "/out", "Readings.ipc")}\n"
+        expected.push("${std.path.join_in(flavor, "/out", "Readings-2.ipc")}\n")
+        expected.push("${std.path.join_in(flavor, "/out", "Pending.ipc")}\n")
+        expected.push("${std.path.join_in(flavor, "/out", "Totals.ipc")}\n")
         assert run(args.to_vec()) == STATUS_OK
-        assert std.sys.Stdio.Capture.stdout_text()?
-            == "/out/Readings.ipc\n/out/Readings-2.ipc\n/out/Pending.ipc\n/out/Totals.ipc\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == expected
         assert std.sys.Fs.read("/out/Readings.ipc")? == expected_named_table("Readings", .Ipc, 0)?
         assert std.sys.Fs.read("/out/Readings-2.ipc")? == expected_named_table("Readings", .Ipc, 0)?
         assert std.sys.Fs.read("/out/Pending.ipc")? == expected_named_table("Pending", .Ipc, 0)?

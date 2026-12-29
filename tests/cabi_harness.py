@@ -1,4 +1,4 @@
-"""Calls the C ABI of build/libbloodpbi.so for tests, with inputs that are borrowed and never copied."""
+"""Calls the C ABI of build/libbloodpbi.so (or .dylib/.dll) for tests, with borrowed inputs."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import ctypes
 import json
 import mmap
 import os
+import sys
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -146,9 +147,18 @@ class BloodPbiTrapError(BloodPbiError):
     """A call that stopped on a runtime trap inside the library."""
 
 
+def default_library_name() -> str:
+    """Returns the default shared library filename for the current host platform."""
+    if sys.platform == "win32":
+        return "bloodpbi.dll"
+    if sys.platform == "darwin":
+        return "libbloodpbi.dylib"
+    return "libbloodpbi.so"
+
+
 def find_library() -> Path:
     """Finds the library that just cabi builds."""
-    library_path = BUILD_DIRECTORY / "libbloodpbi.so"
+    library_path = BUILD_DIRECTORY / default_library_name()
     if not library_path.is_file():
         raise FileNotFoundError("Run just cabi to build the shared library.")
     return library_path

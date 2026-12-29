@@ -58,7 +58,7 @@ priv fn write_table(
         return
     }
 
-    std.sys.Fs.make_dir_all(std.path.parent(out) ?? ".")?
+    std.sys.Fs.make_dir_all(host_parent_or(std.path.host_flavor(), out, "."))?
     let staged = std.sys.AtomicFile.create(out, NEW_FILE_MODE)?
     let written = true
     while written {
@@ -157,13 +157,14 @@ priv fn write_tables(
         .Parquet => .Parquet,
         .Ipc => .Ipc,
     }
+    let flavor = std.path.host_flavor()
     let extension = format_extension(format)
     let stems = bloodpbi.model.StemPool.new()
     let written: Vec<str> = Vec.with_capacity(selected.len())
     if !selected.is_empty() { std.sys.Fs.make_dir_all(out_dir)? }
 
     for table in selected {
-        let out = std.path.join(out_dir, "${stems.unique_stem(table)}.$extension")
+        let out = std.path.join_in(flavor, out_dir, "${stems.unique_stem(table)}.$extension")
         write_one_model_table(mut model, path, table, batch_rows, stream_format, out, file, part)?
         written.push(out)
     }
