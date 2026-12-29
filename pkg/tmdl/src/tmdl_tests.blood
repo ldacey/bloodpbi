@@ -667,11 +667,17 @@ priv fn random_model(mut state: u64) -> bloodpbi.model.SemanticModel {
         table: random_text(mut state, NAME_PIECES)
         filter_expression: random_text(mut state, TEXT_PIECES)
     }
+    let column_permission = bloodpbi.model.ColumnPermission {
+        table: random_text(mut state, NAME_PIECES)
+        column: random_text(mut state, NAME_PIECES)
+        metadata_permission: random_text(mut state, TEXT_PIECES)
+    }
     let roles = [bloodpbi.model.Role {
         name: "$index${random_text(mut state, NAME_PIECES)}"
         description: random_text(mut state, TEXT_PIECES)
         model_permission: random_text(mut state, TEXT_PIECES)
         table_permissions: [permission.clone()]
+        column_permissions: [column_permission.clone()]
         members: [random_text(mut state, NAME_PIECES)]
     } for index in 0..next_random(mut state, 4)]
     let expression = bloodpbi.model.SharedExpression {
@@ -773,4 +779,43 @@ test "open fences and duplicate objects are refused" {
 test "undecodable files are refused by name" {
     let file = bloodpbi.model.VirtualFile { path: "bad.tmdl", bytes: b"table \xFF" }
     assert (try parse([file])).err() == .Some(Error { kind: .InvalidText, path: "bad.tmdl" })
+}
+
+test "column permissions parse inline and property forms and round trip" {
+    let text = """
+        model Model
+
+        role Analyst
+        \tmodelPermission: read
+
+        \ttablePermission Sales = [Region] = "North"
+        \t\tcolumnPermission Margin = none
+        \t\tcolumnPermission 'Net Cost'
+        \t\t\tmetadataPermission: read
+
+        \ttablePermission Cost
+        \t\tcolumnPermission UnitCost = none
+
+        \ttablePermission Date
+        """
+    let model = parse_text(text)?
+    assert model.roles == [bloodpbi.model.Role {
+        name: "Analyst"
+        model_permission: "read"
+        table_permissions: [
+            bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region] = \"North\"" },
+            bloodpbi.model.TablePermission { table: "Date" },
+        ]
+        column_permissions: [
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Net Cost", metadata_permission: "read" },
+            bloodpbi.model.ColumnPermission { table: "Cost", column: "UnitCost", metadata_permission: "none" },
+        ]
+    }]
+    let emitted = emit(model)
+    let role_tmdl = text_of(emitted, "definition/roles/Analyst.tmdl")?
+    assert role_tmdl.contains("\ttablePermission Sales = [Region] = \"North\"\n\t\tcolumnPermission Margin = none\n\t\tcolumnPermission 'Net Cost' = read\n")
+    assert role_tmdl.contains("\ttablePermission Cost\n\t\tcolumnPermission UnitCost = none\n")
+    assert parse(emitted)? == model
+    assert emit(parse(emitted)?) == emitted
 }

@@ -442,6 +442,12 @@ priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.mod
         { permission => permission.table.clone() },
         { left, right => same_code(left.filter_expression, right.filter_expression) },
     )
+    let same_column_permissions = same_named_items(
+        before.column_permissions,
+        after.column_permissions,
+        { permission => "${permission.table}\n${permission.column}" },
+        { left, right => bloodpbi.model.eq_ignore_ascii_case(left.metadata_permission, right.metadata_permission) },
+    )
     let same_members = same_named_items(
         before.members,
         after.members,
@@ -453,6 +459,7 @@ priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.mod
         ("description", before.description == after.description),
         ("model_permission", before.model_permission == after.model_permission),
         ("table_permissions", same_permissions),
+        ("column_permissions", same_column_permissions),
         ("members", same_members),
     ])
 }

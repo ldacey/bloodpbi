@@ -6,6 +6,7 @@ import json
 import mmap
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -1282,3 +1283,264 @@ def test_report_extensions_visual_calculations_and_z_order_end_to_end(
         assert [(row["visual_id"], row["z"]) for row in visual_rows] == [("v1", 0.0), ("v2", 2500.0)]
         assert [row["measure_name"] for row in measure_rows].count("Total Sales") == 1
         assert "Report Net Margin" in [row["measure_name"] for row in measure_rows]
+
+
+def test_vpax_archive_supports_inspect_audit_expressions_catalog_tmdl_and_diff(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """A .vpax archive decodes storage footprints, audit findings, expressions, catalog, TMDL and diff.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    dax_model = {
+        "ModelName": "FinanceVpax",
+        "Culture": "en-US",
+        "CompatibilityLevel": 1600,
+        "Tables": [
+            {
+                "TableName": "Sales",
+                "RowsCount": 250_000,
+                "RelationshipsSize": 4_096,
+                "UserHierarchiesSize": 0,
+                "Partitions": [
+                    {
+                        "PartitionName": "Sales",
+                        "Mode": "Import",
+                        "QueryDefinition": "let Source = 1 in Source",
+                    }
+                ],
+                "Columns": [
+                    {
+                        "ColumnName": "Sales[Amount]",
+                        "DataType": "Decimal",
+                        "ColumnType": "Data",
+                        "Encoding": "Value",
+                        "ColumnCardinality": 5_000,
+                        "DataSize": 500_000,
+                        "DictionarySize": 0,
+                        "HierarchiesSize": 10_000,
+                    },
+                    {
+                        "ColumnName": "Sales[UnusedNote]",
+                        "DataType": "String",
+                        "ColumnType": "Data",
+                        "Encoding": "Hash",
+                        "ColumnCardinality": 200_000,
+                        "DataSize": 1_000_000,
+                        "DictionarySize": 4_000_000,
+                        "HierarchiesSize": 500_000,
+                    },
+                ],
+                "Measures": [
+                    {
+                        "MeasureName": "Total Sales",
+                        "MeasureExpression": "SUM(Sales[Amount])",
+                        "DataType": "Decimal",
+                    }
+                ],
+            },
+            {
+                "TableName": "LocalDateTable_1234",
+                "RowsCount": 365,
+                "TableExpression": "CALENDARAUTO()",
+                "Columns": [
+                    {
+                        "ColumnName": "Date",
+                        "DataType": "DateTime",
+                        "ColumnType": "CalculatedTableColumn",
+                        "Encoding": "Value",
+                        "ColumnCardinality": 365,
+                        "DataSize": 16_384,
+                        "DictionarySize": 0,
+                        "HierarchiesSize": 4_096,
+                    }
+                ],
+            },
+        ],
+        "Roles": [
+            {
+                "RoleName": "Reader",
+                "ModelPermission": "read",
+                "TablePermissions": [
+                    {
+                        "TableName": "Sales",
+                        "FilterExpression": "[Amount] > 0",
+                    }
+                ],
+            }
+        ],
+    }
+
+    vpax_path = tmp_path / "Finance.vpax"
+    with zipfile.ZipFile(vpax_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("DaxModel.json", json.dumps(dax_model))
+
+    inspected = read_program_json(command_line_path, "inspect", vpax_path)
+    assert inspected == inspect_artifact(library, vpax_path)
+    assert inspected["kind"] == "vpax"
+    assert inspected["storage"]["compression"] == "vpax"
+    assert inspected["storage"]["total_bytes"] == 6_034_576
+
+    audit_report = read_program_json(command_line_path, "audit", vpax_path)
+    assert audit_report == audit_artifact(library, vpax_path)
+    findings = {finding["rule_id"]: finding for finding in audit_report["findings"]}
+    assert findings["unused-column"]["object_name"] == "Sales[UnusedNote]"
+    assert findings["unused-column"]["wasted_bytes"] == 5_500_000
+    assert findings["high-cardinality-column"]["object_name"] == "Sales[UnusedNote]"
+    assert findings["high-cardinality-column"]["wasted_bytes"] == 4_000_000
+    assert findings["auto-date-table-bloat"]["object_name"] == "LocalDateTable_1234"
+    assert findings["auto-date-table-bloat"]["wasted_bytes"] == 20_480
+
+    expr_result = run_program(command_line_path, "expressions", vpax_path)
+    assert expr_result.returncode == 0, expr_result.stderr
+    expressions = read_json_lines(expr_result.stdout)
+    assert expressions == extract_expressions(library, vpax_path)
+    assert sorted((entry["source_lang"], entry["kind"], entry["name"]) for entry in expressions) == [
+        ("dax", "calculatedTable", "LocalDateTable_1234"),
+        ("dax", "measure", "Total Sales"),
+        ("dax", "rlsFilter", "Reader"),
+        ("m_query", "partition", "Sales"),
+    ]
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_result = run_program(
+        command_line_path, "export-catalog", "--out-dir", catalog_dir, "--format", "parquet", vpax_path
+    )
+    assert catalog_result.returncode == 0, catalog_result.stderr
+    with duckdb.connect() as connection:
+        footprints = connection.execute(
+            "SELECT table_name, column_name, total_bytes FROM read_parquet(?) ORDER BY table_name, column_name",
+            [str(catalog_dir / "storage_footprints.parquet")],
+        ).fetchall()
+    assert footprints == [
+        ("LocalDateTable_1234", "", 0),
+        ("LocalDateTable_1234", "Date", 20_480),
+        ("Sales", "", 4_096),
+        ("Sales", "Amount", 510_000),
+        ("Sales", "UnusedNote", 5_500_000),
+    ]
+
+    tmdl_dir = tmp_path / "tmdl"
+    tmdl_result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_dir, vpax_path)
+    assert tmdl_result.returncode == 0, tmdl_result.stderr
+    diff_report = read_program_json(command_line_path, "diff", vpax_path, tmdl_dir)
+    assert diff_report["changes"] == []
+    assert diff_report["storage"]["before_bytes"] == 6_034_576
+    assert diff_report["storage"]["after_bytes"] == 0
+
+
+def test_ols_column_permissions_round_trip_through_tmdl_and_diff(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """Object-level security columnPermissions survive TMSL -> TMDL -> inspect and diff cleanly.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    bim_definition = {
+        "name": "Secured",
+        "compatibilityLevel": 1600,
+        "model": {
+            "culture": "en-US",
+            "tables": [
+                {
+                    "name": "Sales",
+                    "columns": [
+                        {"name": "Region", "dataType": "string"},
+                        {"name": "Margin", "dataType": "decimal"},
+                    ],
+                },
+                {
+                    "name": "Cost",
+                    "columns": [
+                        {"name": "UnitCost", "dataType": "decimal"},
+                    ],
+                },
+            ],
+            "roles": [
+                {
+                    "name": "Restricted",
+                    "modelPermission": "read",
+                    "tablePermissions": [
+                        {
+                            "name": "Sales",
+                            "filterExpression": '[Region] = "North"',
+                            "columnPermissions": [
+                                {"name": "Margin", "metadataPermission": "none"},
+                            ],
+                        },
+                        {
+                            "name": "Cost",
+                            "columnPermissions": [
+                                {"name": "UnitCost", "metadataPermission": "none"},
+                            ],
+                        },
+                    ],
+                }
+            ],
+        },
+    }
+    bim_path = tmp_path / "model.bim"
+    bim_path.write_text(json.dumps(bim_definition), encoding="utf-8")
+
+    inspected = read_program_json(command_line_path, "inspect", bim_path)
+    role = inspected["semantic_model"]["roles"][0]
+    assert role["table_permissions"] == [{"table": "Sales", "filter_expression": '[Region] = "North"'}]
+    assert role["column_permissions"] == [
+        {"table": "Sales", "column": "Margin", "metadata_permission": "none"},
+        {"table": "Cost", "column": "UnitCost", "metadata_permission": "none"},
+    ]
+
+    tmdl_dir = tmp_path / "tmdl"
+    tmdl_result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_dir, bim_path)
+    assert tmdl_result.returncode == 0, tmdl_result.stderr
+    role_tmdl = (tmdl_dir / "definition" / "roles" / "Restricted.tmdl").read_text(encoding="utf-8")
+    assert "\t\tcolumnPermission Margin = none\n" in role_tmdl
+    assert "\ttablePermission Cost\n\t\tcolumnPermission UnitCost = none\n" in role_tmdl
+
+    round_tripped = read_program_json(command_line_path, "inspect", tmdl_dir)
+    assert round_tripped["semantic_model"]["roles"] == inspected["semantic_model"]["roles"]
+    diff_report = read_program_json(command_line_path, "diff", bim_path, tmdl_dir)
+    assert diff_report["changes"] == []
+    assert diff_report == diff_artifacts(library, bim_path, tmdl_dir)
+
+
+def test_encrypted_ole2_pbix_is_reported_clearly(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """Microsoft Purview OLE2-wrapped .pbix files fail with a clear diagnostic in CLI and -2 in C ABI.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    encrypted_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" + b"\x00" * 512
+    encrypted_path = tmp_path / "Protected.pbix"
+    encrypted_path.write_bytes(encrypted_bytes)
+
+    inspect_result = run_program(command_line_path, "inspect", encrypted_path)
+    assert inspect_result.returncode == 2
+    assert inspect_result.stdout == b""
+    assert b"encrypted by a sensitivity label or password" in inspect_result.stderr
+
+    export_result = run_program(
+        command_line_path, "export-table", "--table", "Sales", "--out", tmp_path / "out.parquet", encrypted_path
+    )
+    assert export_result.returncode == 2
+    assert b"encrypted by a sensitivity label or password" in export_result.stderr
+
+    with pytest.raises(BloodPbiError) as refused:
+        library.inspect_bytes("Protected.pbix", "", encrypted_bytes)
+    assert refused.value.return_code == -2

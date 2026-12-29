@@ -130,6 +130,14 @@ pub struct TablePermission {
     pub filter_expression: str = ""
 }
 
+/// An object-level permission one role applies to one column of a table.
+@derive(Eq, Show)
+pub struct ColumnPermission {
+    pub table: str
+    pub column: str
+    pub metadata_permission: str = ""
+}
+
 /// One security role.
 @derive(Eq, Show)
 pub struct Role {
@@ -137,6 +145,7 @@ pub struct Role {
     pub description: str = ""
     pub model_permission: str = ""
     pub table_permissions: Vec<TablePermission> = []
+    pub column_permissions: Vec<ColumnPermission> = []
     pub members: Vec<str> = []
 }
 

@@ -120,10 +120,22 @@ priv fn role_text(role: bloodpbi.model.Role) -> str {
     push_header(mut text, 0, "role", role.name, role.description)
     text.push("\n")
     push_text(mut text, 1, "modelPermission", role.model_permission)
+    let emitted = Vec.filled(role.column_permissions.len(), false)
     for permission in role.table_permissions {
         text.push("\n")
         push_header(mut text, 1, "tablePermission", permission.table, "")
         push_expression(mut text, 1, permission.filter_expression)
+        if !permission.filter_expression.is_empty() {
+            push_table_column_permissions(mut text, role.column_permissions, permission.table, mut emitted)
+        }
+    }
+    for index in 0..role.column_permissions.len() {
+        if emitted[index] { continue }
+        let table = role.column_permissions[index].table.clone()
+        text.push("\n")
+        push_header(mut text, 1, "tablePermission", table, "")
+        text.push("\n")
+        push_table_column_permissions(mut text, role.column_permissions, table, mut emitted)
     }
     for member in role.members {
         text.push("\n")
@@ -131,6 +143,20 @@ priv fn role_text(role: bloodpbi.model.Role) -> str {
         text.push("\n")
     }
     text
+}
+
+priv fn push_table_column_permissions(
+    mut text: str,
+    permissions: [bloodpbi.model.ColumnPermission],
+    table: str,
+    mut emitted: Vec<bool>,
+) {
+    for index in 0..permissions.len() {
+        if emitted[index] || permissions[index].table != table { continue }
+        push_header(mut text, 2, "columnPermission", permissions[index].column, "")
+        push_expression(mut text, 2, permissions[index].metadata_permission)
+        emitted[index] = true
+    }
 }
 
 priv fn table_text(table: bloodpbi.model.Table) -> str {

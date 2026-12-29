@@ -258,6 +258,9 @@ priv fn locate_model(
 ) -> ModelPart needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     try {
         let head = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, bloodpbi.xpress9.BANNER_BYTES))?
+        if head.view_of().starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+            fail bloodpbi.frontend.Error.Encrypted { path: path.clone() }
+        }
         if bloodpbi.abf.detect_compression(head).is_some() { return ModelPart { offset: 0, size } }
 
         if head.view_of().starts_with(b"PK") {

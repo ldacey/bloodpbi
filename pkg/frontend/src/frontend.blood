@@ -6,6 +6,7 @@ priv const MAX_WHOLE_FILE_BYTES: u64 = 1_073_741_824
 
 /// Decodes one file. The content and the file name decide the format.
 pub fn decode(path: str, bytes: [u8]) -> bloodpbi.model.Artifact fails { Error } {
+    if is_ole2_container(bytes) { fail .Encrypted { path: path.clone() } }
     let .Some(kind) = detect_kind(path, bytes) else { fail .UnknownFormat { path: path.clone() } }
     decode_as(path, kind, bytes)?
 }
@@ -19,6 +20,7 @@ pub fn decode_at(
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> bloodpbi.model.Artifact fails { Error, E } {
     let head = read_file_bytes(path, 0, std.num.min(total_bytes, bloodpbi.xpress9.BANNER_BYTES), read_at)?
+    if is_ole2_container(head) { fail .Encrypted { path: path.clone() } }
     if archive_kind(path, head) is .Some(kind) {
         let archive = open_archive_at(total_bytes, read_at)?
         return decode_parts(path, kind, move archive, read_at)?
@@ -64,11 +66,20 @@ priv fn decode_as(
     kind: bloodpbi.model.ArtifactKind,
     bytes: [u8],
 ) -> bloodpbi.model.Artifact fails { Error } {
+    if is_ole2_container(bytes) { fail .Encrypted { path: path.clone() } }
     let artifact = bloodpbi.model.Artifact { kind, name: artifact_name(path) }
     match kind {
         .Pbix | .Pbit => {
             let archive = open_archive(bytes)?
             return decode_parts(path, kind, move archive, { at, count => bytes[at..at + count].to_vec() })?
+        }
+        .Vpax => {
+            let is_archive = bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+            if is_archive || has_extension(path, ".vpax") {
+                let archive = open_archive(bytes)?
+                return decode_parts(path, .Vpax, move archive, { at, count => bytes[at..at + count].to_vec() })?
+            }
+            add_vpax(mut artifact, path, bytes)?
         }
         .Pbip | .Pbir => {
             let files = [bloodpbi.model.VirtualFile { path: path.clone(), bytes: bytes.to_vec() }].to_vec()
@@ -117,6 +128,13 @@ priv fn add_dataflow(mut artifact: bloodpbi.model.Artifact, bytes: [u8]) fails {
     let decoded = bloodpbi.dataflow.parse_bytes(bytes) catch { cause => fail .Dataflow { cause } }
     artifact.semantic_model = decoded.semantic_model
     artifact.mashup = decoded.mashup
+}
+
+/// Adds the storage summary (and synthesized semantic model when Model.bim is absent) from DaxModel.json.
+priv fn add_vpax(mut artifact: bloodpbi.model.Artifact, path: str, bytes: [u8]) fails { Error } {
+    let decoded = parse_vpax(path, bytes)?
+    artifact.storage = .Some(decoded.storage)
+    if artifact.semantic_model.is_none() { artifact.semantic_model = .Some(decoded.model) }
 }
 
 /// Adds the model and the storage of a DataModel part.

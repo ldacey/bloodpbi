@@ -223,12 +223,34 @@ priv fn read_relationship(
     }
 }
 
+/// One tablePermissions object with its nested columnPermissions.
+priv struct ParsedTablePermission {
+    table: str
+    filter_expression: str
+    column_permissions: Vec<bloodpbi.model.ColumnPermission>
+}
+
 priv fn read_role(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Role fails { Error } {
+    let parsed = read_list(node, "tablePermissions", path, read_table_permission)?
+    let table_permissions: Vec<bloodpbi.model.TablePermission> = []
+    let column_permissions: Vec<bloodpbi.model.ColumnPermission> = []
+    for permission in parsed {
+        if !permission.filter_expression.is_empty() || permission.column_permissions.is_empty() {
+            table_permissions.push(bloodpbi.model.TablePermission {
+                table: permission.table.clone()
+                filter_expression: permission.filter_expression.clone()
+            })
+        }
+        for column_permission in permission.column_permissions {
+            column_permissions.push(column_permission.clone())
+        }
+    }
     bloodpbi.model.Role {
         name: required_text(node, "name", path)?
         description: text_of(node, "description", path)?
         model_permission: text_of(node, "modelPermission", path)?
-        table_permissions: read_list(node, "tablePermissions", path, read_table_permission)?
+        table_permissions
+        column_permissions
         members: read_list(node, "members", path, read_member)?
     }
 }
@@ -237,11 +259,17 @@ priv fn read_table_permission(
     node: std.json.DocNode,
     path: str,
     _index: u64,
-) -> bloodpbi.model.TablePermission fails { Error } {
-    bloodpbi.model.TablePermission {
-        table: required_text(node, "name", path)?
-        filter_expression: text_of(node, "filterExpression", path)?
-    }
+) -> ParsedTablePermission fails { Error } {
+    let table = required_text(node, "name", path)?
+    let filter_expression = text_of(node, "filterExpression", path)?
+    let column_permissions = read_list(node, "columnPermissions", path, { col_node, col_path, _col_index =>
+        bloodpbi.model.ColumnPermission {
+            table: table.clone()
+            column: required_text(col_node, "name", col_path)?
+            metadata_permission: text_of(col_node, "metadataPermission", col_path)?
+        }
+    })?
+    ParsedTablePermission { table, filter_expression, column_permissions }
 }
 
 priv fn read_member(node: std.json.DocNode, path: str, _index: u64) -> str fails { Error } {

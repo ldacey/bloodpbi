@@ -308,3 +308,49 @@ test "unknown enumeration names are refused" {
     assert failure_of("{\"tables\": [{\"name\": \"T\", \"partitions\": [{\"name\": \"P\", \"source\": {\"type\": \"x\"}}]}]}")
         == .Some(Error { kind: .UnknownValue, path: "tables[0].partitions[0].source.type" })
 }
+
+test "reads column permissions on roles with and without row filters" {
+    let text = """
+        {
+          "model": {
+            "roles": [
+              {
+                "name": "Analyst",
+                "modelPermission": "read",
+                "tablePermissions": [
+                  {
+                    "name": "Sales",
+                    "filterExpression": "[Region] = \\"North\\"",
+                    "columnPermissions": [
+                      { "name": "Margin", "metadataPermission": "none" }
+                    ]
+                  },
+                  {
+                    "name": "Cost",
+                    "columnPermissions": [
+                      { "name": "UnitCost", "metadataPermission": "none" },
+                      { "name": "Category", "metadataPermission": "read" }
+                    ]
+                  },
+                  { "name": "Date" }
+                ]
+              }
+            ]
+          }
+        }
+        """
+    let model = parse(text)?
+    assert model.roles == [bloodpbi.model.Role {
+        name: "Analyst"
+        model_permission: "read"
+        table_permissions: [
+            bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region] = \"North\"" },
+            bloodpbi.model.TablePermission { table: "Date" },
+        ]
+        column_permissions: [
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Cost", column: "UnitCost", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Cost", column: "Category", metadata_permission: "read" },
+        ]
+    }]
+}

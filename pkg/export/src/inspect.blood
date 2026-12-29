@@ -69,6 +69,11 @@ priv fn put_model_fields(mut json: JsonWriter, model: bloodpbi.model.SemanticMod
             put_text(mut json, "table", permission.table)
             put_text(mut json, "filter_expression", permission.filter_expression)
         }
+        put_objects(mut json, "column_permissions", role.column_permissions) { mut json, permission =>
+            put_text(mut json, "table", permission.table)
+            put_text(mut json, "column", permission.column)
+            put_text(mut json, "metadata_permission", permission.metadata_permission)
+        }
         put_texts(mut json, "members", role.members)
     }
     put_objects(mut json, "expressions", model.expressions) { mut json, shared =>

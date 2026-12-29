@@ -362,3 +362,13 @@ test "a malformed file list is refused at its item" {
     let bad_content = list_failure(r#"[{"path":"a","base64":"?"}]"#)
     assert bad_content is .Some(.FileList { fault: .InvalidBase64, .. })
 }
+
+test "OLE2 sensitivity-label encrypted pbix and pbit files fail with Encrypted" {
+    let ole2: Vec<u8> = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert (try decode("Confidential.pbix", ole2)).err() == .Some(.Encrypted { path: "Confidential.pbix" })
+    assert (try decode("Confidential.pbit", ole2)).err() == .Some(.Encrypted { path: "Confidential.pbit" })
+    assert (try decode_with_hint("Confidential.pbix", "pbix", ole2)).err()
+        == .Some(.Encrypted { path: "Confidential.pbix" })
+    let streamed = try decode_at("Confidential.pbix", ole2.len(), { at, count => ole2[at..at + count].to_vec() })
+    assert streamed.err() == .Some(.Encrypted { path: "Confidential.pbix" })
+}

@@ -1,0 +1,542 @@
+/// Decodes VertiPaq Analyzer (.vpax) DaxModel.json files into semantic models and storage summaries.
+namespace bloodpbi.frontend
+
+/// The semantic model and storage footprint extracted from DaxModel.json.
+priv struct DecodedVpax {
+    model: bloodpbi.model.SemanticModel
+    storage: bloodpbi.model.StorageSummary
+}
+
+/// Whether a JSON root object looks like a VertiPaq Analyzer DaxModel.json document.
+priv fn is_vpax_json(root: std.json.DocNode) -> bool {
+    if !root.is_object() { return false }
+
+    let has_wrapper = vpax_field(root, "DaxModel", "daxModel").is_some()
+    let model_root = if vpax_field(root, "DaxModel", "daxModel") is .Some(inner) && inner.is_object() {
+        inner
+    } else {
+        root
+    }
+    let .Some(tables) = vpax_field(model_root, "Tables", "tables") else { return false }
+    if !tables.is_array() { return false }
+
+    let has_model_name = vpax_field(model_root, "ModelName", "modelName").is_some()
+    let has_compat = vpax_field(model_root, "CompatibilityLevel", "compatibilityLevel").is_some()
+    let has_header = has_wrapper || has_model_name || has_compat
+    if !has_header { return false }
+
+    let has_any_table = false
+    let has_vpax_table = false
+    let elems = tables.elems()
+    while elems.next(tables) is .Some(table_node) {
+        has_any_table = true
+        if !table_node.is_object() { continue }
+        let has_metric = vpax_field_any(table_node, [
+            "ColumnsCardinality",
+            "columnsCardinality",
+            "RowsCount",
+            "rowsCount",
+            "TotalSize",
+            "totalSize",
+            "ColumnsTotalSize",
+            "columnsTotalSize",
+            "TableName",
+            "tableName",
+            "RelationshipsSize",
+            "relationshipsSize",
+        ]).is_some()
+        if has_metric {
+            has_vpax_table = true
+            break
+        }
+    }
+    if has_any_table { return has_vpax_table }
+
+    model_root.get("Tables").is_some() && (has_wrapper || has_model_name || model_root.get("CompatibilityLevel").is_some())
+}
+
+/// Parses a DaxModel.json document into a SemanticModel and StorageSummary.
+priv fn parse_vpax(path: str, bytes: [u8]) -> DecodedVpax fails { Error } {
+    let text = bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail .Vpax { fault: .InvalidText, path: path.clone(), at }
+    }
+    let document = std.json.Doc.parse(text) catch {
+        std.json.Bad { at, .. } => fail .Vpax { fault: .InvalidJson, path: path.clone(), at }
+    }
+
+    let root = document.root()
+    if !root.is_object() { fail .Vpax { fault: .WrongType, path: path.clone(), at: 0 } }
+
+    let model_root = if vpax_field(root, "DaxModel", "daxModel") is .Some(inner) && inner.is_object() {
+        inner
+    } else {
+        root
+    }
+    let .Some(tables_node) = vpax_field(model_root, "Tables", "tables") else {
+        fail .Vpax { fault: .MissingTables, path: path.clone(), at: 0 }
+    }
+    if !tables_node.is_array() { fail .Vpax { fault: .WrongType, path: path.clone(), at: 0 } }
+
+    let model = bloodpbi.model.SemanticModel {
+        name: vpax_name(model_root, ["ModelName", "modelName", "Name", "name"])
+        description: vpax_text(model_root, ["Description", "description"])
+        culture: vpax_text(model_root, ["Culture", "culture"])
+        compatibility_level: vpax_u64(model_root, ["CompatibilityLevel", "compatibilityLevel"])
+    }
+    let storage = bloodpbi.model.StorageSummary { compression: "vpax" }
+
+    let table_elems = tables_node.elems()
+    while table_elems.next(tables_node) is .Some(table_node) {
+        if !table_node.is_object() { continue }
+        add_vpax_table(mut model, mut storage, table_node)
+    }
+
+    if vpax_field(model_root, "Columns", "columns") is .Some(columns_node) && columns_node.is_array() {
+        let column_elems = columns_node.elems()
+        while column_elems.next(columns_node) is .Some(column_node) {
+            if !column_node.is_object() { continue }
+            let table_name = vpax_name(column_node, ["TableName", "tableName"])
+            if table_name.is_empty() { continue }
+            let table_index = ensure_vpax_table(mut model, mut storage, table_name)
+            add_vpax_column(mut model.tables[table_index], mut storage.tables[table_index], column_node)
+        }
+    }
+
+    if vpax_field(model_root, "Measures", "measures") is .Some(measures_node) && measures_node.is_array() {
+        let measure_elems = measures_node.elems()
+        while measure_elems.next(measures_node) is .Some(measure_node) {
+            if !measure_node.is_object() { continue }
+            let table_name = vpax_name(measure_node, ["TableName", "tableName"])
+            if table_name.is_empty() { continue }
+            let table_index = ensure_vpax_table(mut model, mut storage, table_name)
+            add_vpax_measure(mut model.tables[table_index], measure_node)
+        }
+    }
+
+    if vpax_field(model_root, "Relationships", "relationships") is .Some(rels_node) && rels_node.is_array() {
+        let rel_elems = rels_node.elems()
+        while rel_elems.next(rels_node) is .Some(rel_node) {
+            if !rel_node.is_object() { continue }
+            if read_vpax_relationship(rel_node) is .Some(relationship) { model.relationships.push(relationship) }
+        }
+    }
+
+    if vpax_field(model_root, "Roles", "roles") is .Some(roles_node) && roles_node.is_array() {
+        let role_elems = roles_node.elems()
+        while role_elems.next(roles_node) is .Some(role_node) {
+            if !role_node.is_object() { continue }
+            if read_vpax_role(role_node) is .Some(role) { model.roles.push(role) }
+        }
+    }
+
+    DecodedVpax { model, storage }
+}
+
+priv fn ensure_vpax_table(
+    mut model: bloodpbi.model.SemanticModel,
+    mut storage: bloodpbi.model.StorageSummary,
+    name: str,
+) -> u64 {
+    if model.find_table_index(name) is .Some(index) { return index }
+    let index = model.tables.len()
+    model.tables.push(bloodpbi.model.Table { name: name.clone() })
+    storage.tables.push(bloodpbi.model.TableFootprint { table: name.clone() })
+    index
+}
+
+priv fn add_vpax_table(
+    mut model: bloodpbi.model.SemanticModel,
+    mut storage: bloodpbi.model.StorageSummary,
+    node: std.json.DocNode,
+) {
+    let name = vpax_name(node, ["TableName", "tableName", "Name", "name"])
+    if name.is_empty() { return }
+
+    let table = bloodpbi.model.Table {
+        name: name.clone()
+        description: vpax_text(node, ["Description", "description"])
+        data_category: vpax_text(node, ["DataCategory", "dataCategory"])
+        is_hidden: vpax_bool(node, ["IsHidden", "isHidden"], false)
+        is_private: vpax_bool(node, ["IsPrivate", "isPrivate"], false)
+    }
+    let footprint = bloodpbi.model.TableFootprint {
+        table: name.clone()
+        row_count: vpax_u64(node, ["RowsCount", "rowsCount"])
+        relationship_bytes: vpax_u64(node, ["RelationshipsSize", "relationshipsSize"])
+        user_hierarchy_bytes: vpax_u64(node, ["UserHierarchiesSize", "userHierarchiesSize"])
+    }
+
+    if vpax_field(node, "Partitions", "partitions") is .Some(parts_node) && parts_node.is_array() {
+        let part_elems = parts_node.elems()
+        while part_elems.next(parts_node) is .Some(part_node) {
+            if !part_node.is_object() { continue }
+            table.partitions.push(read_vpax_partition(part_node, name))
+        }
+    }
+
+    let table_expression = vpax_expression(node, ["TableExpression", "tableExpression"])
+    if !table_expression.is_empty() && !table.partitions.any({ partition => partition.kind is .Calculated }) {
+        table.partitions.push(bloodpbi.model.Partition {
+            name: name.clone()
+            kind: .Calculated
+            mode: .Import
+            expression: table_expression
+        })
+    }
+
+    if vpax_field(node, "Columns", "columns") is .Some(cols_node) && cols_node.is_array() {
+        let col_elems = cols_node.elems()
+        while col_elems.next(cols_node) is .Some(col_node) {
+            if !col_node.is_object() { continue }
+            add_vpax_column(mut table, mut footprint, col_node)
+        }
+    }
+
+    if vpax_field(node, "Measures", "measures") is .Some(measures_node) && measures_node.is_array() {
+        let measure_elems = measures_node.elems()
+        while measure_elems.next(measures_node) is .Some(measure_node) {
+            if !measure_node.is_object() { continue }
+            add_vpax_measure(mut table, measure_node)
+        }
+    }
+
+    model.tables.push(table)
+    storage.tables.push(footprint)
+}
+
+priv fn read_vpax_partition(node: std.json.DocNode, table_name: str) -> bloodpbi.model.Partition {
+    let raw_name = vpax_name(node, ["PartitionName", "partitionName", "Name", "name"])
+    let name = if raw_name.is_empty() { table_name.clone() } else { raw_name }
+    let expression = vpax_expression(node, ["QueryDefinition", "queryDefinition", "Expression", "expression"])
+    let mode = parse_vpax_storage_mode(vpax_field_any(node, ["Mode", "mode"]))
+    let kind = parse_vpax_partition_kind(vpax_field_any(node, ["PartitionType", "partitionType", "Type", "type"]))
+    bloodpbi.model.Partition { name, kind, mode, expression }
+}
+
+priv fn add_vpax_column(
+    mut table: bloodpbi.model.Table,
+    mut footprint: bloodpbi.model.TableFootprint,
+    node: std.json.DocNode,
+) {
+    let raw_name = vpax_name(node, ["ColumnName", "columnName", "Name", "name"])
+    let name = strip_table_prefix(raw_name, table.name)
+    if name.is_empty() || table.find_column_index(name).is_some() { return }
+
+    let expression = vpax_expression(node, ["ColumnExpression", "columnExpression", "Expression", "expression"])
+    let sort_by = strip_table_prefix(
+        vpax_name(node, ["SortByColumnName", "sortByColumnName", "SortByColumn", "sortByColumn"]),
+        table.name,
+    )
+    let data_type = parse_vpax_data_type(vpax_field_any(node, ["DataType", "dataType"]))
+    let kind = parse_vpax_column_kind(vpax_field_any(node, ["ColumnType", "columnType", "Type", "type"]), expression)
+    table.columns.push(bloodpbi.model.Column {
+        name: name.clone()
+        kind
+        data_type
+        expression
+        description: vpax_text(node, ["Description", "description"])
+        format_string: vpax_text(node, ["FormatString", "formatString"])
+        display_folder: vpax_text(node, ["DisplayFolder", "displayFolder"])
+        sort_by_column: sort_by
+        is_hidden: vpax_bool(node, ["IsHidden", "isHidden"], false)
+        is_key: vpax_bool(node, ["IsKey", "isKey"], false)
+        is_nullable: vpax_bool(node, ["IsNullable", "isNullable"], true)
+    })
+
+    footprint.columns.push(bloodpbi.model.ColumnFootprint {
+        column: name
+        encoding_hint: parse_vpax_encoding(vpax_field_any(node, ["Encoding", "encoding"]))
+        distinct_count: vpax_u64(node, ["ColumnCardinality", "columnCardinality", "Cardinality", "cardinality"])
+        data_bytes: vpax_u64(node, ["DataSize", "dataSize"])
+        dictionary_bytes: vpax_u64(node, ["DictionarySize", "dictionarySize"])
+        hierarchy_bytes: vpax_u64(node, ["HierarchiesSize", "hierarchiesSize"])
+    })
+}
+
+priv fn add_vpax_measure(mut table: bloodpbi.model.Table, node: std.json.DocNode) {
+    let raw_name = vpax_name(node, ["MeasureName", "measureName", "Name", "name"])
+    let name = strip_table_prefix(raw_name, table.name)
+    if name.is_empty() || table.find_measure_index(name).is_some() { return }
+
+    let data_type = parse_vpax_data_type(vpax_field_any(node, ["DataType", "dataType"]))
+    table.measures.push(bloodpbi.model.Measure {
+        name
+        expression: vpax_expression(node, ["MeasureExpression", "measureExpression", "Expression", "expression"])
+        description: vpax_text(node, ["Description", "description"])
+        format_string: vpax_text(node, ["FormatString", "formatString"])
+        format_string_expression: vpax_expression(node, ["FormatStringExpression", "formatStringExpression"])
+        display_folder: vpax_text(node, ["DisplayFolder", "displayFolder"])
+        data_type
+        is_hidden: vpax_bool(node, ["IsHidden", "isHidden"], false)
+    })
+}
+
+priv fn read_vpax_relationship(node: std.json.DocNode) -> Option<bloodpbi.model.Relationship> {
+    let from_table = vpax_name(node, ["FromTableName", "fromTableName", "FromTable", "fromTable"])
+    let raw_from_column = vpax_name(node, ["FromColumnName", "fromColumnName", "FromColumn", "fromColumn"])
+    let (resolved_from_table, from_column) = resolve_column_endpoint(from_table, raw_from_column)
+
+    let to_table = vpax_name(node, ["ToTableName", "toTableName", "ToTable", "toTable"])
+    let raw_to_column = vpax_name(node, ["ToColumnName", "toColumnName", "ToColumn", "toColumn"])
+    let (resolved_to_table, to_column) = resolve_column_endpoint(to_table, raw_to_column)
+
+    if resolved_from_table.is_empty() || from_column.is_empty() || resolved_to_table.is_empty() || to_column.is_empty() {
+        return .None
+    }
+
+    let from_card = parse_vpax_cardinality(
+        vpax_field_any(node, ["FromCardinality", "fromCardinality", "FromCardinalityType", "fromCardinalityType"]),
+        .Many,
+    )
+    let to_card = parse_vpax_cardinality(
+        vpax_field_any(node, ["ToCardinality", "toCardinality", "ToCardinalityType", "toCardinalityType"]),
+        .One,
+    )
+    let cross_filter = parse_vpax_cross_filter(
+        vpax_field_any(node, ["CrossFilteringBehavior", "crossFilteringBehavior"]),
+    )
+    .Some(bloodpbi.model.Relationship {
+        name: vpax_name(node, ["Name", "name"])
+        from_table: resolved_from_table
+        from_column
+        to_table: resolved_to_table
+        to_column
+        from_cardinality: from_card
+        to_cardinality: to_card
+        cross_filter
+        is_active: vpax_bool(node, ["IsActive", "isActive"], true)
+        relies_on_referential_integrity: vpax_bool(
+            node,
+            ["RelyOnReferentialIntegrity", "relyOnReferentialIntegrity"],
+            false,
+        )
+    })
+}
+
+priv fn read_vpax_role(node: std.json.DocNode) -> Option<bloodpbi.model.Role> {
+    let name = vpax_name(node, ["RoleName", "roleName", "Name", "name"])
+    if name.is_empty() { return .None }
+
+    let role = bloodpbi.model.Role {
+        name
+        description: vpax_text(node, ["Description", "description"])
+        model_permission: vpax_text(node, ["ModelPermission", "modelPermission"])
+    }
+    if vpax_field(node, "TablePermissions", "tablePermissions") is .Some(perms_node) && perms_node.is_array() {
+        let elems = perms_node.elems()
+        while elems.next(perms_node) is .Some(perm_node) {
+            if !perm_node.is_object() { continue }
+            let table = vpax_name(perm_node, ["TableName", "tableName", "Name", "name"])
+            if table.is_empty() { continue }
+            let filter_expression = vpax_expression(perm_node, ["FilterExpression", "filterExpression"])
+            let has_col_perms = false
+            if vpax_field(perm_node, "ColumnPermissions", "columnPermissions") is .Some(cols_node) && cols_node.is_array() {
+                let col_elems = cols_node.elems()
+                while col_elems.next(cols_node) is .Some(col_node) {
+                    if !col_node.is_object() { continue }
+                    let column = strip_table_prefix(
+                        vpax_name(col_node, ["ColumnName", "columnName", "Name", "name"]),
+                        table,
+                    )
+                    if column.is_empty() { continue }
+                    role.column_permissions.push(bloodpbi.model.ColumnPermission {
+                        table: table.clone()
+                        column
+                        metadata_permission: vpax_text(col_node, ["MetadataPermission", "metadataPermission"])
+                    })
+                    has_col_perms = true
+                }
+            }
+            if !filter_expression.is_empty() || !has_col_perms {
+                role.table_permissions.push(bloodpbi.model.TablePermission { table, filter_expression })
+            }
+        }
+    }
+    if vpax_field(node, "Members", "members") is .Some(members_node) && members_node.is_array() {
+        let elems = members_node.elems()
+        while elems.next(members_node) is .Some(member_node) {
+            let member = if member_node.is_object() {
+                vpax_name(member_node, ["MemberName", "memberName", "MemberId", "memberId", "Name", "name"])
+            } else {
+                vpax_node_text(member_node)
+            }
+            if !member.is_empty() { role.members.push(member) }
+        }
+    }
+    .Some(role)
+}
+
+/// Strips a leading Table[ or 'Table'[ and trailing ] from a column name when present.
+priv fn strip_table_prefix(column_name: str, table_name: str) -> str {
+    if !column_name.ends_with("]") || table_name.is_empty() { return column_name.clone() }
+
+    let plain = "$table_name["
+    if column_name.len() > plain.len() + 1
+        && bloodpbi.model.eq_ignore_ascii_case(column_name[..plain.len()], plain) {
+        return column_name[plain.len()..column_name.len() - 1].clone()
+    }
+    let quoted = "'$table_name'["
+    if column_name.len() > quoted.len() + 1
+        && bloodpbi.model.eq_ignore_ascii_case(column_name[..quoted.len()], quoted) {
+        return column_name[quoted.len()..column_name.len() - 1].clone()
+    }
+    column_name.clone()
+}
+
+/// Resolves a relationship endpoint where the column may carry a Table[Column] wrapper.
+priv fn resolve_column_endpoint(table_name: str, raw_column: str) -> (str, str) {
+    if !table_name.is_empty() { return (table_name.clone(), strip_table_prefix(raw_column, table_name)) }
+    if !raw_column.ends_with("]") { return ("", raw_column.clone()) }
+
+    let open = raw_column.find("[") catch { std.NotFound {} => return ("", raw_column.clone()) }
+    if open == 0 || open + 1 >= raw_column.len() - 1 { return ("", raw_column.clone()) }
+
+    let parsed_table = raw_column[..open].clone()
+    if parsed_table.len() >= 2 && parsed_table.starts_with("'") && parsed_table.ends_with("'") {
+        parsed_table = parsed_table[1..parsed_table.len() - 1].clone()
+    }
+    (parsed_table, raw_column[open + 1..raw_column.len() - 1].clone())
+}
+
+priv fn vpax_field(node: std.json.DocNode, primary: str, alternate: str) -> Option<std.json.DocNode> from { node } {
+    if node.get(primary) is .Some(found) && !found.is_null() { return .Some(found) }
+    if !alternate.is_empty() && node.get(alternate) is .Some(found) && !found.is_null() { return .Some(found) }
+    .None
+}
+
+priv fn vpax_field_any(node: std.json.DocNode, keys: [str]) -> Option<std.json.DocNode> from { node } {
+    for key in keys {
+        if node.get(key) is .Some(found) && !found.is_null() { return .Some(found) }
+    }
+    .None
+}
+
+priv fn vpax_node_text(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(text) { return text }
+    if node.is_array() {
+        let joined = ""
+        let first = true
+        let elems = node.elems()
+        while elems.next(node) is .Some(item) {
+            if item.as_str() is .Some(line) {
+                if !first { joined.push("\n") }
+                joined.push(line)
+                first = false
+            }
+        }
+        return joined
+    }
+    ""
+}
+
+priv fn vpax_name(node: std.json.DocNode, keys: [str]) -> str {
+    let .Some(found) = vpax_field_any(node, keys) else { return "" }
+    if found.is_object() {
+        if vpax_field(found, "Name", "name") is .Some(inner) { return vpax_node_text(inner) }
+        return ""
+    }
+    vpax_node_text(found)
+}
+
+priv fn vpax_expression(node: std.json.DocNode, keys: [str]) -> str {
+    let .Some(found) = vpax_field_any(node, keys) else { return "" }
+    if found.is_object() {
+        if vpax_field(found, "Expression", "expression") is .Some(inner) { return vpax_node_text(inner) }
+        return ""
+    }
+    vpax_node_text(found)
+}
+
+priv fn vpax_text(node: std.json.DocNode, keys: [str]) -> str {
+    let .Some(found) = vpax_field_any(node, keys) else { return "" }
+    vpax_node_text(found)
+}
+
+priv fn vpax_u64(node: std.json.DocNode, keys: [str]) -> u64 {
+    let .Some(found) = vpax_field_any(node, keys) else { return 0 }
+    found.as_u64() ?? 0
+}
+
+priv fn vpax_bool(node: std.json.DocNode, keys: [str], fallback: bool) -> bool {
+    let .Some(found) = vpax_field_any(node, keys) else { return fallback }
+    found.as_bool() ?? fallback
+}
+
+priv fn parse_vpax_data_type(node: Option<std.json.DocNode>) -> bloodpbi.model.DataType {
+    let .Some(found) = node else { return .Unknown }
+    if found.as_i64() is .Some(code) { return bloodpbi.model.DataType.from_tmschema_code(code) ?? .Unknown }
+    match bloodpbi.model.to_ascii_lower(vpax_node_text(found)) {
+        "int64" | "integer" | "wholenumber" => .Int64,
+        "double" | "real" => .Double,
+        "decimal" | "currency" => .Decimal,
+        "boolean" | "bool" => .Boolean,
+        "datetime" | "date" => .DateTime,
+        "string" | "text" => .String,
+        "binary" => .Binary,
+        "variant" => .Variant,
+        "automatic" => .Automatic,
+        _ => .Unknown,
+    }
+}
+
+priv fn parse_vpax_column_kind(node: Option<std.json.DocNode>, expression: str) -> bloodpbi.model.ColumnKind {
+    if node is .Some(found) {
+        if found.as_i64() is .Some(code) { return bloodpbi.model.ColumnKind.from_tmschema_code(code) ?? .Data }
+        match bloodpbi.model.to_ascii_lower(vpax_node_text(found)) {
+            "rownumber" => return .RowNumber,
+            "calculated" => return .Calculated,
+            "calculatedtablecolumn" => return .CalculatedTableColumn,
+            "data" => return .Data,
+            _ => {}
+        }
+    }
+    if expression.is_empty() { .Data } else { .Calculated }
+}
+
+priv fn parse_vpax_storage_mode(node: Option<std.json.DocNode>) -> bloodpbi.model.StorageMode {
+    let .Some(found) = node else { return .Default }
+    if found.as_i64() is .Some(code) { return bloodpbi.model.StorageMode.from_tmschema_code(code) ?? .Default }
+    bloodpbi.model.StorageMode.from_name(vpax_node_text(found)) ?? .Default
+}
+
+priv fn parse_vpax_partition_kind(node: Option<std.json.DocNode>) -> bloodpbi.model.PartitionKind {
+    let .Some(found) = node else { return .M }
+    if found.as_i64() is .Some(code) { return bloodpbi.model.PartitionKind.from_tmschema_code(code) ?? .M }
+    bloodpbi.model.PartitionKind.from_name(vpax_node_text(found)) ?? .M
+}
+
+priv fn parse_vpax_encoding(node: Option<std.json.DocNode>) -> str {
+    let .Some(found) = node else { return "" }
+    if found.as_i64() is .Some(code) {
+        return match code {
+            1 => "Hash",
+            2 => "Value",
+            _ => "",
+        }
+    }
+    vpax_node_text(found)
+}
+
+priv fn parse_vpax_cardinality(
+    node: Option<std.json.DocNode>,
+    fallback: bloodpbi.model.Cardinality,
+) -> bloodpbi.model.Cardinality {
+    let .Some(found) = node else { return fallback }
+    if found.as_i64() is .Some(code) { return bloodpbi.model.Cardinality.from_tmschema_code(code) ?? fallback }
+    match bloodpbi.model.to_ascii_lower(vpax_node_text(found)) {
+        "one" => .One,
+        "many" => .Many,
+        "none" => .None,
+        _ => fallback,
+    }
+}
+
+priv fn parse_vpax_cross_filter(node: Option<std.json.DocNode>) -> bloodpbi.model.CrossFilter {
+    let .Some(found) = node else { return .OneDirection }
+    if found.as_i64() is .Some(code) { return bloodpbi.model.CrossFilter.from_tmschema_code(code) ?? .OneDirection }
+    match bloodpbi.model.to_ascii_lower(vpax_node_text(found)) {
+        "bothdirections" | "twoway" | "both" => .BothDirections,
+        "automatic" => .Automatic,
+        _ => .OneDirection,
+    }
+}

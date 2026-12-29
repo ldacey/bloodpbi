@@ -480,9 +480,17 @@ priv fn parse_role(document: Document, mut at: u64, entry: Entry) -> bloodpbi.mo
             "description" => role.description = take_text(document, mut at, child)?,
             "tablepermission" => {
                 let (table, filter_expression) = take_expression_header(document, mut at, child)?
-                role.table_permissions.push(bloodpbi.model.TablePermission { table, filter_expression })
-                while next_entry(document, mut at, level + 2)? is .Some(_) {
-                    skip_entry(document, mut at)?
+                let has_column_permissions = false
+                while next_entry(document, mut at, level + 2)? is .Some(grandchild) {
+                    if grandchild.key == "columnpermission" {
+                        role.column_permissions.push(parse_column_permission(document, mut at, grandchild, table)?)
+                        has_column_permissions = true
+                    } else {
+                        skip_entry(document, mut at)?
+                    }
+                }
+                if !filter_expression.is_empty() || !has_column_permissions {
+                    role.table_permissions.push(bloodpbi.model.TablePermission { table, filter_expression })
                 }
             }
             "member" => {
@@ -493,6 +501,28 @@ priv fn parse_role(document: Document, mut at: u64, entry: Entry) -> bloodpbi.mo
         }
     }
     role
+}
+
+priv fn parse_column_permission(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    table: str,
+) -> bloodpbi.model.ColumnPermission fails { Error } {
+    let level = document.lines[at].level
+    let (column, metadata_permission) = take_expression_header(document, mut at, entry)?
+    let permission = bloodpbi.model.ColumnPermission {
+        table: table.clone()
+        column
+        metadata_permission
+    }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "metadatapermission" => permission.metadata_permission = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    permission
 }
 
 priv fn parse_shared_expression(

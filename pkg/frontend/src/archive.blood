@@ -196,12 +196,17 @@ priv fn decode_parts(
     let artifact = bloodpbi.model.Artifact { kind, name: artifact_name(path) }
     if archive.data_model is .Some(data_model) {
         if parts.model is .Some(other) { fail .Ambiguous { first: DATA_MODEL_NAME, second: other.path.clone() } }
+        if parts.vpax is .Some(vpax_index) {
+            fail .Ambiguous { first: DATA_MODEL_NAME, second: archive.files[vpax_index].path.clone() }
+        }
         artifact.kind = .Pbix
         if data_model.method is .Stored {
             add_data_model_at(mut artifact, data_model.size, { at, count => read_at(data_model.offset + at, count)? })?
         } else {
             add_data_model(mut artifact, data_model.unpack_at(read_at)?)?
         }
+    } else if parts.vpax.is_some() {
+        artifact.kind = .Vpax
     } else if parts.model.is_some() {
         artifact.kind = .Pbit
     }

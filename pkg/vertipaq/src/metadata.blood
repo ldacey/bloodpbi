@@ -345,6 +345,14 @@ priv fn add_relationships(mut model: bloodpbi.model.SemanticModel, index: ModelI
     }
 }
 
+/// One TablePermission row before its ColumnPermission children are attached.
+priv struct PendingTablePermission {
+    role: u64
+    table: u64
+    filter_expression: str
+    has_column_permissions: bool = false
+}
+
 priv fn add_roles(
     mut model: bloodpbi.model.SemanticModel,
     index: ModelIndex,
@@ -368,14 +376,61 @@ priv fn add_roles(
     }
 
     let permissions = read_optional(bytes, database, "TablePermission")?
+    let pending: Vec<PendingTablePermission> = []
+    let permission_slots: Vec<IdItem<u64>> = []
     for row in permissions.rows {
         let .Some(role) = find_id(roles, id_of(permissions, row, "RoleID")) else { continue }
         let .Some(owner) = find_id(index.tables, id_of(permissions, row, "TableID")) else { continue }
-        let name = model.tables[owner].name.clone()
-        model.roles[role].table_permissions.push(bloodpbi.model.TablePermission {
-            table: name
+        permission_slots.push(IdItem { id: id_of(permissions, row, "ID"), value: pending.len() })
+        pending.push(PendingTablePermission {
+            role
+            table: owner
             filter_expression: text_of(permissions, row, "FilterExpression")
         })
+    }
+
+    let permission_index = index_ids(move permission_slots)
+    let column_permissions = read_optional(bytes, database, "ColumnPermission")?
+    let table_permission_id = column_permissions.find_column("TablePermissionID")
+    let column_id = column_permissions.find_column("ColumnID")
+    let metadata_permission_col = column_permissions.find_column("MetadataPermission")
+    for row in column_permissions.rows {
+        let .Some(position) = find_id(permission_index, id_at(row, table_permission_id)) else { continue }
+        let .Some(slot) = find_id(index.columns, id_at(row, column_id)) else { continue }
+        let metadata_permission = if integer_at(row, metadata_permission_col) is .Some(code) {
+            metadata_permission_name(code)
+        } else {
+            ""
+        }
+        if metadata_permission.is_empty() { continue }
+        let role = pending[position].role
+        let table_name = model.tables[pending[position].table].name.clone()
+        let column_name = model.tables[slot.table].columns[slot.column].name.clone()
+        model.roles[role].column_permissions.push(bloodpbi.model.ColumnPermission {
+            table: table_name
+            column: column_name
+            metadata_permission
+        })
+        pending[position].has_column_permissions = true
+    }
+
+    for entry in pending {
+        if !entry.filter_expression.is_empty() || !entry.has_column_permissions {
+            model.roles[entry.role].table_permissions.push(bloodpbi.model.TablePermission {
+                table: model.tables[entry.table].name.clone()
+                filter_expression: entry.filter_expression.clone()
+            })
+        }
+    }
+}
+
+/// The TMSL spelling of a metadata permission code, or an empty string for an unknown code.
+priv fn metadata_permission_name(code: i64) -> str {
+    match code {
+        0 => "default",
+        1 => "none",
+        2 => "read",
+        _ => "",
     }
 }
 

@@ -1,0 +1,250 @@
+/// Tests for VertiPaq Analyzer (.vpax) archive and DaxModel.json decoding.
+namespace bloodpbi.frontend
+
+priv const VPAX_DAX_MODEL: str = """
+    {
+      "ModelName": "RetailVpax",
+      "Culture": "en-US",
+      "CompatibilityLevel": 1600,
+      "Tables": [
+        {
+          "TableName": "Sales",
+          "RowsCount": 50000,
+          "RelationshipsSize": 4096,
+          "UserHierarchiesSize": 1024,
+          "Description": "Sales facts",
+          "Partitions": [
+            {
+              "PartitionName": "Sales-2025",
+              "Mode": "Import",
+              "QueryDefinition": "let Source = 1 in Source"
+            }
+          ],
+          "Columns": [
+            {
+              "ColumnName": "Sales[OrderKey]",
+              "DataType": "Int64",
+              "ColumnType": "Data",
+              "Encoding": "Value",
+              "ColumnCardinality": 50000,
+              "DataSize": 400000,
+              "DictionarySize": 0,
+              "HierarchiesSize": 20000,
+              "IsKey": true,
+              "IsNullable": false
+            },
+            {
+              "ColumnName": "Amount",
+              "DataType": "Decimal",
+              "ColumnType": "Data",
+              "Encoding": "Hash",
+              "ColumnCardinality": 1200,
+              "DataSize": 120000,
+              "DictionarySize": 48000,
+              "HierarchiesSize": 16000,
+              "FormatString": "#,0.00"
+            },
+            {
+              "ColumnName": "Sales[Margin]",
+              "DataType": "Double",
+              "ColumnType": "Calculated",
+              "ColumnExpression": "[Amount] * 0.2",
+              "Encoding": "Hash",
+              "ColumnCardinality": 900,
+              "DataSize": 90000,
+              "DictionarySize": 32000,
+              "HierarchiesSize": 8000
+            }
+          ],
+          "Measures": [
+            {
+              "MeasureName": "Total Sales",
+              "MeasureExpression": "SUM(Sales[Amount])",
+              "FormatString": "$#,0",
+              "DisplayFolder": "KPIs",
+              "DataType": "Decimal"
+            }
+          ]
+        },
+        {
+          "TableName": "Date",
+          "RowsCount": 365,
+          "TableExpression": "CALENDARAUTO()",
+          "Columns": [
+            {
+              "ColumnName": "Date",
+              "DataType": "DateTime",
+              "ColumnType": "CalculatedTableColumn",
+              "Encoding": "Value",
+              "ColumnCardinality": 365,
+              "DataSize": 2920,
+              "DictionarySize": 0,
+              "HierarchiesSize": 1000
+            }
+          ]
+        }
+      ],
+      "Relationships": [
+        {
+          "FromTableName": "Sales",
+          "FromColumnName": "Sales[OrderKey]",
+          "ToTableName": "Date",
+          "ToColumnName": "Date[Date]",
+          "FromCardinality": "Many",
+          "ToCardinality": "One",
+          "CrossFilteringBehavior": "BothDirections",
+          "IsActive": true,
+          "RelyOnReferentialIntegrity": true
+        }
+      ],
+      "Roles": [
+        {
+          "RoleName": "Regional",
+          "ModelPermission": "read",
+          "TablePermissions": [
+            {
+              "TableName": "Sales",
+              "FilterExpression": "[Amount] > 0"
+            }
+          ]
+        }
+      ]
+    }
+    """
+
+test "a .vpax archive with DaxModel.json only builds both semantic model and storage" {
+    let bytes = archive_of([text_file("DaxModel.json", VPAX_DAX_MODEL)])?
+    let artifact = decode("exports/Retail.vpax", bytes)?
+    assert artifact.kind is .Vpax
+    assert artifact.name == "Retail.vpax"
+
+    let .Some(model) = artifact.semantic_model else { return assert false }
+    assert model.name == "RetailVpax"
+    assert model.culture == "en-US"
+    assert model.compatibility_level == 1600
+    assert [table.name.clone() for table in model.tables] == ["Sales", "Date"]
+    assert [col.name.clone() for col in model.tables[0].columns] == ["OrderKey", "Amount", "Margin"]
+    assert model.tables[0].columns[0].data_type is .Int64
+    assert model.tables[0].columns[0].is_key && !model.tables[0].columns[0].is_nullable
+    assert model.tables[0].columns[2].kind is .Calculated
+    assert model.tables[0].columns[2].expression == "[Amount] * 0.2"
+    assert model.tables[0].measures[0].name == "Total Sales"
+    assert model.tables[0].measures[0].expression == "SUM(Sales[Amount])"
+    assert model.tables[0].partitions[0].expression == "let Source = 1 in Source"
+    assert model.tables[1].partitions[0].kind is .Calculated
+    assert model.tables[1].partitions[0].expression == "CALENDARAUTO()"
+    assert model.relationships == [bloodpbi.model.Relationship {
+        name: ""
+        from_table: "Sales"
+        from_column: "OrderKey"
+        to_table: "Date"
+        to_column: "Date"
+        from_cardinality: .Many
+        to_cardinality: .One
+        cross_filter: .BothDirections
+        is_active: true
+        relies_on_referential_integrity: true
+    }]
+    assert model.roles == [bloodpbi.model.Role {
+        name: "Regional"
+        model_permission: "read"
+        table_permissions: [bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Amount] > 0" }]
+    }]
+
+    let .Some(storage) = artifact.storage else { return assert false }
+    assert storage.compression == "vpax"
+    assert storage.tables.len() == 2
+    assert storage.tables[0].row_count == 50_000
+    assert storage.tables[0].relationship_bytes == 4_096
+    assert storage.tables[0].user_hierarchy_bytes == 1_024
+    assert storage.tables[0].columns[1].distinct_count == 1_200
+    assert storage.tables[0].columns[1].encoding_hint == "Hash"
+    assert storage.total_bytes() == 743_040
+
+    let tmdl = bloodpbi.tmdl.emit(model)
+    assert bloodpbi.tmdl.parse(tmdl)? == model
+}
+
+test "a .vpax archive with both DaxModel.json and Model.bim uses Model.bim for the model and DaxModel.json for storage" {
+    let bytes = archive_of([
+        text_file("DaxModel.json", VPAX_DAX_MODEL),
+        text_file("Model.bim", MODEL_TMSL),
+    ])?
+    for name in ["Retail.vpax", "Retail.zip", ""] {
+        let artifact = decode(name, bytes)?
+        assert artifact.kind is .Vpax
+        let .Some(model) = artifact.semantic_model else { return assert false }
+        assert model.name == "Retail"
+        assert model.compatibility_level == 1567
+        assert [table.name.clone() for table in model.tables] == ["Sales"]
+        let .Some(storage) = artifact.storage else { return assert false }
+        assert storage.compression == "vpax"
+        assert storage.total_bytes() == 743_040
+    }
+    let streamed = decode_at("Retail.vpax", bytes.len(), { at, count => bytes[at..at + count].to_vec() })?
+    assert streamed == decode("Retail.vpax", bytes)?
+}
+
+test "standalone DaxModel.json supports camelCase, top-level arrays, DaxName objects, UTF-16LE and files_json" {
+    let camel_json = """
+        {
+          "modelName": {"name": "CamelModel"},
+          "compatibilityLevel": 1567,
+          "tables": [
+            {"tableName": {"Name": "Orders"}, "rowsCount": 100}
+          ],
+          "columns": [
+            {
+              "tableName": "Orders",
+              "columnName": {"Name": "Orders[Price]"},
+              "dataType": "Currency",
+              "cardinality": 50,
+              "dataSize": 1000,
+              "dictionarySize": 500,
+              "hierarchiesSize": 250
+            }
+          ],
+          "measures": [
+            {
+              "tableName": "Orders",
+              "measureName": {"Name": "Avg Price"},
+              "measureExpression": {"Expression": "AVERAGE(Orders[Price])"}
+            }
+          ]
+        }
+        """
+    let from_standalone = decode("export.json", camel_json)?
+    assert from_standalone.kind is .Vpax
+    assert table_names(from_standalone) == ["Orders"]
+    let .Some(model) = from_standalone.semantic_model else { return assert false }
+    assert model.name == "CamelModel"
+    assert model.tables[0].columns[0].name == "Price"
+    assert model.tables[0].columns[0].data_type is .Decimal
+    assert model.tables[0].measures[0].name == "Avg Price"
+    assert model.tables[0].measures[0].expression == "AVERAGE(Orders[Price])"
+    assert stored_bytes(from_standalone) == 1_750
+
+    let from_utf16 = decode("DaxModel.json", bloodpbi.model.encode_utf16le("\u{FEFF}$camel_json"))?
+    assert from_utf16.semantic_model == from_standalone.semantic_model
+    assert from_utf16.storage == from_standalone.storage
+
+    let from_hint = decode_with_hint("export", "vpax", camel_json)?
+    assert from_hint.kind is .Vpax
+    assert stored_bytes(from_hint) == 1_750
+
+    let files = decode_virtual_files_json(r#"[{"path":"DaxModel.json","text":"{\"ModelName\":\"FromFiles\",\"Tables\":[{\"TableName\":\"T\",\"RowsCount\":5,\"Columns\":[{\"ColumnName\":\"C\",\"DataSize\":12}]}]}"}]"#)?
+    let from_files = decode_files("bundle", move files)?
+    assert from_files.kind is .Vpax
+    assert table_names(from_files) == ["T"]
+    assert stored_bytes(from_files) == 12
+}
+
+test "damaged or ambiguous vpax inputs fail with typed errors" {
+    assert (try decode("DaxModel.json", "{")).err() is .Some(.Vpax { fault: .InvalidJson, .. })
+    assert (try decode("DaxModel.json", "[]")).err() is .Some(.Vpax { fault: .WrongType, .. })
+    assert (try decode("DaxModel.json", "{}")).err() is .Some(.Vpax { fault: .MissingTables, .. })
+    assert (try decode_with_hint("a", "vpax", b"\xFF\xFE{")).err() is .Some(.Vpax { fault: .InvalidText, .. })
+
+    let mixed = archive_of([text_file("DataModel", "a"), text_file("DaxModel.json", VPAX_DAX_MODEL)])?
+    assert (try decode("mixed.pbix", mixed)).err() == .Some(.Ambiguous { first: "DataModel", second: "DaxModel.json" })
+}

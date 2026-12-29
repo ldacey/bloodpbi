@@ -183,3 +183,44 @@ test "a database without the model tables is refused" {
     let failure = (try read_semantic_model(unpack(BASIC_DATABASE, BASIC_DATABASE_BYTES)?)).err()
     assert failure == .Some(Error { kind: .MissingTable, at: 0 })
 }
+
+/// A SQLite metadata database with TablePermission and ColumnPermission (OLS) rows.
+priv const OLS_DATABASE: str = """
+    ed164d6b134174265fbbd9122f265d22b44edb83294d056d3d89689a0f0d6dda9aa460951ed6ec341dd8ec86d949317a
+    4a05c1833fc09fd18be0dff022d893e04d104f7af0e2ec6cd26c3efa81048490c7eedbf7debc9d7933ef6b4a8f3708c3
+    68dfa2358da115e003108207080100a2fc55401742fc0d7878082e8628b8f9fe38c8091ffce5f032fce31213f8cf10f2
+    7314f4451c47c2ef803f13186fb80a436026a2ca5b865db0746c607379a71411b9f915c09f1c4d60fc20321506313912
+    89c872dab2d915250c54972d6906b61dff07a00ee009fc00df71620223871b6a14c0195e66c333820ff33e2887a7b60e
+    313dc09aae281deac6f450c51d9330c7778ad2a116625c31ee28c63d8a4a41a355622aedef4274a852aa66354c3e97fb
+    15f90f3e02f88aa3e3116db875df27a9aa0a8ff698f6dcc0e553e44f8fec50cf59a3984d95b3a89c5adbc8a279219b47
+    897c06e537cbd987d922da2ee60ba9e22e5acfee26d1a656c3a89c7d524ea252d366b89633b4aaddd14da20cb62b94d4
+    19b1ccb65a46635a5a63b86ad1665bb4414cac55f9fad5b6206f3f22ba8ecdee3c797b9b9243fe5b47b4d8f241b18356
+    45ec40d464817c3d3b10a24bd93f686aba61b006ed8eef6b5ce04c786a84e8ffe029e04f71b451ff7ac12fa9f1387c33
+    27b697b68c46cd7471a0d745aef01c1f091f76079328fba26e900a619ecde7cd7d4c29d63da28e96e3b072b38e3dce68
+    2b0f8ef47225ab412b6dd3bb93526cdb9e701838f59cb84c97182566271e32c4ae1b5a3367193aa667c751a951ab6994
+    bcc46b4daf1194ad355d23bc8770a9a05bc74d2fbbd9300ce7307bfd0f3f03fe4c608c5ace6c10ccdd85456cf328ac30
+    acf3c8c036b2b16913460e31aa8870b2c5fddf0f16007c0b3ef1cfd04a9b0c49eaf2323c9af224f236a63522d2a09f57
+    7a92bb7ff48224ef2a7a237d30f60b98693acf1fcfc4a765753528a94b4bf0e87ab73174d5fad8708fb17d8367db5ab4
+    7aebd14081ca1183613a502bce31bb1190d4580cb60ac26a6701e7957aec7324ffd809441719b2ac7bffff02e0378e26
+    3046202f8678658fc8b353d7120e754b9e559e1571957b7f0fdd43f39bbcad1cccbbf7ff13007fc31f3c064e26e73636
+    20dd0972b7cb89a8bcea107051f5492b0e155e9c966e0b2211fb0b
+    """
+priv const OLS_DATABASE_BYTES: u64 = 5_120
+
+test "roles read column-level security permissions from ColumnPermission" {
+    let model = read_semantic_model(unpack(OLS_DATABASE, OLS_DATABASE_BYTES)?)?
+    assert model.roles == [bloodpbi.model.Role {
+        name: "Restricted"
+        description: "Hides sensitive columns"
+        model_permission: "read"
+        table_permissions: [
+            bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region] = \"North\"" },
+        ]
+        column_permissions: [
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Cost", column: "UnitCost", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Cost", column: "Overhead", metadata_permission: "read" },
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Amount", metadata_permission: "default" },
+        ]
+    }]
+}

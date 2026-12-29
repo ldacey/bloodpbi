@@ -225,6 +225,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text. Sub
 | Power Query package (`DataMashup`, `*.mashup`) | `dataMashup` | Mashup package metadata and `Formulas/Section1.m` queries |
 | Analysis Services backup (`DataModel`, `*.abf`) | `abf` | Semantic model, VertiPaq storage sizes, and stored table rows |
 | Standalone VertiPaq SQLite catalog (`metadata.sqlitedb`) | `metadataSqlite` | Semantic model and row/distinct counts (plus byte sizes when unpacked storage files sit beside it) |
+| VertiPaq Analyzer export (`.vpax`, `DaxModel.json`) | `vpax` | Semantic model (from embedded `Model.bim` or synthesized from `DaxModel.json`) and VertiPaq storage footprints |
 
 If a folder contains two distinct semantic models, two distinct report roots, two mashup files, or two dataflows, `bloodpbi` exits with status `2` instead of guessing which one to load.
 

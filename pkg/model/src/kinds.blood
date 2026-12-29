@@ -15,10 +15,11 @@ pub enum ArtifactKind {
     Dataflow
     Abf
     MetadataSqlite
+    Vpax
 }
 
 /// Every ArtifactKind in declaration order.
-pub const ArtifactKind.ALL: [ArtifactKind; 11] = [
+pub const ArtifactKind.ALL: [ArtifactKind; 12] = [
     ArtifactKind.Pbix,
     ArtifactKind.Pbit,
     ArtifactKind.Pbip,
@@ -30,6 +31,7 @@ pub const ArtifactKind.ALL: [ArtifactKind; 11] = [
     ArtifactKind.Dataflow,
     ArtifactKind.Abf,
     ArtifactKind.MetadataSqlite,
+    ArtifactKind.Vpax,
 ]
 
 /// The stable name used in exported catalogs.
@@ -46,6 +48,7 @@ pub fn ArtifactKind.as_str(kind: ArtifactKind) -> str {
         .Dataflow => "dataflow",
         .Abf => "abf",
         .MetadataSqlite => "metadataSqlite",
+        .Vpax => "vpax",
     }
 }
 

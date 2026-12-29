@@ -50,10 +50,15 @@ priv struct Parts {
     report: Option<ReportPart> = .None
     mashup: Option<u64> = .None
     dataflow: Option<DataflowPart> = .None
+    vpax: Option<u64> = .None
 }
 
 priv fn has_any_part(parts: Parts) -> bool {
-    parts.model.is_some() || parts.report.is_some() || parts.mashup.is_some() || parts.dataflow.is_some()
+    parts.model.is_some()
+        || parts.report.is_some()
+        || parts.mashup.is_some()
+        || parts.dataflow.is_some()
+        || parts.vpax.is_some()
 }
 
 /// Decodes the files of one project: a PBIP folder, a TMDL or PBIR definition, a model.bim, an
@@ -108,6 +113,9 @@ priv fn locate_parts(files: [bloodpbi.model.VirtualFile]) -> Parts fails { Error
         } else if is_mashup_path(path) {
             if parts.mashup is .Some(found) { fail .Ambiguous { first: files[found].path.clone(), second: path } }
             parts.mashup = .Some(index)
+        } else if is_vpax_path(path) {
+            if parts.vpax is .Some(found) { fail .Ambiguous { first: files[found].path.clone(), second: path } }
+            parts.vpax = .Some(index)
         } else if dataflow_part(path, index) is .Some(part) {
             if parts.dataflow is .Some(found) {
                 let is_same_gen2 = !found.is_model_json
@@ -136,6 +144,7 @@ priv fn require_unmixed_dataflow(parts: Parts, files: [bloodpbi.model.VirtualFil
     if parts.model is .Some(model) { fail ordered_ambiguous(model.index, model.path, flow.index, flow.path) }
     if parts.report is .Some(report) { fail ordered_ambiguous(report.index, report.path, flow.index, flow.path) }
     if parts.mashup is .Some(mashup) { fail ordered_ambiguous(mashup, files[mashup].path, flow.index, flow.path) }
+    if parts.vpax is .Some(vpax) { fail ordered_ambiguous(vpax, files[vpax].path, flow.index, flow.path) }
     if files.find_index({ file => has_extension(file.path, ".pbip") }) is .Some(pbip) {
         fail ordered_ambiguous(pbip, files[pbip].path, flow.index, flow.path)
     }
@@ -170,6 +179,10 @@ priv fn is_model_tmdl(path: str) -> bool {
 priv fn is_mashup_path(path: str) -> bool {
     has_extension(path, ".mashup")
         || bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), "DataMashup")
+}
+
+priv fn is_vpax_path(path: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), "DaxModel.json")
 }
 
 priv fn dataflow_part(path: str, index: u64) -> Option<DataflowPart> {
@@ -235,6 +248,7 @@ priv fn tmdl_root(path: str) -> str {
 /// The kind of a project without a .pbip file.
 priv fn project_kind(parts: Parts) -> bloodpbi.model.ArtifactKind {
     if parts.dataflow.is_some() { return .Dataflow }
+    if parts.vpax.is_some() { return .Vpax }
     let has_other_part = parts.report.is_some() || parts.mashup.is_some()
     if parts.model is .Some(model) {
         return match model.format {
@@ -275,4 +289,5 @@ priv fn add_parts(
         artifact.report = .Some(bloodpbi.pbir.parse(files) catch { cause => fail .Report { cause } })
     }
     if parts.mashup is .Some(index) { artifact.mashup = .Some(read_mashup(files[index].bytes)?) }
+    if parts.vpax is .Some(index) { add_vpax(mut artifact, files[index].path, files[index].bytes)? }
 }

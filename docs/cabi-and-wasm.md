@@ -487,7 +487,7 @@ Every `bloodpbi_*_into` function accepts an output buffer `(uint8_t *out_ptr, si
 Every decoding entry point accepts `(const uint8_t *kind_hint_ptr, size_t kind_hint_len)`:
 
 - **`""` (empty slice)**: Auto-detects the artifact format from `name` and magic bytes.
-- **Explicit artifact kind** (ASCII case-insensitive): `"pbix"`, `"pbit"`, `"pbip"`, `"bim"`, `"tmdl"`, `"pbir"`, `"reportLayout"`, `"dataMashup"`, `"dataflow"`, `"abf"`, or `"metadataSqlite"`.
+- **Explicit artifact kind** (ASCII case-insensitive): `"pbix"`, `"pbit"`, `"pbip"`, `"bim"`, `"tmdl"`, `"pbir"`, `"reportLayout"`, `"dataMashup"`, `"dataflow"`, `"abf"`, `"metadataSqlite"`, or `"vpax"`.
 - **`"files_json"`**: Interprets `input` as a UTF-8 JSON array representing a multi-file `.pbip` project, `*.Dataflow` folder, or `definition/*.tmdl` directory. Each JSON object provides `"path"` and exactly one of `"text"` (UTF-8 string) or `"base64"` (standard Base64-encoded bytes):
 
 ```json

@@ -11,6 +11,7 @@ priv fn detect_kind(path: str, bytes: [u8]) -> Option<bloodpbi.model.ArtifactKin
     let name = bloodpbi.model.to_ascii_lower(artifact_name(path))
     if name.ends_with(".tmdl") { return .Some(.Tmdl) }
     if name.ends_with(".bim") || name == "datamodelschema" { return .Some(.Bim) }
+    if name == "daxmodel.json" { return .Some(.Vpax) }
     if name.ends_with(".mashup") || name == "datamashup" { return .Some(.DataMashup) }
     if name.ends_with(".pq") || name == "model.json" { return .Some(.Dataflow) }
     detect_text_kind(bytes)
@@ -20,8 +21,14 @@ priv fn detect_kind(path: str, bytes: [u8]) -> Option<bloodpbi.model.ArtifactKin
 priv fn archive_kind(path: str, head: [u8]) -> Option<bloodpbi.model.ArtifactKind> {
     let is_archive = head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06")
     if has_extension(path, ".pbit") { return .Some(.Pbit) }
+    if has_extension(path, ".vpax") { return .Some(.Vpax) }
     if is_archive || has_extension(path, ".pbix") { return .Some(.Pbix) }
     .None
+}
+
+/// Whether bytes start an OLE2 Compound File Binary container (used by Microsoft Purview encryption).
+priv fn is_ole2_container(bytes: [u8]) -> bool {
+    bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
 }
 
 /// Whether bytes start a binary DataMashup: version 0, a length, then a ZIP package.
@@ -37,6 +44,7 @@ priv fn detect_text_kind(bytes: [u8]) -> Option<bloodpbi.model.ArtifactKind> {
     if start.starts_with("{") {
         let document = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
         let root = document.root()
+        if is_vpax_json(root) { return .Some(.Vpax) }
         if root.get("model").is_some() || root.get("tables").is_some() { return .Some(.Bim) }
         if root.get("sections") is .Some(sections) && sections.is_array() { return .Some(.ReportLayout) }
         if bloodpbi.dataflow.is_dataflow_json(root) { return .Some(.Dataflow) }

@@ -8,6 +8,8 @@ pub enum Error {
     UnknownHint { hint: str }
     /// Nothing in the input is a part of a Power BI artifact.
     UnknownFormat { path: str }
+    /// The file is encrypted by a sensitivity label or password.
+    Encrypted { path: str }
     /// Two files hold the same part, such as the semantic models of two projects in one folder.
     Ambiguous { first: str, second: str }
     /// Two files have the same path.
@@ -32,6 +34,17 @@ pub enum Error {
     Backup { cause: bloodpbi.abf.Error }
     /// The model metadata database is damaged.
     Metadata { cause: bloodpbi.vertipaq.Error }
+    /// The VertiPaq Analyzer DaxModel.json part is damaged.
+    Vpax { fault: Error.VpaxFault, path: str, at: u64 }
+}
+
+/// Why a DaxModel.json document was refused.
+@derive(Copy, Eq, Show)
+pub enum Error.VpaxFault {
+    InvalidText
+    InvalidJson
+    WrongType
+    MissingTables
 }
 
 /// Why a JSON list of files was refused.

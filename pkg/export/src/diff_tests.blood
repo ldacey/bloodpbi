@@ -192,3 +192,32 @@ test "diff JSON holds the summary, changes and storage" {
     assert root.field("storage")?.field("delta_bytes")?.as_i64()? == -562
     assert root.field("storage")?.field("deltas")?.index(0)?.field("table")?.as_str()? == "Sales"
 }
+
+test "role column permissions compare without order or ASCII case" {
+    let base = edited { mut model =>
+        model.roles[1].column_permissions = [
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Amount", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "read" },
+        ]
+    }
+    let reordered = edited { mut model =>
+        model.roles[1].column_permissions = [
+            bloodpbi.model.ColumnPermission { table: "sales", column: "MARGIN", metadata_permission: "READ" },
+            bloodpbi.model.ColumnPermission { table: "SALES", column: "amount", metadata_permission: "None" },
+        ]
+    }
+    let changed = edited { mut model =>
+        model.roles[1].column_permissions = [
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Amount", metadata_permission: "read" },
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "read" },
+        ]
+    }
+    assert diff_artifacts(base, reordered).changes.is_empty()
+    assert change_labels(diff_artifacts(base, changed)) == ["modified role Region column_permissions"]
+    let inspect_json = to_inspect_json(base)
+    let inspected_col_perm = std.json.Cursor.new(inspect_json)
+        .field("semantic_model")?.field("roles")?.index(1)?.field("column_permissions")?.index(0)?
+    assert inspected_col_perm.field("table")?.as_str()? == "Sales"
+    assert inspected_col_perm.field("column")?.as_str()? == "Amount"
+    assert inspected_col_perm.field("metadata_permission")?.as_str()? == "none"
+}
