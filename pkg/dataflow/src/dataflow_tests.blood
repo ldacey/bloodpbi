@@ -275,6 +275,61 @@ test "mashup-only and schema-only model.json documents populate only the parts p
     assert model.tables[0].name == "Customer"
 }
 
+test "omitted loadEnabled and root pbi:QueryGroups annotations follow Power BI Service model.json rules" {
+    let service_export = """
+        {
+          "name": "OrdersFlow",
+          "version": "1.0",
+          "culture": "en-US",
+          "annotations": [
+            {
+              "name": "pbi:QueryGroups",
+              "value": "[{\\"id\\":\\"g-root\\",\\"name\\":\\"Ingestion\\"},{\\"id\\":\\"g-child\\",\\"name\\":\\"Curated\\",\\"parentId\\":\\"g-root\\"}]"
+            }
+          ],
+          "pbi:mashup": {
+            "fastCombine": false,
+            "queriesMetadata": {
+              "RangeStart": {
+                "queryId": "30000000-0000-0000-0000-000000000001",
+                "queryName": "RangeStart"
+              },
+              "HelperFn": {
+                "queryId": "30000000-0000-0000-0000-000000000002",
+                "queryName": "HelperFn",
+                "queryGroupId": "g-root"
+              },
+              "Orders": {
+                "queryId": "30000000-0000-0000-0000-000000000003",
+                "queryName": "Orders",
+                "queryGroupId": "g-child",
+                "loadEnabled": true
+              }
+            },
+            "document": "section Section1;\\r\\nshared RangeStart = #datetime(2020, 1, 1, 0, 0, 0);\\r\\nshared HelperFn = (x) => x;\\r\\nshared Orders = [OrderId = 1];\\r\\n"
+          },
+          "entities": [
+            {
+              "$$type": "LocalEntity",
+              "name": "Orders",
+              "attributes": [{ "name": "OrderId", "dataType": "int64" }]
+            }
+          ]
+        }
+        """
+    let decoded = parse_bytes(service_export)?
+    let .Some(mashup) = decoded.mashup else { return assert false }
+    assert mashup.queries.len() == 3
+    assert mashup.queries[0].name == "RangeStart"
+    assert !mashup.queries[0].is_load_enabled
+    assert mashup.queries[1].name == "HelperFn"
+    assert !mashup.queries[1].is_load_enabled
+    assert mashup.queries[1].query_group == "Ingestion"
+    assert mashup.queries[2].name == "Orders"
+    assert mashup.queries[2].is_load_enabled
+    assert mashup.queries[2].query_group == "Ingestion\\Curated"
+}
+
 test "standalone M section documents decode with or without section attributes" {
     let annotated = parse_bytes(GEN2_MASHUP)?
     assert annotated.semantic_model.is_none()
@@ -410,4 +465,17 @@ test "arbitrary dataflow text parses or fails with a typed error" (seed: u64) {
         if failure_of(text) is .Some(_) { refused += 1 }
     }
     assert refused > 0
+}
+
+test "an omitted loadEnabled is true when the document lists no entities" {
+    let metadata = r#"{"formatVersion":"202502","queriesMetadata":{"New Users":{"queryId":"q1","queryName":"New Users"},"HelperFn":{"queryId":"q2","loadEnabled":false}}}"#
+    let files = [text_file("mashup.pq", GEN2_MASHUP), text_file("queryMetadata.json", metadata)]
+    let .Some(gen2) = parse_files("", files)?.mashup else { return assert false }
+    let gen2_flags = [(query.name.clone(), query.is_load_enabled) for query in gen2.queries]
+    assert gen2_flags.contains(("New Users", true))
+    assert gen2_flags.contains(("HelperFn", false))
+
+    let gen1 = r#"{"pbi:mashup":{"document":"section Section1; shared A = 1;","queriesMetadata":{"A":{"queryName":"A"}}}}"#
+    let .Some(mashup) = parse_bytes(gen1)?.mashup else { return assert false }
+    assert mashup.queries[0].is_load_enabled
 }

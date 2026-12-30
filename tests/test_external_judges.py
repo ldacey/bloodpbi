@@ -1544,3 +1544,82 @@ def test_encrypted_ole2_pbix_is_reported_clearly(
     with pytest.raises(BloodPbiError) as refused:
         library.inspect_bytes("Protected.pbix", "", encrypted_bytes)
     assert refused.value.return_code == -2
+
+
+def test_dataflow_service_export_omitted_load_enabled_and_root_query_groups(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Power BI Service Dataflow exports treat omitted loadEnabled on non-entity queries as disabled.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The freestanding WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    query_groups = [
+        {"id": "g-root", "name": "Ingestion"},
+        {"id": "g-curated", "name": "Curated", "parentId": "g-root"},
+    ]
+    payload = {
+        "name": "OrdersServiceFlow",
+        "version": "1.0",
+        "culture": "en-US",
+        "annotations": [
+            {"name": "pbi:QueryGroups", "value": json.dumps(query_groups)},
+        ],
+        "pbi:mashup": {
+            "fastCombine": False,
+            "allowNativeQueries": False,
+            "queriesMetadata": {
+                "RangeStart": {
+                    "queryId": "40000000-0000-0000-0000-000000000001",
+                    "queryName": "RangeStart",
+                },
+                "HelperFn": {
+                    "queryId": "40000000-0000-0000-0000-000000000002",
+                    "queryName": "HelperFn",
+                    "queryGroupId": "g-root",
+                },
+                "Orders": {
+                    "queryId": "40000000-0000-0000-0000-000000000003",
+                    "queryName": "Orders",
+                    "queryGroupId": "g-curated",
+                    "loadEnabled": True,
+                },
+            },
+            "document": (
+                "section Section1;\r\n"
+                "shared RangeStart = #datetime(2020, 1, 1, 0, 0, 0);\r\n"
+                "shared HelperFn = (value as number) => value;\r\n"
+                "shared Orders = [OrderId = 1];\r\n"
+            ),
+        },
+        "entities": [
+            {
+                "$type": "LocalEntity",
+                "name": "Orders",
+                "attributes": [{"name": "OrderId", "dataType": "int64"}],
+            }
+        ],
+    }
+    flow_path = tmp_path / "orders-flow.json"
+    flow_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    inspected = read_program_json(command_line_path, "inspect", flow_path)
+    assert inspected == inspect_artifact(library, flow_path)
+
+    wasm_result = run_webassembly_host(webassembly_path, flow_path)
+    assert wasm_result.returncode == 0, wasm_result.stderr
+    assert json.loads(wasm_result.stdout) == inspected
+
+    assert [
+        (query["name"], query["query_group"], query["is_load_enabled"]) for query in inspected["mashup"]["queries"]
+    ] == [
+        ("RangeStart", "", False),
+        ("HelperFn", "Ingestion", False),
+        ("Orders", "Ingestion\\Curated", True),
+    ]

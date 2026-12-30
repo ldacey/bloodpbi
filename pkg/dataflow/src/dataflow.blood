@@ -72,8 +72,16 @@ pub fn parse_files(root: str, files: [bloodpbi.model.VirtualFile]) -> Decoded fa
         let metadata_path = "${files[metadata_index].path}#"
         let document = std.json.Doc.new()
         load_json_object(files[metadata_index].bytes, metadata_path, mut document)?
+        let extra_groups: Vec<bloodpbi.mashup.QueryGroup> = []
         let hidden_queries = std.BTreeSet.new<str>()
-        apply_mashup_metadata(document.root(), metadata_path, mut package, mut hidden_queries)?
+        apply_mashup_metadata(
+            document.root(),
+            metadata_path,
+            .None,
+            extra_groups,
+            mut package,
+            mut hidden_queries,
+        )?
     }
     Decoded { mashup: .Some(package) }
 }
@@ -124,9 +132,17 @@ priv fn parse_model_json(bytes: [u8], base_offset: u64, path: str) -> Decoded fa
     let has_relationships = property(root, "relationships").is_some()
     if !has_mashup && !has_entities { fail Error { kind: .MissingDataflow, path: path.clone() } }
 
+    let entity_names = peek_entity_names(root)
+    let extra_groups = read_annotation_query_groups(root, path)?
     let hidden_queries = std.BTreeSet.new<str>()
     let mashup: Option<bloodpbi.model.MashupPackage> = if object_of(root, "pbi:mashup", path)? is .Some(mashup_node) {
-        .Some(read_mashup(mashup_node, join_path(path, "pbi:mashup"), mut hidden_queries)?)
+        .Some(read_mashup(
+            mashup_node,
+            join_path(path, "pbi:mashup"),
+            entity_names,
+            extra_groups,
+            mut hidden_queries,
+        )?)
     } else {
         .None
     }
@@ -177,9 +193,75 @@ priv fn parse_m_queries(text: str, path: str) -> Vec<bloodpbi.model.MashupQuery>
     }
 }
 
+/// The lowercase names in the entities list, or None when the document has no such list.
+priv fn peek_entity_names(root: std.json.DocNode) -> Option<std.BTreeSet<str>> {
+    let .Some(array) = property(root, "entities") else { return .None }
+    if !array.is_array() { return .None }
+
+    let names = std.BTreeSet.new<str>()
+    let nodes = array.elems()
+    while nodes.next(array) is .Some(node) {
+        if !node.is_object() { continue }
+        let .Some(name_node) = property(node, "name") else { continue }
+        let .Some(name) = name_node.as_str() else { continue }
+        if !name.is_empty() {
+            let _ = names.insert(bloodpbi.model.to_ascii_lower(name))
+        }
+    }
+    .Some(names)
+}
+
+priv fn read_annotation_query_groups(
+    root: std.json.DocNode,
+    path: str,
+) -> Vec<bloodpbi.mashup.QueryGroup> fails { Error } {
+    let groups: Vec<bloodpbi.mashup.QueryGroup> = []
+    let annotations = read_list(root, "annotations", path, read_annotation_entry)?
+    for entry in annotations {
+        if !bloodpbi.model.eq_ignore_ascii_case(entry.name, "pbi:QueryGroups") { continue }
+        let trimmed = entry.value.trim_view()
+        if trimmed.is_empty() { continue }
+        let raw: [u8] = entry.value
+        let document = std.json.Doc.parse_bytes(raw) catch {
+            std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: entry.value_path.clone(), at }
+        }
+        let array = document.root()
+        if !array.is_array() { fail Error { kind: .WrongType, path: entry.value_path.clone() } }
+        let index: u64 = 0
+        let nodes = array.elems()
+        while nodes.next(array) is .Some(node) {
+            let item_path = "${entry.value_path}[$index]"
+            if !node.is_object() { fail Error { kind: .WrongType, path: item_path } }
+            groups.push(read_query_group(node, item_path, index)?)
+            index += 1
+        }
+    }
+    groups
+}
+
+priv struct AnnotationEntry {
+    name: str
+    value: str
+    value_path: str
+}
+
+priv fn read_annotation_entry(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> AnnotationEntry fails { Error } {
+    AnnotationEntry {
+        name: text_of(node, "name", path)?
+        value: text_of(node, "value", path)?
+        value_path: join_path(path, "value")
+    }
+}
+
 priv fn read_mashup(
     node: std.json.DocNode,
     path: str,
+    entity_names: Option<std.BTreeSet<str>>,
+    extra_groups: [bloodpbi.mashup.QueryGroup],
     mut hidden_queries: std.BTreeSet<str>,
 ) -> bloodpbi.model.MashupPackage fails { Error } {
     let document_text = text_of(node, "document", path)?
@@ -192,13 +274,17 @@ priv fn read_mashup(
         section_document: document_text
         queries
     }
-    apply_mashup_metadata(node, path, mut package, mut hidden_queries)?
+    apply_mashup_metadata(node, path, entity_names, extra_groups, mut package, mut hidden_queries)?
     package
 }
 
+/// Applies queriesMetadata to the queries. An omitted loadEnabled is true, except that a document
+/// with an entities list loads only the queries that the list names.
 priv fn apply_mashup_metadata(
     node: std.json.DocNode,
     path: str,
+    entity_names: Option<std.BTreeSet<str>>,
+    extra_groups: [bloodpbi.mashup.QueryGroup],
     mut package: bloodpbi.model.MashupPackage,
     mut hidden_queries: std.BTreeSet<str>,
 ) fails { Error } {
@@ -207,6 +293,13 @@ priv fn apply_mashup_metadata(
     package.is_firewall_enabled = !fast_combine
 
     let groups = read_list(node, "queryGroups", path, read_query_group)?
+    for extra in extra_groups {
+        let seen = false
+        for existing in groups {
+            if bloodpbi.model.eq_ignore_ascii_case(existing.id, extra.id) { seen = true }
+        }
+        if !seen { groups.push(extra.clone()) }
+    }
     let resolved_groups = bloodpbi.mashup.group_paths(groups)
     let .Some(entries) = object_of(node, "queriesMetadata", path)? else { return }
 
@@ -220,10 +313,12 @@ priv fn apply_mashup_metadata(
 
         let explicit_name = text_of(field.value, "queryName", entry_path)?
         let target_name = if explicit_name.is_empty() { key } else { explicit_name }
+        let lower_name = bloodpbi.model.to_ascii_lower(target_name)
         if bool_or(field.value, "isHidden", false, entry_path)? {
-            let _ = hidden_queries.insert(bloodpbi.model.to_ascii_lower(target_name))
+            let _ = hidden_queries.insert(lower_name.clone())
         }
-        let is_load_enabled = bool_or(field.value, "loadEnabled", true, entry_path)?
+        let default_load_enabled = if entity_names is .Some(names) { names.contains(lower_name) } else { true }
+        let is_load_enabled = bool_or(field.value, "loadEnabled", default_load_enabled, entry_path)?
         let description = text_of(field.value, "description", entry_path)?
         let group_id = text_of(field.value, "queryGroupId", entry_path)?
         let result_type_name = text_of(field.value, "resultTypeName", entry_path)?
