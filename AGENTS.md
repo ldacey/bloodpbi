@@ -17,6 +17,7 @@
    - Mark cross-package items `pub` and module-local helpers `priv`, and keep `blood-lint.json` (`{"lexicon": true}`) clean with zero lint findings (including advice) and zero dead definitions (`blood lint` and `blood lint --dead`).
    - Use `@derive(Copy)` (not `copy struct`), `let x = 0` (not `let mut`), `loop (i: u64 = 0) { ... continue(i + 1) }` (not `recur`), `.len()` (not `.len`), `.Some(x)` / `.None` / `.Ok(x)` / `.Err(e)`, `to_u64()` / `to_i64()` / `to_u8()` (not `as`), `//` and `///` only (`/* */` is refused), and no `dbg(...)` in library packages.
    - Enforce bounded memory and forward loop progress on untrusted binary inputs, failing closed with typed errors on truncated, overlapping, or oversized data.
+   - Use `std` and the packages in `package.lock` before writing a helper (`std.json` for JSON output and layout, `zip`, `xml`, `arrow`), and check with `blood map --sig '<pattern>'` first.
    - Inner loop: `blood check`, `blood lint --dead`, `blood test`, and `blood test --seeds 0:64`. Finish gate: `just check` (covers check, lint, dead-code check, native tests, `wasm`, `cabi`, `cli`, and `pytest`).
 
 4. **Commits:**
