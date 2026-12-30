@@ -2,10 +2,15 @@
 namespace bloodpbi.vertipaq
 
 priv fn push_segment(mut bytes: Vec<u8>, rows: u64, distinct: u64, is_hybrid: bool) {
+    push_class_segment(mut bytes, rows, distinct, if is_hybrid { 0xABA5A } else { 0xABA56 })
+}
+
+priv fn push_class_segment(mut bytes: Vec<u8>, rows: u64, distinct: u64, class: u32) {
+    let is_hybrid = class == 0xABA5A
     bytes.push_str("<1:CS\u{0}")
     bytes.push_u64_le(rows)
     bytes.push_u64_le(0)
-    bytes.push_u32_le(if is_hybrid { 0xABA5A } else { 0xABA56 })
+    bytes.push_u32_le(class)
     bytes.push_u32_le(1)
     if is_hybrid { bytes.resize_u8(bytes.len() + 25, 9) }
     bytes.push_u32_le(3)
@@ -69,31 +74,198 @@ priv fn sample_footprints() -> Vec<bloodpbi.model.TableFootprint> {
         bloodpbi.model.TableFootprint {
             table: "Sales"
             row_count: 1000
+            partition_count: 2
             relationship_bytes: 50
+            relationships: [bloodpbi.model.ObjectFootprint { name: "rel", used_bytes: 50 }]
             columns: [
-                bloodpbi.model.ColumnFootprint { column: "Order Key", encoding_hint: "Value", distinct_count: 900, data_bytes: 150, hierarchy_bytes: 42 },
-                bloodpbi.model.ColumnFootprint { column: "Date Key", encoding_hint: "Hash", distinct_count: 30, data_bytes: 40, dictionary_bytes: 70, hierarchy_bytes: 23 },
-                bloodpbi.model.ColumnFootprint { column: "Net Amount", encoding_hint: "Default", data_bytes: 29 },
+                bloodpbi.model.ColumnFootprint {
+                    column: "Order Key"
+                    encoding_hint: "Value"
+                    physical_encoding: "VALUE"
+                    distinct_count: 900
+                    data_bytes: 150
+                    hierarchy_bytes: 42
+                    partitions: [
+                        bloodpbi.model.PartitionFootprint { partition: "Sales-2024", data_bytes: 100 },
+                        bloodpbi.model.PartitionFootprint { partition: "Sales-2025", data_bytes: 50 },
+                    ]
+                },
+                bloodpbi.model.ColumnFootprint {
+                    column: "Date Key"
+                    encoding_hint: "Hash"
+                    physical_encoding: "HASH"
+                    distinct_count: 30
+                    data_bytes: 40
+                    dictionary_bytes: 70
+                    hierarchy_bytes: 23
+                    partitions: [bloodpbi.model.PartitionFootprint { partition: "Sales-2024", data_bytes: 40 }]
+                },
+                bloodpbi.model.ColumnFootprint {
+                    column: "Net Amount"
+                    encoding_hint: "Default"
+                    physical_encoding: "VALUE"
+                    data_bytes: 29
+                    partitions: [bloodpbi.model.PartitionFootprint { partition: "Sales-2024", data_bytes: 29 }]
+                },
                 bloodpbi.model.ColumnFootprint { column: "RowNumber-1" },
             ]
         },
         bloodpbi.model.TableFootprint {
             table: "Date"
             row_count: 365
+            partition_count: 2
             user_hierarchy_bytes: 58
+            user_hierarchies: [bloodpbi.model.ObjectFootprint { name: "Calendar", used_bytes: 58 }]
             columns: [
-                bloodpbi.model.ColumnFootprint { column: "Date", distinct_count: 365, data_bytes: 30 },
+                bloodpbi.model.ColumnFootprint {
+                    column: "Date"
+                    physical_encoding: "VALUE"
+                    distinct_count: 365
+                    data_bytes: 30
+                    partitions: [bloodpbi.model.PartitionFootprint { partition: "Date", data_bytes: 30 }]
+                },
                 bloodpbi.model.ColumnFootprint { column: "Month", distinct_count: 12, hierarchy_bytes: 19 },
                 bloodpbi.model.ColumnFootprint { column: "Month Number" },
             ]
         },
-        bloodpbi.model.TableFootprint { table: "Time Calc", columns: [bloodpbi.model.ColumnFootprint { column: "Name" }] },
+        bloodpbi.model.TableFootprint {
+            table: "Time Calc"
+            partition_count: 1
+            columns: [bloodpbi.model.ColumnFootprint { column: "Name" }]
+        },
     ]
 }
 
+priv fn push_detailed_segment(
+    mut bytes: Vec<u8>,
+    rows: u64,
+    packed_rows: u64,
+    bit_width: u64,
+    distinct: u64,
+    has_nulls: bool,
+) {
+    bytes.push_str("<1:CS\u{0}")
+    bytes.push_u64_le(rows)
+    bytes.push_u64_le(0)
+    bytes.push_u32_le(HYBRID_RUN_LENGTH_CLASS.to_u32())
+    bytes.push_u32_le((PACKED_CLASS_BASE + bit_width).to_u32())
+    bytes.resize_u8(bytes.len() + 25, 0)
+    bytes.push_u32_le(3)
+
+    bytes.push_str("<1:SS\u{0}")
+    bytes.push_u64_le(distinct)
+    bytes.push_u32_le(3)
+    bytes.push_u32_le(2 + distinct.to_u32())
+    bytes.resize_u8(bytes.len() + 20, 0)
+    bytes.push(if has_nulls { 1 } else { 0 })
+    bytes.resize_u8(bytes.len() + 16, 0)
+    bytes.push_str("SS:1>\u{0}")
+
+    bytes.push(1)
+    bytes.push_str("<1:CS\u{0}")
+    bytes.push_u64_le(packed_rows)
+    bytes.resize_u8(bytes.len() + 9, 0)
+    bytes.push_str("CS:1>\u{0}")
+    bytes.push_str("CS:1>\u{0}")
+}
+
 test "segment headers add their rows" {
-    assert read_segments(segment_file([1000, 24]))? == SegmentSummary { segment_count: 2, row_count: 1024, distinct_count: 6, min_data_id: 3, max_data_id: 8 }
-    assert read_segments(segment_file([]))? == SegmentSummary { segment_count: 0, row_count: 0, distinct_count: 0, min_data_id: 0, max_data_id: 0 }
+    assert read_segments(segment_file([1000, 24]))? == SegmentSummary {
+        segment_count: 2
+        row_count: 1024
+        distinct_count: 6
+        min_data_id: 3
+        max_data_id: 8
+        packed_row_count: 24
+        rle_row_count: 1000
+        max_bit_width: 32
+        has_nulls: false
+    }
+    assert read_segments(segment_file([]))? == SegmentSummary {
+        segment_count: 0
+        row_count: 0
+        distinct_count: 0
+        min_data_id: 0
+        max_data_id: 0
+    }
+}
+
+test "a segment that is not hybrid counts no run-length rows" {
+    for case in [(0xABA3Eu32, 1000u64, 8u64), (0xABA5B, 0, 0), (7, 0, 0)] {
+        let bytes: Vec<u8> = []
+        bytes.push_str("<1:CP\u{0}")
+        bytes.push_u64_le(1)
+        push_class_segment(mut bytes, 1000, 5, case.0)
+        bytes.push_str("CP:1>\u{0}")
+
+        let summary = read_segments(bytes)?
+        assert summary.row_count == 1000
+        assert summary.packed_row_count == case.1
+        assert summary.rle_row_count == 0
+        assert summary.max_bit_width == case.2
+    }
+}
+
+test "segment metrics aggregate packed rows, rle rows, bit width and nulls across partitions" {
+    let first_part: Vec<u8> = []
+    first_part.push_str("<1:CP\u{0}")
+    first_part.push_u64_le(2)
+    push_detailed_segment(mut first_part, 500, 120, 4, 10, false)
+    push_detailed_segment(mut first_part, 300, 50, 12, 14, true)
+    first_part.push_str("CP:1>\u{0}")
+
+    let second_part: Vec<u8> = []
+    second_part.push_str("<1:CP\u{0}")
+    second_part.push_u64_le(1)
+    push_detailed_segment(mut second_part, 200, 200, 8, 9, false)
+    second_part.push_str("CP:1>\u{0}")
+
+    let summary_first = read_segments(first_part)?
+    assert summary_first == SegmentSummary {
+        segment_count: 2
+        row_count: 800
+        distinct_count: 14
+        min_data_id: 3
+        max_data_id: 16
+        packed_row_count: 170
+        rle_row_count: 630
+        max_bit_width: 12
+        has_nulls: true
+    }
+
+    let summary_second = read_segments(second_part)?
+    let metadata = unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)?
+    let storage = measure_storage(metadata, [
+        StoredFile { path: "Sales (10).tbl/80.prt/0.Sales (10).Order Key (20).0.idfmeta", size: 64, segments: .Some(summary_first) },
+        StoredFile { path: "Sales (10).tbl/81.prt/0.Sales (10).Order Key (20).0.idfmeta", size: 64, segments: .Some(summary_second) },
+    ])?
+    let order_key = storage.tables[0].columns[0]
+    assert storage.tables[0].partition_count == 2
+    assert storage.tables[1].partition_count == 2
+    assert order_key.physical_encoding == "VALUE"
+    assert order_key.partition_count == 2
+    assert order_key.segment_count == 3
+    assert order_key.max_bit_width == 12
+    assert order_key.packed_row_count == 370
+    assert order_key.rle_row_count == 630
+    assert order_key.has_nulls
+    assert order_key.partitions == [
+        bloodpbi.model.PartitionFootprint {
+            partition: "Sales-2024"
+            row_count: 800
+            segment_count: 2
+            max_bit_width: 12
+            packed_row_count: 170
+            rle_row_count: 630
+        },
+        bloodpbi.model.PartitionFootprint {
+            partition: "Sales-2025"
+            row_count: 200
+            segment_count: 1
+            max_bit_width: 8
+            packed_row_count: 200
+        },
+    ]
 }
 
 test "damaged segment headers are refused" {
@@ -146,7 +318,7 @@ test "recorded distinct counts win over segment headers" {
     let metadata = unpack(MODEL_DATABASE, MODEL_DATABASE_BYTES)?
     let segments = read_segments(segment_file([600, 600]))?
     let summary = measure_storage(metadata, [
-        StoredFile { path: "Sales (10).tbl/80.prt/a.idfmeta", size: 300, segments: .Some(segments) },
+        StoredFile { path: "Sales (10).tbl/80.prt/a.idfmeta", size: 300, segments: .Some(segments.clone()) },
         StoredFile { path: "Sales (10).tbl/80.prt/0.Sales (10).Net Amount (22).0.idfmeta", size: 300, segments: .Some(segments) },
         StoredFile { path: "Sales (10).tbl/81.prt/0.Sales (10).Net Amount (22).0.idfmeta", size: 300, segments: .Some(read_segments(segment_file([1]))?) },
     ])?
@@ -266,4 +438,24 @@ test "a backup without metadata is refused" {
         bloodpbi.abf.Error { .. } => false
     }
     assert failure
+}
+
+test "file sizes fill a physical encoding only where the metadata names none" {
+    let summary = bloodpbi.model.StorageSummary {
+        tables: [
+            bloodpbi.model.TableFootprint {
+                table: "Sales"
+                columns: [
+                    bloodpbi.model.ColumnFootprint { column: "A", physical_encoding: "VALUE", dictionary_bytes: 10, data_bytes: 5 },
+                    bloodpbi.model.ColumnFootprint { column: "B", physical_encoding: "HASH", data_bytes: 5 },
+                    bloodpbi.model.ColumnFootprint { column: "C", dictionary_bytes: 10, data_bytes: 5 },
+                    bloodpbi.model.ColumnFootprint { column: "D", data_bytes: 5 },
+                    bloodpbi.model.ColumnFootprint { column: "E" },
+                ]
+            },
+        ]
+    }
+    fill_fallback_physical_encoding(mut summary)
+    let encodings = [column.physical_encoding.clone() for column in summary.tables[0].columns]
+    assert encodings == ["VALUE", "HASH", "HASH", "VALUE", ""]
 }

@@ -1,6 +1,6 @@
 # bloodpbi
 
-`bloodpbi` reads Power BI files, project folders, and Dataflows on Linux, macOS, and Windows without Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, and SQL formulas, convert models to TMDL, and diff two versions of a report.
+`bloodpbi` reads Power BI files, project folders, Tabular Editor folders, VertiPaq Analyzer `.vpax` archives, and Dataflows on Linux, macOS, and Windows without Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, and SQL formulas, convert models bidirectionally between TMDL and `model.bim`, export row-free `.vpax` storage metrics, and diff two versions of a report.
 
 ## Install
 
@@ -29,6 +29,8 @@ bloodpbi export-tables --out-dir tables/ --format parquet Sales.pbix
 bloodpbi export-catalog --out-dir catalog/ --format parquet Sales.pbix
 bloodpbi expressions Sales.pbix | bloodglot batch --to duckdb > compiled.jsonl
 bloodpbi convert-tmdl --out-dir Sales.SemanticModel/ Sales.pbix
+bloodpbi convert-bim --out model.bim Sales.SemanticModel/
+bloodpbi export-vpax --out Sales.vpax Sales.pbix
 bloodpbi diff Before.pbix After.pbip
 ```
 
@@ -37,7 +39,7 @@ bloodpbi diff Before.pbix After.pbip
 - `export-table` and `export-tables` write embedded table rows to Parquet or Arrow IPC files, or stream Arrow IPC to standard output when `--out -` is passed.
 - `export-catalog` writes 12 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
 - `expressions` extracts every Power Query M, DAX, and native SQL formula as JSON Lines ready to pipe into `bloodglot batch`.
-- `convert-tmdl` writes a Git-friendly `definition/*.tmdl` folder tree, and `diff` compares models, visuals, and storage sizes across any two supported formats.
+- `convert-tmdl` and `convert-bim` convert semantic models bidirectionally between `.pbix`, `.pbit`, `.pbip`, `definition/*.tmdl`, Tabular Editor `database.json` folders, and `model.bim`, `export-vpax` writes row-free `.vpax` archives (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`) offline, and `diff` compares models, visuals, and storage sizes across any two supported formats.
 
 ## DuckDB and Polars
 
@@ -80,7 +82,42 @@ def read_pbix_table(pbix_path: Path, table_name: str) -> polars.DataFrame:
     return polars.read_ipc_stream(completed.stdout)
 ```
 
-See [docs/duckdb-and-polars.md](docs/duckdb-and-polars.md) for multi-report Parquet catalog queries covering unused column bytes, measure-to-visual lineage, and row-level security filters.
+See [docs/duckdb-and-polars.md](docs/duckdb-and-polars.md) for multi-report Parquet catalog queries covering unused column bytes, physical `VALUE` versus `HASH` encoding and segment RLE metrics, measure-to-visual lineage, and row-level security filters.
+
+## Tabular Editor and DAX Studio
+
+Extract a standalone `model.bim` from any `.pbix`, `.pbit`, `.abf`, or `.vpax` file so you can open it offline in Tabular Editor 2 or 3 without a running Power BI Desktop or Analysis Services instance:
+
+```bash
+bloodpbi convert-bim --out model.bim fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+```
+
+Or audit, compile, and diff a Git-tracked Tabular Editor `Save to Folder` (`database.json`) or `.pbip` `definition/*.tmdl` directory in CI:
+
+```bash
+bloodpbi audit --fail-on-error Sales.SemanticModel/
+bloodpbi convert-bim --out deploy/model.bim Sales.SemanticModel/
+bloodpbi diff fixtures/mit-samples/Adventure_Works_DW_2020.pbix deploy/model.bim
+```
+
+`convert-bim`, `convert-tmdl`, and `SaveToFolder` assembly preserve TOM authoring metadata across round-trips, including calculation group precedence and selection expressions, Field Parameter `groupByColumns` and `ParameterMetadata` extended properties, legacy and structured `dataSources`, incremental refresh `refreshPolicy` and `policyRange` partitions, perspectives, culture translations, annotations, and DAX user-defined functions.
+
+To share VertiPaq storage sizes and physical compression metrics without exposing confidential table rows, export a row-free `.vpax` archive (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`, roughly 27 KB on `Adventure_Works_DW_2020.pbix`):
+
+```bash
+bloodpbi export-vpax --out AdventureWorks.vpax fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+bloodpbi export-catalog --out-dir catalog/ fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+
+duckdb -c "
+SELECT table_name, column_name, encoding_hint, physical_encoding,
+       segment_count, max_bit_width, packed_row_count, rle_row_count, total_bytes
+FROM read_parquet('catalog/storage_footprints.parquet')
+WHERE column_name <> '' AND table_name = 'Product'
+ORDER BY total_bytes DESC LIMIT 8;
+"
+```
+
+The archive follows the `Dax.Vpax` layout that DAX Studio (`Advanced -> Import Metrics`) and Bravo (`Analyze Model`) import. The differential test suite imports exported `.vpax` archives directly with upstream `Dax.Vpax` (`VpaxTools.ImportVpax`, `Dax.Metadata`, `Dax.ViewVpaExport`, and `Microsoft.AnalysisServices.Tabular.JsonSerializer`) and compares every model object and byte footprint against `bloodpbi inspect`. Pass `.vpax` archives back into `bloodpbi inspect`, `bloodpbi export-catalog`, and `bloodpbi diff` to compare storage snapshots over time.
 
 ## Supported Formats
 
@@ -88,9 +125,9 @@ See [docs/duckdb-and-polars.md](docs/duckdb-and-polars.md) for multi-report Parq
 
 - **Power BI Desktop reports (`.pbix`)**: embedded data tables, semantic model, report visuals (legacy `Report/Layout` and PBIR), and Power Query M definitions, including multi-gigabyte ZIP64 files up to 64 GiB.
 - **Power BI templates (`.pbit`)**: `DataModelSchema` JSON, report visuals, and Power Query M queries.
-- **Power BI Projects (`.pbip`)**: Git-tracked `definition/*.tmdl` or `model.bim` semantic models paired with PBIR `visual.json` or `report.json` report folders.
+- **Power BI Projects (`.pbip`)**: Git-tracked `definition/*.tmdl`, `model.bim`, or Tabular Editor `database.json` semantic models paired with PBIR `visual.json` or `report.json` report folders.
 - **Power BI and Fabric Dataflows**: Gen1 `model.json` schemas and queries, Gen2 `*.Dataflow` folders (`mashup.pq` and `queryMetadata.json`), and standalone `.pq` files.
-- **Standalone tabular files**: `model.bim`, `definition/*.tmdl` folders, `DataMashup` packages, Analysis Services `.abf` backups, and `metadata.sqlitedb` catalogs.
+- **Standalone tabular files**: `model.bim`, Tabular Editor `SaveToFolder` (`database.json`) directories, `definition/*.tmdl` folders, VertiPaq Analyzer `.vpax` archives, `DataMashup` packages, Analysis Services `.abf` backups, and `metadata.sqlitedb` catalogs.
 
 ## Benchmarks vs `pbixray`
 
@@ -124,8 +161,8 @@ just check
 
 | Guide | Contents |
 |---|---|
-| [Getting Started](docs/getting-started.md) | Install options, runnable CLI walkthroughs on `fixtures/mit-samples/`, flags, exit codes, and supported file types |
-| [DuckDB and Polars](docs/duckdb-and-polars.md) | Exporting Parquet and Arrow IPC streams, `--out -` Python pipes, and SQL/Polars queries for storage bloat, visual lineage, and RLS |
+| [Getting Started](docs/getting-started.md) | Install options, runnable CLI walkthroughs (including Tabular Editor and DAX Studio workflows), flags, exit codes, and supported file types |
+| [DuckDB and Polars](docs/duckdb-and-polars.md) | Exporting Parquet and Arrow IPC streams, `--out -` Python pipes, and SQL/Polars queries for storage bloat, physical VertiPaq encoding, visual lineage, and RLS |
 | [Catalog and Audit Reference](docs/catalog-and-audit-reference.md) | Column schemas for all 12 catalog tables, data type mappings, the 11 audit rules, expression IDs, and diff rules |
 | [Benchmarks vs `pbixray`](docs/benchmarks-and-pbixray.md) | Row-by-row parity checks, speed, column projection, memory usage, and feature comparison with `pbixray` |
 | [C Library and WebAssembly](docs/cabi-and-wasm.md) | Embedding `libbloodpbi` (`ctypes`, `ArrowArrayStream`, C11) and `bloodpbi.wasm` (Node.js and browsers) |

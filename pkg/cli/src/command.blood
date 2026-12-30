@@ -78,10 +78,24 @@ pub enum Command {
         @cli.Command(positional: true, help: "A .pbix file or a DataModel")
         path: str
     }
+    /// Write the semantic model and VertiPaq storage metrics as a .vpax archive
+    ExportVpax {
+        @cli.Command(value_name: "FILE", help: "The .vpax file to write, or - for standard output")
+        out: str
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
     /// Write the semantic model as a TMDL definition folder
     ConvertTmdl {
         @cli.Command(value_name: "DIR", help: "The folder to write to")
         out_dir: str
+        @cli.Command(positional: true, help: "A Power BI file or project folder")
+        path: str
+    }
+    /// Write the semantic model as a TMSL model.bim file
+    ConvertBim {
+        @cli.Command(value_name: "FILE", help: "The model.bim file to write, or - for standard output")
+        out: str
         @cli.Command(positional: true, help: "A Power BI file or project folder")
         path: str
     }
@@ -130,11 +144,37 @@ priv fn run_command(
             }
             print_text(output)?
         }
+        .ExportVpax { out, path } => {
+            let artifact = load_artifact(path)?
+            let bytes = bloodpbi.export.to_vpax_bytes(artifact) catch {
+                bloodpbi.export.Error.NoModel => fail .NoModel { path: path.clone() },
+                cause => fail .Export { table: "vpax", cause },
+            }
+            if out == "-" {
+                let _ = write_stdout_chunk(bytes)?
+            } else {
+                std.sys.Fs.make_dir_all(host_parent_or(std.path.host_flavor(), out, "."))?
+                std.sys.Fs.write_atomic(out, bytes)?
+                print_line(out)?
+            }
+        }
         .ConvertTmdl { out_dir, path } => {
             let .Some(model) = load_artifact(path)?.semantic_model else { fail .NoModel { path: path.clone() } }
             let definition = std.path.join_in(std.path.host_flavor(), out_dir, "definition")
             if std.sys.Fs.exists(definition)? { fail .OutputExists { path: definition } }
             write_files(out_dir, bloodpbi.tmdl.emit(model))?
+        }
+        .ConvertBim { out, path } => {
+            let .Some(model) = load_artifact(path)?.semantic_model else { fail .NoModel { path: path.clone() } }
+            let text = bloodpbi.export.to_bim_json(model)
+            if out == "-" {
+                print_text(text)?
+            } else {
+                let flavor = std.path.host_flavor()
+                std.sys.Fs.make_dir_all(host_parent_or(flavor, out, "."))?
+                std.sys.Fs.write_atomic(out, std.bytes.of_str(text))?
+                print_line(out)?
+            }
         }
         .Diff { before_path, after_path } => {
             let before = load_artifact(before_path)?

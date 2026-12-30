@@ -16,7 +16,7 @@ just check
 | Unit and property | `blood test` (`blood test --seeds 0:64` for multi-seed sweeps) | Blood `v0.0.26` |
 | Freestanding Wasm | `just wasm` | Clang 16+ (`wasm32-unknown-unknown`, zero host imports) |
 | Native targets | `just cabi && just cli` | Clang 16+ |
-| Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, `pyarrow`, `xpress9`, `pbixray`) and Node.js |
+| Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, `pyarrow`, `xpress9`, `pbixray`), Node.js, and `.NET` (SDK, or `.NET` runtime with Docker to cache `Dax.Vpax` under `.cache/vpax-oracle/`) |
 
 When changing hot decoders or exporters (`pkg/xpress9`, `pkg/abf`, `pkg/vertipaq`, `pkg/export`, or `pkg/cabi`), run `just bench` to check release throughput and resident memory.
 

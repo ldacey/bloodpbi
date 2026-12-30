@@ -354,7 +354,54 @@ priv fn changed_table_properties(before: bloodpbi.model.Table, after: bloodpbi.m
         ("partitions", same_partitions),
         ("hierarchies", same_hierarchies),
         ("calculation_items", same_calculation_items),
+        ("calculation_group", same_calculation_group(before.calculation_group, after.calculation_group)),
+        ("refresh_policy", same_refresh_policy(before.refresh_policy, after.refresh_policy)),
     ])
+}
+
+priv fn same_calculation_group(
+    before: Option<bloodpbi.model.CalculationGroup>,
+    after: Option<bloodpbi.model.CalculationGroup>,
+) -> bool {
+    match (before, after) {
+        (.None, .None) => true,
+        (.Some(left), .Some(right)) => left.precedence == right.precedence
+            && left.description == right.description
+            && same_code(left.multiple_or_empty_selection_expression, right.multiple_or_empty_selection_expression)
+            && same_code(
+                left.multiple_or_empty_selection_format_string_expression,
+                right.multiple_or_empty_selection_format_string_expression,
+            )
+            && left.multiple_or_empty_selection_description == right.multiple_or_empty_selection_description
+            && same_code(left.no_selection_expression, right.no_selection_expression)
+            && same_code(left.no_selection_format_string_expression, right.no_selection_format_string_expression)
+            && left.no_selection_description == right.no_selection_description,
+        _ => false,
+    }
+}
+
+priv fn same_refresh_policy(
+    before: Option<bloodpbi.model.RefreshPolicy>,
+    after: Option<bloodpbi.model.RefreshPolicy>,
+) -> bool {
+    match (before, after) {
+        (.None, .None) => true,
+        (.Some(left), .Some(right)) => left.policy_type == right.policy_type
+            && left.rolling_window_granularity == right.rolling_window_granularity
+            && left.rolling_window_periods == right.rolling_window_periods
+            && left.incremental_granularity == right.incremental_granularity
+            && left.incremental_periods == right.incremental_periods
+            && left.incremental_periods_offset == right.incremental_periods_offset
+            && same_code(left.polling_expression, right.polling_expression)
+            && same_code(left.source_expression, right.source_expression),
+        _ => false,
+    }
+}
+
+priv fn normalize_policy_date(value: str) -> str {
+    if value.len() == 20 && value.ends_with("T00:00:00Z") { return value[..10].clone() }
+    if value.len() == 19 && value.ends_with("T00:00:00") { return value[..10].clone() }
+    value.clone()
 }
 
 priv fn same_partition(before: bloodpbi.model.Partition, after: bloodpbi.model.Partition) -> bool {
@@ -366,6 +413,9 @@ priv fn same_partition(before: bloodpbi.model.Partition, after: bloodpbi.model.P
         && before.entity_name == after.entity_name
         && before.schema_name == after.schema_name
         && before.expression_source == after.expression_source
+        && normalize_policy_date(before.policy_start) == normalize_policy_date(after.policy_start)
+        && normalize_policy_date(before.policy_end) == normalize_policy_date(after.policy_end)
+        && before.policy_granularity == after.policy_granularity
 }
 
 priv fn same_hierarchy(before: bloodpbi.model.Hierarchy, after: bloodpbi.model.Hierarchy) -> bool {
@@ -400,6 +450,8 @@ priv fn changed_column_properties(before: bloodpbi.model.Column, after: bloodpbi
         ("is_hidden", before.is_hidden == after.is_hidden),
         ("is_key", before.is_key == after.is_key),
         ("is_nullable", before.is_nullable == after.is_nullable),
+        ("group_by_columns", before.group_by_columns == after.group_by_columns),
+        ("extended_properties", before.extended_properties == after.extended_properties),
     ])
 }
 
@@ -440,7 +492,10 @@ priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.mod
         before.table_permissions,
         after.table_permissions,
         { permission => permission.table.clone() },
-        { left, right => same_code(left.filter_expression, right.filter_expression) },
+        { left, right =>
+            same_code(left.filter_expression, right.filter_expression)
+                && bloodpbi.model.eq_ignore_ascii_case(left.metadata_permission, right.metadata_permission)
+        },
     )
     let same_column_permissions = same_named_items(
         before.column_permissions,
@@ -449,8 +504,8 @@ priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.mod
         { left, right => bloodpbi.model.eq_ignore_ascii_case(left.metadata_permission, right.metadata_permission) },
     )
     let same_members = same_named_items(
-        before.members,
-        after.members,
+        before.member_labels(),
+        after.member_labels(),
         { member => member.clone() },
         bloodpbi.model.eq_ignore_ascii_case,
     )

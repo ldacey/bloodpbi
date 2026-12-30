@@ -426,6 +426,71 @@ def inspect_row_level_security(catalog_directory: Path) -> polars.DataFrame:
     )
 ```
 
+### 4. Inspect Physical VertiPaq Encoding (`VALUE` vs `HASH`) and Segment Compression
+
+Query `storage_footprints.parquet` (`WHERE column_name <> ''`) to compare each column's metadata `encoding_hint` against its actual VertiPaq `physical_encoding` (`VALUE` or `HASH`) and inspect `.idfmeta` bit-packing and run-length encoding metrics (`segment_count`, `partition_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, and `has_nulls`) without opening Power BI Desktop.
+
+DuckDB SQL:
+
+```sql
+SELECT
+    table_name,
+    column_name,
+    encoding_hint,
+    physical_encoding,
+    row_count,
+    distinct_count,
+    segment_count,
+    max_bit_width,
+    packed_row_count,
+    rle_row_count,
+    has_nulls,
+    data_bytes,
+    dictionary_bytes,
+    total_bytes
+FROM read_parquet('catalog/storage_footprints.parquet')
+WHERE column_name <> ''
+ORDER BY total_bytes DESC, table_name, column_name;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def inspect_vertipaq_encoding(catalog_directory: Path) -> polars.DataFrame:
+    """Ranks stored columns by byte footprint with physical VALUE/HASH encoding and segment metrics.
+
+    Args:
+        catalog_directory: Directory holding the twelve Parquet catalog files.
+    """
+    return (
+        polars.scan_parquet(catalog_directory / "storage_footprints.parquet")
+        .filter(polars.col("column_name") != "")
+        .select(
+            "table_name",
+            "column_name",
+            "encoding_hint",
+            "physical_encoding",
+            "row_count",
+            "distinct_count",
+            "segment_count",
+            "max_bit_width",
+            "packed_row_count",
+            "rle_row_count",
+            "has_nulls",
+            "data_bytes",
+            "dictionary_bytes",
+            "total_bytes",
+        )
+        .sort(["total_bytes", "table_name", "column_name"], descending=[True, False, False])
+        .collect()
+    )
+```
+
 ## In-Process Embedding (Optional)
 
 For applications that embed `libbloodpbi.so` directly via C11, Python `ctypes` (`mmap` and `ArrowArrayStream`), or `bloodpbi.wasm` in Node.js and browsers, see [C Library and WebAssembly](cabi-and-wasm.md).

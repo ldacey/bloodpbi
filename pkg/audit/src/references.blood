@@ -263,18 +263,18 @@ pub fn relationship_label(relationship: bloodpbi.model.Relationship) -> str {
     "$from -> $to"
 }
 
-/// Reports roles that restrict nothing and tables a role names without a filter.
+/// Reports roles that restrict nothing and visible tables a role names without a filter.
 priv fn audit_roles(model: bloodpbi.model.SemanticModel) -> Vec<Finding> {
     let empty: Vec<Finding> = []
     let unfiltered: Vec<Finding> = []
     for role in model.roles {
         let path = "roles/${role.name}"
-        if role.table_permissions.all({ permission => !filters_rows(permission.filter_expression) }) {
-            let message = "Role '${role.name}' filters no table, so its members read every row."
+        if !restricts_access(role) {
+            let message = "Role '${role.name}' filters no table and hides no object, so its members read every row."
             empty.push(new_finding(.RlsEmptyRole, "role", role.name, path, 0, message))
         }
         for permission in role.table_permissions {
-            if filters_rows(permission.filter_expression) { continue }
+            if filters_rows(permission.filter_expression) || hides_object(permission.metadata_permission) { continue }
             unfiltered.push(new_finding(
                 .RlsUnfilteredTable,
                 "tablePermission",
@@ -287,6 +287,18 @@ priv fn audit_roles(model: bloodpbi.model.SemanticModel) -> Vec<Finding> {
     }
     empty.append_move(move unfiltered)
     empty
+}
+
+/// Whether a role filters the rows of a table or hides a table or a column.
+priv fn restricts_access(role: bloodpbi.model.Role) -> bool {
+    role.table_permissions.any({ permission =>
+        filters_rows(permission.filter_expression) || hides_object(permission.metadata_permission)
+    }) || role.column_permissions.any({ permission => hides_object(permission.metadata_permission) })
+}
+
+/// Whether an object-level permission hides its table or column.
+priv fn hides_object(metadata_permission: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(metadata_permission, "none")
 }
 
 /// Whether a row filter can hide a row. A blank filter and a constant TRUE cannot.

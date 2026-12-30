@@ -180,6 +180,45 @@ test "role rules separate empty roles from unfiltered tables" {
     assert report.role_count == 2
 }
 
+test "object-level security counts as a restriction" {
+    let model = retail_model()
+    model.roles = [
+        bloodpbi.model.Role {
+            name: "Column"
+            column_permissions: [
+                bloodpbi.model.ColumnPermission { table: "Sales", column: "Cost", metadata_permission: "none" },
+            ]
+        },
+        bloodpbi.model.Role {
+            name: "Table"
+            table_permissions: [bloodpbi.model.TablePermission { table: "Sales", metadata_permission: "None" }]
+        },
+        bloodpbi.model.Role {
+            name: "Mixed"
+            table_permissions: [
+                bloodpbi.model.TablePermission { table: "Sales", metadata_permission: "none" },
+                bloodpbi.model.TablePermission { table: "Date" },
+            ]
+            column_permissions: [
+                bloodpbi.model.ColumnPermission { table: "Date", column: "Year", metadata_permission: "none" },
+            ]
+        },
+        bloodpbi.model.Role {
+            name: "Readable"
+            table_permissions: [bloodpbi.model.TablePermission { table: "Sales", metadata_permission: "read" }]
+            column_permissions: [
+                bloodpbi.model.ColumnPermission { table: "Date", column: "Year", metadata_permission: "read" },
+            ]
+        },
+    ]
+    let report = run(artifact_with(move model, report_with([])))
+    assert objects_of(report, .RlsEmptyRole) == ["Readable"]
+    assert [finding.path.clone() for finding in findings_of(report, .RlsUnfilteredTable)] == [
+        "roles/Mixed/tables/Date",
+        "roles/Readable/tables/Sales",
+    ]
+}
+
 test "unused columns carry their stored bytes, largest first" {
     let artifact = artifact_with(retail_model(), report_with([measure_ref("Sales", "Total Sales")]))
     artifact.storage = .Some(retail_storage())
@@ -255,4 +294,59 @@ test "report extension measures resolve visual measure and unknown references" {
     let broken = findings_of(report, .BrokenVisualRef)
     assert objects_of(report, .BrokenVisualRef) == ["Sales[Report Margin]"]
     assert broken[0].message.contains("a measure of that name")
+}
+
+test "selection expressions, refresh policies, group-by columns and DAX functions count as used and extract" {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [
+            bloodpbi.model.Table {
+                name: "Sales"
+                columns: [
+                    bloodpbi.model.Column { name: "MultiCol" },
+                    bloodpbi.model.Column { name: "NoSelCol" },
+                    bloodpbi.model.Column { name: "FuncCol" },
+                    bloodpbi.model.Column { name: "ModifiedDate" },
+                    bloodpbi.model.Column { name: "UnusedCol" },
+                ]
+                refresh_policy: .Some(bloodpbi.model.RefreshPolicy {
+                    polling_expression: "let MaxDate = List.Max(Sales[ModifiedDate]) in MaxDate"
+                    source_expression: "let Source = 1 in Source"
+                })
+            },
+            bloodpbi.model.Table {
+                name: "Time Calc"
+                columns: [bloodpbi.model.Column { name: "Period" }]
+                calculation_group: .Some(bloodpbi.model.CalculationGroup {
+                    precedence: 10
+                    multiple_or_empty_selection_expression: "CALCULATE(SELECTEDMEASURE(), Sales[MultiCol] > 0)"
+                    no_selection_expression: "CALCULATE(SELECTEDMEASURE(), Sales[NoSelCol] > 0)"
+                })
+                partitions: [bloodpbi.model.Partition { name: "CG", kind: .CalculationGroup }]
+            },
+            bloodpbi.model.Table {
+                name: "Metric Param"
+                columns: [
+                    bloodpbi.model.Column { name: "Metric", group_by_columns: ["Metric Fields"] },
+                    bloodpbi.model.Column { name: "Metric Fields" },
+                ]
+            },
+        ]
+        functions: [bloodpbi.model.DaxFunction {
+            name: "WeightedTotal"
+            expression: "( factor : DOUBLE VAL ) => SUM(Sales[FuncCol]) * factor"
+        }]
+    }
+    let artifact = artifact_with(move model, report_with([column_ref("Metric Param", "Metric")]))
+    let report = run(artifact)
+    assert objects_of(report, .UnusedColumn) == ["Sales[UnusedCol]"]
+
+    let extracted = extract_expressions(artifact)
+    let labels = ["${item.source_lang} ${item.kind} ${item.path}" for item in extracted]
+    assert labels == [
+        "m_query refreshPolicy tables/Sales/refreshPolicy/sourceExpression",
+        "m_query refreshPolicy tables/Sales/refreshPolicy/pollingExpression",
+        "dax calculationGroupSelection tables/Time Calc/calculationGroup/multipleOrEmptySelectionExpression",
+        "dax calculationGroupSelection tables/Time Calc/calculationGroup/noSelectionExpression",
+        "dax function functions/WeightedTotal",
+    ]
 }

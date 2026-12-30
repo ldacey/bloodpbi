@@ -11,6 +11,7 @@ priv const TMDL_OBJECT_FOLDERS: [str; 5] = ["tables", "roles", "cultures", "pers
 priv enum ModelFormat {
     Tmdl
     Bim
+    BimFolder
     DataModelSchema
     DataModel
     Metadata
@@ -94,11 +95,14 @@ priv fn part_path(path: str) -> str {
 
 /// Finds the model, report, mashup and dataflow among files with normalized paths.
 priv fn locate_parts(files: [bloodpbi.model.VirtualFile]) -> Parts fails { Error } {
+    let save_to_folder_roots = find_save_to_folder_roots(files)
     let parts = Parts {}
     for index in 0..files.len() {
         let path = files[index].path.clone()
+        if is_save_to_folder_child_path(path, save_to_folder_roots) { continue }
         if model_format(path) is .Some(format) {
             let root = if format is .Tmdl { tmdl_root(path) } else { parent_folder(path) }
+            if format is .BimFolder && !bloodpbi.tmsl.is_save_to_folder(root, files) { continue }
             if parts.model is .Some(found) {
                 let is_same_model = format is .Tmdl && found.format == format && found.root == root
                 if !is_same_model { fail .Ambiguous { first: found.path.clone(), second: path } }
@@ -150,6 +154,56 @@ priv fn require_unmixed_dataflow(parts: Parts, files: [bloodpbi.model.VirtualFil
     }
 }
 
+priv fn find_save_to_folder_roots(files: [bloodpbi.model.VirtualFile]) -> Vec<str> {
+    let roots: Vec<str> = []
+    for file in files {
+        if is_split_model_path(file.path) {
+            let root = parent_folder(file.path)
+            if bloodpbi.tmsl.is_save_to_folder(root, files)
+                && !roots.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing, root) }) {
+                roots.push(root)
+            }
+        }
+    }
+    roots
+}
+
+priv fn is_save_to_folder_child_path(path: str, roots: [str]) -> bool {
+    if is_split_model_path(path) { return false }
+    for root in roots {
+        let start = if root.is_empty() {
+            0
+        } else if path.len() > root.len() + 1
+            && path.byte(root.len()) == '/'
+            && bloodpbi.model.eq_ignore_ascii_case(path[..root.len()], root) {
+            root.len() + 1
+        } else {
+            continue
+        }
+        let slash = std.bytes.find_byte(path, start, path.len(), '/')
+        if slash < path.len() && is_split_model_folder(path[start..slash]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a folder name is one that Tabular Editor SaveToFolder writes beside database.json.
+pub fn is_split_model_folder(name: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(name, "tables")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "relationships")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "roles")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "expressions")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "sharedExpressions")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "Shared Expressions")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "dataSources")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "Data Sources")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "perspectives")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "cultures")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "translations")
+        || bloodpbi.model.eq_ignore_ascii_case(name, "functions")
+}
+
 priv fn ordered_ambiguous(first_index: u64, first_path: str, second_index: u64, second_path: str) -> Error {
     if first_index <= second_index {
         .Ambiguous { first: first_path.clone(), second: second_path.clone() }
@@ -164,6 +218,7 @@ priv fn model_format(path: str) -> Option<ModelFormat> {
     let name = bloodpbi.model.to_ascii_lower(bloodpbi.model.path_basename(path))
     if name.ends_with(".bim") { return .Some(.Bim) }
     match name {
+        "database.json" => .Some(.BimFolder),
         "datamodelschema" => .Some(.DataModelSchema),
         "datamodel" => .Some(.DataModel),
         "metadata.sqlitedb" => .Some(.Metadata),
@@ -253,7 +308,7 @@ priv fn project_kind(parts: Parts) -> bloodpbi.model.ArtifactKind {
     if parts.model is .Some(model) {
         return match model.format {
             .Tmdl => if has_other_part { .Pbip } else { .Tmdl },
-            .Bim => if has_other_part { .Pbip } else { .Bim },
+            .Bim | .BimFolder => if has_other_part { .Pbip } else { .Bim },
             .DataModelSchema => if has_other_part { .Pbit } else { .Bim },
             .DataModel => if has_other_part { .Pbix } else { .Abf },
             .Metadata => .Abf,
@@ -281,6 +336,7 @@ priv fn add_parts(
                 artifact.semantic_model = .Some(read_tmdl(definition)?)
             }
             .Bim | .DataModelSchema => artifact.semantic_model = .Some(read_tmsl(files[model.index].bytes)?),
+            .BimFolder => artifact.semantic_model = .Some(read_tmsl_folder(model.root, files)?),
             .DataModel => add_data_model(mut artifact, files[model.index].bytes)?,
             .Metadata => add_metadata(mut artifact, files[model.index].bytes, files)?,
         }

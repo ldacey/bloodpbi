@@ -10,7 +10,7 @@ priv fn detect_kind(path: str, bytes: [u8]) -> Option<bloodpbi.model.ArtifactKin
 
     let name = bloodpbi.model.to_ascii_lower(artifact_name(path))
     if name.ends_with(".tmdl") { return .Some(.Tmdl) }
-    if name.ends_with(".bim") || name == "datamodelschema" { return .Some(.Bim) }
+    if name.ends_with(".bim") || name == "datamodelschema" || name == "database.json" { return .Some(.Bim) }
     if name == "daxmodel.json" { return .Some(.Vpax) }
     if name.ends_with(".mashup") || name == "datamashup" { return .Some(.DataMashup) }
     if name.ends_with(".pq") || name == "model.json" { return .Some(.Dataflow) }

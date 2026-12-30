@@ -85,6 +85,32 @@ test "inspect writes null for a missing part" {
         == r#"{"kind":"bim","name":"","semantic_model":null,"report":null,"mashup":null,"storage":null,"files":[],"diagnostics":[]}"#
 }
 
+test "inspect serializes physical encoding and segment metrics on storage footprints" {
+    let artifact = full_artifact()
+    let storage = full_storage()
+    storage.tables[0].partition_count = 2
+    storage.tables[0].columns[0].physical_encoding = "HASH"
+    storage.tables[0].columns[0].segment_count = 3
+    storage.tables[0].columns[0].partition_count = 2
+    storage.tables[0].columns[0].max_bit_width = 12
+    storage.tables[0].columns[0].packed_row_count = 250
+    storage.tables[0].columns[0].rle_row_count = 750
+    storage.tables[0].columns[0].has_nulls = true
+    artifact.storage = .Some(storage)
+
+    let root = std.json.Cursor.new(to_inspect_json(artifact))
+    let table = root.field("storage")?.field("tables")?.index(0)?
+    assert table.field("partition_count")?.as_u64()? == 2
+    let column = table.field("columns")?.index(0)?
+    assert column.field("physical_encoding")?.as_str()? == "HASH"
+    assert column.field("segment_count")?.as_u64()? == 3
+    assert column.field("partition_count")?.as_u64()? == 2
+    assert column.field("max_bit_width")?.as_u64()? == 12
+    assert column.field("packed_row_count")?.as_u64()? == 250
+    assert column.field("rle_row_count")?.as_u64()? == 750
+    assert column.field("has_nulls")?.as_bool()?
+}
+
 test "audit JSON holds the counts and each finding" {
     let report = bloodpbi.audit.run(full_artifact())
     let text = to_audit_json(report)
@@ -127,4 +153,40 @@ test "JSON Lines hold one parseable object on each line" {
         assert line.field("text")?.as_str()? == expressions[position].expression
     }
     assert to_expressions_jsonl([]) == ""
+}
+
+test "inspect serializes lossless TOM authoring metadata" {
+    let artifact = full_artifact()
+    let model = artifact.semantic_model ?? bloodpbi.model.SemanticModel {}
+    model.tables[0].calculation_group = .Some(bloodpbi.model.CalculationGroup {
+        precedence: 10
+        no_selection_expression: "SELECTEDMEASURE()"
+    })
+    model.tables[0].refresh_policy = .Some(bloodpbi.model.RefreshPolicy {
+        rolling_window_granularity: "year"
+        rolling_window_periods: 3
+    })
+    model.tables[0].columns[0].group_by_columns = ["Amount"]
+    model.tables[0].columns[0].extended_properties = [
+        bloodpbi.model.ExtendedProperty { name: "ParameterMetadata", value: "{\"version\":3}" },
+    ]
+    model.data_sources = [bloodpbi.model.DataSource { name: "DW", kind: "structured", protocol: "tds" }]
+    model.perspectives = [bloodpbi.model.Perspective { name: "Exec" }]
+    model.cultures = [bloodpbi.model.Culture { name: "fr-FR" }]
+    model.functions = [bloodpbi.model.DaxFunction { name: "AddTax", expression: "(x) => x * 1.1" }]
+    model.annotations = [bloodpbi.model.Annotation { name: "PBI_ProTooling", value: "[\"DevMode\"]" }]
+    artifact.semantic_model = .Some(model)
+
+    let root = std.json.Cursor.new(to_inspect_json(artifact)).field("semantic_model")?
+    let sales = root.field("tables")?.index(0)?
+    assert sales.field("calculation_group")?.field("precedence")?.as_i64()? == 10
+    assert sales.field("refresh_policy")?.field("rolling_window_periods")?.as_i64()? == 3
+    assert sales.field("columns")?.index(0)?.field("group_by_columns")?.index(0)?.as_str()? == "Amount"
+    assert sales.field("columns")?.index(0)?.field("extended_properties")?.index(0)?.field("name")?.as_str()?
+        == "ParameterMetadata"
+    assert root.field("data_sources")?.index(0)?.field("protocol")?.as_str()? == "tds"
+    assert root.field("perspectives")?.index(0)?.field("name")?.as_str()? == "Exec"
+    assert root.field("cultures")?.index(0)?.field("name")?.as_str()? == "fr-FR"
+    assert root.field("functions")?.index(0)?.field("name")?.as_str()? == "AddTax"
+    assert root.field("annotations")?.index(0)?.field("name")?.as_str()? == "PBI_ProTooling"
 }

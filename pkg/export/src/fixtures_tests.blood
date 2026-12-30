@@ -113,7 +113,7 @@ priv fn full_artifact() -> bloodpbi.model.Artifact {
                 bloodpbi.model.Role { name: "Empty" },
                 bloodpbi.model.Role {
                     name: "Region"
-                    members: ["a@example.com", "b@example.com"]
+                    members: [bloodpbi.model.RoleMember { name: "a@example.com" }, bloodpbi.model.RoleMember { name: "b@example.com" }]
                     table_permissions: [bloodpbi.model.TablePermission {
                         table: "Sales"
                         filter_expression: "[Amount] > 0"

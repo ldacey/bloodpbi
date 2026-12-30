@@ -1,15 +1,44 @@
 /// VertiPaq storage footprints in bytes.
 namespace bloodpbi.model
 
-/// The storage one column uses. The encoding hint is the engine setting, such as Hash or Value.
+/// The data one column stores in one partition. The partition is empty when the file names none, and
+/// the segment values are 0 when the segment headers cannot be read.
+@derive(Eq, Show)
+pub struct PartitionFootprint {
+    pub partition: str
+    pub data_bytes: u64 = 0
+    pub row_count: u64 = 0
+    pub segment_count: u64 = 0
+    pub max_bit_width: u64 = 0
+    pub packed_row_count: u64 = 0
+    pub rle_row_count: u64 = 0
+}
+
+/// The bytes one relationship or one user hierarchy uses.
+@derive(Eq, Show)
+pub struct ObjectFootprint {
+    pub name: str
+    pub used_bytes: u64 = 0
+}
+
+/// The storage one column uses. The encoding hint is the engine setting, such as Hash or Value,
+/// while physical_encoding records the actual VertiPaq storage encoding ("VALUE" or "HASH").
 @derive(Eq, Show)
 pub struct ColumnFootprint {
     pub column: str
     pub encoding_hint: str = ""
+    pub physical_encoding: str = ""
     pub distinct_count: u64 = 0
     pub data_bytes: u64 = 0
     pub dictionary_bytes: u64 = 0
     pub hierarchy_bytes: u64 = 0
+    pub segment_count: u64 = 0
+    pub partition_count: u64 = 0
+    pub max_bit_width: u64 = 0
+    pub packed_row_count: u64 = 0
+    pub rle_row_count: u64 = 0
+    pub has_nulls: bool = false
+    pub partitions: Vec<PartitionFootprint> = []
 }
 
 /// Data, dictionary and hierarchy bytes together, saturating at the u64 maximum.
@@ -22,9 +51,12 @@ pub fn ColumnFootprint.total_bytes(footprint: ColumnFootprint) -> u64 {
 pub struct TableFootprint {
     pub table: str
     pub row_count: u64 = 0
+    pub partition_count: u64 = 0
     pub relationship_bytes: u64 = 0
     pub user_hierarchy_bytes: u64 = 0
     pub columns: Vec<ColumnFootprint> = []
+    pub relationships: Vec<ObjectFootprint> = []
+    pub user_hierarchies: Vec<ObjectFootprint> = []
 }
 
 /// Column, relationship and user hierarchy bytes together, saturating at the u64 maximum.

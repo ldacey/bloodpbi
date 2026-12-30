@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +14,11 @@ from cabi_harness import (
     CATALOG_TABLE_NAMES,
     BloodPbiError,
     BloodPbiLibrary,
+    convert_to_bim,
     convert_to_tmdl,
     diff_artifacts,
     export_catalog,
+    export_vpax,
     inspect_artifact,
 )
 from table_readers import assert_same_rows, read_ipc
@@ -30,10 +34,21 @@ SAMPLES = MANIFEST["samples"]
 SAMPLE_COUNT = 12
 CATALOG_TABLE_COUNT = 12
 MISSING_MODEL_CODE = -5
+OBJECT_TYPE_COLLECTIONS = {
+    1: "model",
+    3: "tables",
+    4: "columns",
+    7: "relationships",
+    8: "measures",
+    9: "hierarchies",
+    34: "roles",
+    41: "expressions",
+}
 
 FILE_NAMES = tuple(sample["file"] for sample in SAMPLES)
 FILE_NAMES_WITHOUT_MODEL = ("live_connection_pbiservice.pbix",)
 FILE_NAMES_WITH_MODEL = tuple(name for name in FILE_NAMES if name not in FILE_NAMES_WITHOUT_MODEL)
+FILE_NAMES_WITH_ANNOTATED_ROW_NUMBERS = ("2018_Fuzzy_Matching.pbix", "old_schema17_DataTable.pbix")
 
 
 def test_manifest_lists_every_sample() -> None:
@@ -134,6 +149,35 @@ def test_sample_model_survives_tmdl(file_name: str, library: BloodPbiLibrary, tm
     assert model_changes == []
 
 
+@pytest.mark.parametrize("file_name", FILE_NAMES_WITH_MODEL)
+def test_sample_model_survives_bim_without_spurious_policy_range_fields(
+    file_name: str, library: BloodPbiLibrary, tmp_path: Path
+) -> None:
+    """Converted model.bim files omit policyRange fields on standard partitions and match the source model.
+
+    Args:
+        file_name: The file name of the sample.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    sample_path = SAMPLES_DIRECTORY / file_name
+    bim_text = convert_to_bim(library, sample_path)
+    bim_document = json.loads(bim_text)
+    for table in bim_document["model"].get("tables", []):
+        for partition in table.get("partitions", []):
+            source = partition.get("source", {})
+            if source.get("type") != "policyRange":
+                assert "start" not in source
+                assert "end" not in source
+                assert "granularity" not in source
+
+    bim_path = tmp_path / "model.bim"
+    bim_path.write_text(bim_text, encoding="utf-8")
+    differences = diff_artifacts(library, sample_path, bim_path)
+    model_changes = [change for change in differences["changes"] if change["object_type"] != "visual"]
+    assert model_changes == []
+
+
 @pytest.mark.parametrize("file_name", FILE_NAMES_WITHOUT_MODEL)
 def test_sample_without_a_model_refuses_tmdl(file_name: str, library: BloodPbiLibrary) -> None:
     """A live connection report holds no semantic model to convert.
@@ -149,3 +193,46 @@ def test_sample_without_a_model_refuses_tmdl(file_name: str, library: BloodPbiLi
     with pytest.raises(BloodPbiError) as missing_model:
         convert_to_tmdl(library, sample_path)
     assert missing_model.value.return_code == MISSING_MODEL_CODE
+
+    with pytest.raises(BloodPbiError) as missing_vpax:
+        export_vpax(library, sample_path)
+    assert missing_vpax.value.return_code == MISSING_MODEL_CODE
+
+
+def collect_annotations(node: Any, kind: str) -> Iterator[tuple[str, str]]:
+    """Yield the TMSL collection name and the name of every annotation below a JSON node.
+
+    Args:
+        node: The JSON value to search.
+        kind: The TMSL collection that holds the node.
+    """
+    if isinstance(node, list):
+        for item in node:
+            yield from collect_annotations(item, kind)
+    elif isinstance(node, dict):
+        for annotation in node.get("annotations", []):
+            yield kind, annotation["name"]
+        for key, child in node.items():
+            if key != "annotations":
+                yield from collect_annotations(child, key)
+
+
+@pytest.mark.parametrize(
+    "file_name", [name for name in FILE_NAMES_WITH_MODEL if name not in FILE_NAMES_WITH_ANNOTATED_ROW_NUMBERS]
+)
+def test_sample_annotations_match_pbixray(file_name: str, library: BloodPbiLibrary) -> None:
+    """The converted model.bim holds the annotations that pbixray reads, on the same kinds of object.
+
+    Args:
+        file_name: The file name of the sample.
+        library: The open library.
+    """
+    pbixray = pytest.importorskip("pbixray")
+    sample_path = SAMPLES_DIRECTORY / file_name
+    stored = pbixray.PBIXRay(str(sample_path)).tmschema_annotations
+    expected = Counter(
+        (OBJECT_TYPE_COLLECTIONS[code], name) for code, name in zip(stored["ObjectType"], stored["Name"], strict=True)
+    )
+
+    document = json.loads(convert_to_bim(library, sample_path))
+    assert Counter(collect_annotations(document["model"], "model")) == expected

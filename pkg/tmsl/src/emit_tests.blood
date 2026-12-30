@@ -1,0 +1,470 @@
+/// Tests for the TMSL model.bim emitter and Tabular Editor SaveToFolder parser.
+namespace bloodpbi.tmsl
+
+priv fn virtual_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+priv fn full_model() -> bloodpbi.model.SemanticModel {
+    bloodpbi.model.SemanticModel {
+        name: "Retail"
+        description: "Sales \"model\"\nLine 2"
+        culture: "en-US"
+        compatibility_level: 1600
+        default_data_source_version: "powerBI_V3"
+        default_mode: .DirectQuery
+        tables: [
+            bloodpbi.model.Table {
+                name: "Sales"
+                description: "Fact table"
+                data_category: "Regular"
+                lineage_tag: "t-sales"
+                is_hidden: false
+                is_private: true
+                columns: [
+                    bloodpbi.model.Column {
+                        name: "RowNumber-1"
+                        kind: .RowNumber
+                        data_type: .Int64
+                    },
+                    bloodpbi.model.Column {
+                        name: "OrderKey"
+                        kind: .Data
+                        data_type: .Int64
+                        source_column: "OrderKey"
+                        summarize_by: "none"
+                        lineage_tag: "c-order"
+                        is_hidden: true
+                        is_key: true
+                        is_nullable: false
+                    },
+                    bloodpbi.model.Column {
+                        name: "Margin"
+                        kind: .Calculated
+                        data_type: .Decimal
+                        expression: "[Net] -\n\t[Cost] // \"quoted\" \\ \u{0007}"
+                        description: "Net margin"
+                        format_string: "0.0%"
+                        display_folder: "KPI\\Margins"
+                        data_category: "Uncategorized"
+                        sort_by_column: "OrderKey"
+                    },
+                    bloodpbi.model.Column {
+                        name: "Date"
+                        kind: .CalculatedTableColumn
+                        data_type: .DateTime
+                        source_column: "[Date]"
+                    },
+                    bloodpbi.model.Column {
+                        name: "Flag"
+                        kind: .Data
+                        data_type: .Boolean
+                    },
+                    bloodpbi.model.Column {
+                        name: "Ratio"
+                        kind: .Data
+                        data_type: .Double
+                    },
+                    bloodpbi.model.Column {
+                        name: "Raw"
+                        kind: .Data
+                        data_type: .Binary
+                    },
+                    bloodpbi.model.Column {
+                        name: "Label"
+                        kind: .Data
+                        data_type: .String
+                    },
+                    bloodpbi.model.Column {
+                        name: "AnyVal"
+                        kind: .Data
+                        data_type: .Variant
+                    },
+                    bloodpbi.model.Column {
+                        name: "AutoCol"
+                        kind: .Data
+                        data_type: .Automatic
+                    },
+                ]
+                measures: [
+                    bloodpbi.model.Measure {
+                        name: "Total Sales"
+                        expression: "VAR x = SUM(Sales[OrderKey])\nRETURN\n    x"
+                        description: "Total amount"
+                        format_string: "#,0.00"
+                        format_string_expression: "SELECTEDMEASURE()\n& \" USD\""
+                        display_folder: "Main"
+                        data_type: .Decimal
+                        lineage_tag: "m-total"
+                        is_hidden: true
+                    },
+                ]
+                partitions: [
+                    bloodpbi.model.Partition {
+                        name: "P_M"
+                        kind: .M
+                        mode: .Import
+                        expression: "let\n    Source = \"ok\"\nin\n    Source"
+                    },
+                    bloodpbi.model.Partition {
+                        name: "P_Calc"
+                        kind: .Calculated
+                        mode: .Default
+                        expression: "CALENDARAUTO()"
+                    },
+                    bloodpbi.model.Partition {
+                        name: "P_Query"
+                        kind: .Query
+                        mode: .DirectQuery
+                        expression: "SELECT 1\nFROM dbo.Sales"
+                        data_source: "SqlServer"
+                    },
+                    bloodpbi.model.Partition {
+                        name: "P_Entity"
+                        kind: .Entity
+                        mode: .DirectLake
+                        entity_name: "sales"
+                        schema_name: "dbo"
+                        expression_source: "DatabaseQuery"
+                    },
+                    bloodpbi.model.Partition {
+                        name: "P_None"
+                        kind: .None
+                        mode: .Default
+                    },
+                ]
+                hierarchies: [
+                    bloodpbi.model.Hierarchy {
+                        name: "Calendar"
+                        description: "Date hierarchy"
+                        display_folder: "Dates"
+                        lineage_tag: "h-cal"
+                        is_hidden: true
+                        levels: [
+                            bloodpbi.model.HierarchyLevel { name: "Year", column: "OrderKey", ordinal: 0 },
+                            bloodpbi.model.HierarchyLevel { name: "Date", column: "Date", ordinal: 1 },
+                        ]
+                    },
+                ]
+            },
+            bloodpbi.model.Table {
+                name: "Time Intelligence"
+                calculation_group: .Some(bloodpbi.model.CalculationGroup {
+                    precedence: 5
+                    description: "Time calculations"
+                })
+                calculation_items: [
+                    bloodpbi.model.CalculationItem {
+                        name: "YTD"
+                        expression: "CALCULATE(\n    SELECTEDMEASURE()\n)"
+                        format_string_expression: "\"0.0%\""
+                        description: "Year to date"
+                        ordinal: -1
+                    },
+                ]
+                partitions: [
+                    bloodpbi.model.Partition {
+                        name: "Time Intelligence"
+                        kind: .CalculationGroup
+                        mode: .Import
+                    },
+                ]
+            },
+        ]
+        relationships: [
+            bloodpbi.model.Relationship {
+                name: "rel-1"
+                from_table: "Sales"
+                from_column: "OrderKey"
+                to_table: "Time Intelligence"
+                to_column: "Name"
+                from_cardinality: .One
+                to_cardinality: .Many
+                cross_filter: .BothDirections
+                is_active: false
+                relies_on_referential_integrity: true
+            },
+            bloodpbi.model.Relationship {
+                name: ""
+                from_table: "Sales"
+                from_column: "Date"
+                to_table: "Sales"
+                to_column: "OrderKey"
+                cross_filter: .Automatic
+            },
+        ]
+        roles: [
+            bloodpbi.model.Role {
+                name: "Analyst"
+                description: "Regional analyst"
+                model_permission: "read"
+                table_permissions: [
+                    bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Label] = \"North\"\n&& [Flag] = TRUE()" },
+                    bloodpbi.model.TablePermission { table: "Time Intelligence" },
+                ]
+                column_permissions: [
+                    bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "none" },
+                    bloodpbi.model.ColumnPermission { table: "Cost", column: "UnitCost", metadata_permission: "none" },
+                ]
+                members: [bloodpbi.model.RoleMember { name: "alice@example.com" }, bloodpbi.model.RoleMember { name: "bob@example.com" }]
+            },
+            bloodpbi.model.Role {
+                name: "Minimal"
+                model_permission: ""
+            },
+        ]
+        expressions: [
+            bloodpbi.model.SharedExpression {
+                name: "Server"
+                expression: "\"localhost\"\nmeta [IsParameterQuery=true]"
+                description: "Host name"
+                query_group: "Parameters"
+                lineage_tag: "e-server"
+            },
+        ]
+    }
+}
+
+test "emit produces valid 2-space indented TMSL that round-trips identically" {
+    let source = full_model()
+    let json = emit(source)
+    assert json == emit(source)
+    assert json.starts_with("{\n  \"name\": \"Retail\",\n  \"compatibilityLevel\": 1600,")
+    assert json.contains("  \"model\": {\n")
+    assert json.contains("\"defaultPowerBIDataSourceVersion\": \"powerBI_V3\"")
+    assert !json.contains("RowNumber-1")
+
+    let parsed = parse_bytes(std.bytes.of_str(json))?
+    let expected = source.clone()
+    expected.tables[0].columns = [column.clone() for column in source.tables[0].columns if column.kind != .RowNumber]
+    assert parsed == expected
+}
+
+test "emit writes no value that the model does not set" {
+    let empty = bloodpbi.model.SemanticModel {}
+    let json = emit(empty)
+    assert json == "{\n  \"model\": {\n    \"tables\": []\n  }\n}\n"
+    assert parse(json)? == empty
+
+    let untyped = bloodpbi.model.SemanticModel {
+        expressions: [bloodpbi.model.SharedExpression { name: "E", kind: "", expression: "1" }]
+    }
+    assert !emit(untyped).contains("\"kind\"")
+    assert parse(emit(untyped))? == untyped
+}
+
+test "emit omits policyRange bounds on non-policyRange partitions" {
+    let model = bloodpbi.model.SemanticModel {
+        name: "Sales"
+        tables: [bloodpbi.model.Table {
+            name: "Fact"
+            partitions: [bloodpbi.model.Partition {
+                name: "Main"
+                kind: .M
+                mode: .Import
+                expression: "let x = 1 in x"
+                policy_start: "0"
+                policy_end: "0"
+                policy_granularity: "day"
+            }]
+        }]
+    }
+    let json = emit(model)
+    assert !json.contains("\"start\"")
+    assert !json.contains("\"end\"")
+    assert !json.contains("\"granularity\"")
+}
+
+test "emit merges role table and column permissions cleanly" {
+    let model = full_model()
+    let json = emit(model)
+    let doc = std.json.Doc.parse(json)?
+    let .Some(model_node) = doc.root().get("model") else { return assert false }
+    let .Some(roles) = model_node.get("roles") else { return assert false }
+    let role_elems = roles.elems()
+    let .Some(analyst) = role_elems.next(roles) else { return assert false }
+    let .Some(table_perms) = analyst.get("tablePermissions") else { return assert false }
+
+    let count: u64 = 0
+    let perm_elems = table_perms.elems()
+    while perm_elems.next(table_perms) is .Some(_) {
+        count += 1
+    }
+    assert count == 3
+}
+
+test "is_save_to_folder detects database.json at root or subfolder" {
+    let root_files = [
+        virtual_file("database.json", r#"{"name":"M","compatibilityLevel":1567,"model":{}}"#),
+        virtual_file("tables/Sales.json", r#"{"name":"Sales"}"#),
+    ]
+    assert is_save_to_folder("", root_files)
+    assert !is_save_to_folder("Other", root_files)
+
+    let nested = [
+        virtual_file("Retail.SemanticModel/Database.JSON", r#"{"name":"M","model":{}}"#),
+        virtual_file("Retail.Report/definition/report.json", "{}"),
+    ]
+    assert is_save_to_folder("Retail.SemanticModel", nested)
+    assert is_save_to_folder("/Retail.SemanticModel/", nested)
+    assert !is_save_to_folder("Retail.Report", nested)
+    assert !is_save_to_folder("", nested)
+}
+
+test "is_save_to_folder ignores a database.json without a model" {
+    for text in [
+        r#"{"name":"production","host":"db01"}"#,
+        r#"{"name":"production","compatibilityLevel":1567}"#,
+        r#"{"model":"postgres"}"#,
+        "[]",
+        "{",
+        "\u{0}",
+    ] {
+        assert !is_save_to_folder("config", [virtual_file("config/database.json", text)])
+    }
+
+    let truncated = [
+        virtual_file("Model/database.json", "{"),
+        virtual_file("Model/tables/Sales/Sales.json", r#"{"name":"Sales"}"#),
+    ]
+    assert is_save_to_folder("Model", truncated)
+    assert (try parse_folder("Model", truncated)).err() is .Some(Error { kind: .InvalidJson, .. })
+}
+
+test "parse_folder reads flat SaveToFolder layout in lexicographic order" {
+    let files = [
+        virtual_file("expressions/ZParam.json", r#"{"name":"ZParam","kind":"m","expression":"2"}"#),
+        virtual_file("expressions/AParam.json", r#"{"name":"AParam","kind":"m","expression":"1"}"#),
+        virtual_file("tables/Sales.json", r#"{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}]}"#),
+        virtual_file("tables/Date.json", r#"{"name":"Date","columns":[{"name":"Day","dataType":"dateTime"}]}"#),
+        virtual_file("relationships/r1.json", r#"{"name":"r1","fromTable":"Sales","fromColumn":"Amount","toTable":"Date","toColumn":"Day"}"#),
+        virtual_file("roles/Reader.json", r#"{"name":"Reader","modelPermission":"read","tablePermissions":[{"name":"Sales","filterExpression":"[Amount] > 0"}]}"#),
+        virtual_file("database.json", r#"{"name":"Retail","compatibilityLevel":1567,"model":{"culture":"en-US"}}"#),
+    ]
+    let model = parse_folder("", files)?
+    assert model.name == "Retail"
+    assert model.compatibility_level == 1567
+    assert model.culture == "en-US"
+    assert [table.name.clone() for table in model.tables] == ["Date", "Sales"]
+    assert [expression.name.clone() for expression in model.expressions] == ["AParam", "ZParam"]
+    assert model.relationships.len() == 1
+    assert model.roles.len() == 1
+}
+
+test "parse_folder reads deeply split SaveToFolder layout and avoids inline duplicates" {
+    let files = [
+        virtual_file(
+            "Model/database.json",
+            r#"{"name":"Split","compatibilityLevel":1600,"model":{"culture":"en-US","tables":[{"name":"zTable","description":"Inline desc","columns":[{"name":"InlineCol","dataType":"int64"}]}],"relationships":[{"name":"r1","fromTable":"zTable","fromColumn":"InlineCol","toTable":"Time","toColumn":"Name"}],"roles":[{"name":"Admin","modelPermission":"administrator"}],"expressions":[{"name":"Env","kind":"m","expression":"\"prod\""}]}}"#,
+        ),
+        virtual_file("Model/tables/zTable/columns/Amount.json", r#"{"name":"Amount","dataType":"decimal"}"#),
+        virtual_file("Model/tables/zTable/columns/InlineCol.json", r#"{"name":"InlineCol","dataType":"string"}"#),
+        virtual_file("Model/tables/zTable/measures/Total.json", r#"{"name":"Total","expression":"SUM(zTable[Amount])"}"#),
+        virtual_file("Model/tables/zTable/partitions/Main.json", r#"{"name":"Main","mode":"import","source":{"type":"m","expression":"let x = 1 in x"}}"#),
+        virtual_file("Model/tables/zTable/hierarchies/H1.json", r#"{"name":"H1","levels":[{"name":"L1","column":"Amount","ordinal":0}]}"#),
+        virtual_file("Model/tables/zTable/zTable.json", r#"{"name":"zTable","lineageTag":"t-z"}"#),
+        virtual_file("Model/tables/Time _ Group/Time _ Group.json", r#"{"name":"Time / Group"}"#),
+        virtual_file("Model/tables/Time _ Group/calculationItems/YTD.json", r#"{"name":"YTD","expression":"SELECTEDMEASURE()","ordinal":1}"#),
+        virtual_file("Model/relationships/r1.json", r#"{"name":"r1","fromTable":"zTable","fromColumn":"Amount","toTable":"Time / Group","toColumn":"Name"}"#),
+        virtual_file("Model/roles/Admin.json", r#"{"name":"Admin","modelPermission":"read"}"#),
+        virtual_file("Model/expressions/Env.json", r#"{"name":"Env","kind":"m","expression":"\"dev\""}"#),
+        virtual_file("Model/dataSources/Sql.json", r#"{"name":"Sql"}"#),
+        virtual_file("Model/definition.pbism", r#"{"version":"4.2"}"#),
+    ]
+    let model = parse_folder("Model", files)?
+    assert model.name == "Split"
+    assert model.tables.len() == 2
+    assert model.tables[0].name == "zTable"
+    assert model.tables[0].description == "Inline desc"
+    assert model.tables[0].lineage_tag == "t-z"
+    assert [column.name.clone() for column in model.tables[0].columns] == ["InlineCol", "Amount"]
+    assert model.tables[0].columns[0].data_type == .Int64
+    assert [measure.name.clone() for measure in model.tables[0].measures] == ["Total"]
+    assert [partition.name.clone() for partition in model.tables[0].partitions] == ["Main"]
+    assert [hierarchy.name.clone() for hierarchy in model.tables[0].hierarchies] == ["H1"]
+    assert model.tables[1].name == "Time / Group"
+    assert [item.name.clone() for item in model.tables[1].calculation_items] == ["YTD"]
+    assert model.relationships.len() == 1
+    assert model.relationships[0].from_column == "InlineCol"
+    assert model.roles.len() == 1
+    assert model.roles[0].model_permission == "administrator"
+    assert model.expressions.len() == 1
+    assert model.expressions[0].expression == "\"prod\""
+}
+
+test "parse_folder fails closed on malformed JSON, wrong types and missing fields" {
+    assert (try parse_folder("", [])).err() == .Some(Error { kind: .MissingModel, path: "database.json" })
+
+    let bad_db = [virtual_file("database.json", "{")]
+    assert (try parse_folder("", bad_db)).err() is .Some(Error { kind: .InvalidJson, path: "database.json", .. })
+
+    let array_db = [virtual_file("database.json", "[]")]
+    assert (try parse_folder("", array_db)).err() == .Some(Error { kind: .WrongType, path: "database.json" })
+
+    let empty_db = [virtual_file("database.json", "{}")]
+    assert (try parse_folder("", empty_db)).err() == .Some(Error { kind: .MissingModel, path: "database.json" })
+
+    let unrelated_db = [virtual_file("database.json", r#"{"name":"production","compatibilityLevel":1567}"#)]
+    assert (try parse_folder("", unrelated_db)).err() == .Some(Error { kind: .MissingModel, path: "database.json" })
+
+    let missing_col_name = [
+        virtual_file("database.json", r#"{"name":"M","compatibilityLevel":1567,"model":{}}"#),
+        virtual_file("tables/Sales/Sales.json", r#"{"name":"Sales"}"#),
+        virtual_file("tables/Sales/columns/Bad.json", r#"{"dataType":"int64"}"#),
+    ]
+    assert (try parse_folder("", missing_col_name)).err()
+        == .Some(Error { kind: .MissingValue, path: "tables/Sales/columns/Bad.json.name" })
+
+    let bad_rel = [
+        virtual_file("database.json", r#"{"name":"M","compatibilityLevel":1567,"model":{}}"#),
+        virtual_file("relationships/r1.json", r#"{"name":"r1"}"#),
+    ]
+    assert (try parse_folder("", bad_rel)).err()
+        == .Some(Error { kind: .MissingValue, path: "relationships/r1.json.fromTable" })
+}
+
+test "files outside the folder with multi-byte names are left out" {
+    let files = [
+        virtual_file("M/database.json", r#"{"name":"M","model":{}}"#),
+        virtual_file("M/tables/Größe.json", r#"{"name":"Größe"}"#),
+        virtual_file("aé.txt", ""),
+        virtual_file("日本語/メモ.txt", ""),
+    ]
+    assert is_save_to_folder("M", files)
+    assert !is_save_to_folder("日", files)
+    assert [table.name.clone() for table in parse_folder("M", files)?.tables] == ["Größe"]
+}
+
+test "linguisticMetadata keeps its content in every accepted form" {
+    let cases: [(str, str); 4] = [
+        (r#"{"content":{"Version":"1.0.0"},"contentType":"json"}"#, r#"{"Version":"1.0.0"}"#),
+        (r#"{"content":{"content":{"Version":"1.0.0"}},"contentType":"json"}"#, r#"{"content":{"Version":"1.0.0"}}"#),
+        (r#"{"content":"<LinguisticSchema/>","contentType":"xml"}"#, "<LinguisticSchema/>"),
+        (r#""<LinguisticSchema/>""#, "<LinguisticSchema/>"),
+    ]
+    for (source, content) in cases {
+        let model = parse("{\"model\":{\"cultures\":[{\"name\":\"en-US\",\"linguisticMetadata\":$source}]}}")?
+        assert model.cultures[0].linguistic_metadata == content
+        let emitted = emit(model)
+        let expects_json_type = content.starts_with("{")
+        assert emitted.contains("\"contentType\": \"json\"") == expects_json_type
+        assert !emitted.contains("\"contentType\": \"xml\"")
+        assert parse(emitted)?.cultures == model.cultures
+    }
+
+    assert (try parse(r#"{"model":{"cultures":[{"name":"en-US","linguisticMetadata":7}]}}"#)).err()
+        == .Some(Error { kind: .WrongType, path: "model.cultures[0].linguisticMetadata" })
+}
+
+test "embedded JSON takes the layout of the document until it nests too deep" {
+    let culture = bloodpbi.model.Culture { name: "en-US", linguistic_metadata: "{\"Version\":\"1.0.0\",\"Entities\":{}}" }
+    let shallow = bloodpbi.model.SemanticModel { cultures: [culture.clone()] }
+    let indented = "          \"content\": {\n            \"Version\": \"1.0.0\",\n            \"Entities\": {}\n          },\n"
+    assert emit(shallow).contains(indented)
+
+    let items = std.text.join(Vec.filled<str>(1_000, "1"), ",")
+    culture.linguistic_metadata = "${std.text.repeat("[", 100)}$items${std.text.repeat("]", 100)}"
+    let deep = bloodpbi.model.SemanticModel { cultures: [culture] }
+    assert emit(deep).len() < 8_192
+    assert parse(emit(deep))? == deep
+}

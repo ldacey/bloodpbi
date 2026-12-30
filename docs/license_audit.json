@@ -8,6 +8,12 @@
       "scope": "DataMashup binary framing, inner OPC ZIP Formulas/Section1.m, Permissions XML, Metadata XML"
     },
     {
+      "name": "Microsoft Open Specification [MS-CFB] (Compound File Binary File Format)",
+      "url": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cfb/",
+      "spdx": "MS-OPEN-SPEC",
+      "scope": "Compound file header signature that marks an encrypted .pbix or .pbit file"
+    },
+    {
       "name": "Microsoft Open Specification [MS-XCA] (Xpress Compression Algorithm)",
       "url": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-xca/",
       "spdx": "MS-OPEN-SPEC",
@@ -18,6 +24,66 @@
       "url": "https://learn.microsoft.com/en-us/analysis-services/tmdl/tmdl-overview",
       "spdx": "CC-BY-4.0 / MS-DOCS",
       "scope": "Tabular Model Definition Language (definition/*.tmdl) and Power BI Enhanced Report (PBIR visual.json, page.json, report.json)"
+    },
+    {
+      "name": "Microsoft Learn Tabular Model Scripting Language (TMSL) Reference",
+      "url": "https://learn.microsoft.com/en-us/analysis-services/tmsl/tabular-model-scripting-language-tmsl-reference",
+      "spdx": "MS-DOCS",
+      "scope": "model.bim and DataModelSchema property names, including roles, role members and object-level security"
+    },
+    {
+      "name": "Microsoft Learn Tabular Object Model (TOM) .NET API Reference",
+      "url": "https://learn.microsoft.com/en-us/dotnet/api/microsoft.analysisservices.tabular",
+      "spdx": "MS-DOCS",
+      "scope": "Enumeration codes stored in metadata.sqlitedb (ObjectType, TranslatedProperty, PowerBIDataSourceVersion, ExpressionKind and RoleMemberType) and object properties"
+    },
+    {
+      "name": "microsoft/BCApps",
+      "url": "https://github.com/microsoft/BCApps",
+      "spdx": "MIT",
+      "scope": "TMDL culture and model files written by Power BI Desktop, read for translation and queryGroup syntax"
+    },
+    {
+      "name": "microsoft/finops-toolkit",
+      "url": "https://github.com/microsoft/finops-toolkit",
+      "spdx": "MIT",
+      "scope": "TMDL model, expression and partition files read for queryGroup syntax"
+    },
+    {
+      "name": "microsoft/Analysis-Services",
+      "url": "https://github.com/microsoft/Analysis-Services",
+      "spdx": "MIT",
+      "scope": "Sample PBIP model.tmdl read for queryGroup and data source version syntax"
+    },
+    {
+      "name": "microsoft/pbiworkshops",
+      "url": "https://github.com/microsoft/pbiworkshops",
+      "spdx": "CC-BY-4.0",
+      "scope": "Sample Model.bim read for the queryGroups property names"
+    },
+    {
+      "name": "datahub-project/datahub",
+      "url": "https://github.com/datahub-project/datahub",
+      "spdx": "Apache-2.0",
+      "scope": "TMDL role test files read for role member property names"
+    },
+    {
+      "name": "Querio-App/unshackle",
+      "url": "https://github.com/Querio-App/unshackle",
+      "spdx": "Apache-2.0",
+      "scope": "TMDL role test file read to confirm role member property names"
+    },
+    {
+      "name": "Jxck-S/dashcraft",
+      "url": "https://github.com/Jxck-S/dashcraft",
+      "spdx": "Apache-2.0",
+      "scope": "TMDL role test file read to confirm role member property names"
+    },
+    {
+      "name": "TabularEditor/TabularEditor",
+      "url": "https://github.com/TabularEditor/TabularEditor",
+      "spdx": "MIT",
+      "scope": "SaveToFolder layout (database.json with split table, role, relationship, expression, data source, perspective and culture files)"
     },
     {
       "name": "Microsoft Common Data Model (microsoft/CDM model.json Specification)",
@@ -65,7 +131,7 @@
       "name": "sql-bi/VertiPaq-Analyzer",
       "url": "https://github.com/sql-bi/VertiPaq-Analyzer",
       "spdx": "MIT",
-      "scope": "Tabular storage footprint accounting model (data, dictionary, hierarchy, relationship bytes)"
+      "scope": "Tabular storage footprint accounting model (data, dictionary, hierarchy, relationship bytes), the .vpax file schema of Dax.Vpax, Dax.Metadata, and Dax.ViewVpaExport (DaxModel.json, DaxVpaView.json, and Model.bim parts), and the external cached .NET differential reader harness in .cache/vpax-oracle (never vendored or linked into bloodpbi)"
     },
     {
       "name": "microsoft/powerbi-desktop-samples",

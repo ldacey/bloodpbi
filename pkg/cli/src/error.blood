@@ -33,6 +33,9 @@ priv fn error_message(error: Error) -> str {
     match error {
         .Decode { path, cause: .UnknownFormat { .. } } => "$path: not a Power BI file or project",
         .Decode { path, cause: .Encrypted { .. } } => "$path: encrypted by a sensitivity label or password",
+        .Decode { path, cause: .SplitModel { .. } } => {
+            "$path: names no tables, and the Tabular Editor folders that hold them are not beside it"
+        }
         .Decode { path, cause: .Ambiguous { first, second } } => "$path: holds more than one project: $first and $second",
         .Decode { path, cause } => "$path: cannot decode: $cause",
         .BadProjectFile { path } => "$path: not a .pbip project file",

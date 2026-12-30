@@ -2,24 +2,41 @@
 namespace bloodpbi.tmdl
 
 /// Writes a model as the files of a TMDL definition folder: the database, the model, any
-/// relationships and expressions, then one file for each role and table. Every path starts with
-/// definition/. Equal models give equal bytes. A line break inside an object name becomes a space.
+/// data sources, relationships, expressions and functions, then one file for each role, perspective,
+/// culture and table. Every path starts with definition/. Equal models give equal bytes. A line
+/// break inside an object name becomes a space.
 pub fn emit(model: bloodpbi.model.SemanticModel) -> Vec<bloodpbi.model.VirtualFile> {
     let files = [
         text_file("definition/database.tmdl", database_text(model)),
         text_file("definition/model.tmdl", model_text(model)),
     ].to_vec()
+    if !model.data_sources.is_empty() {
+        files.push(text_file("definition/dataSources.tmdl", data_sources_text(model.data_sources)))
+    }
     if !model.relationships.is_empty() {
         files.push(text_file("definition/relationships.tmdl", relationships_text(model.relationships)))
     }
     if !model.expressions.is_empty() {
         files.push(text_file("definition/expressions.tmdl", expressions_text(model.expressions)))
     }
+    if !model.functions.is_empty() {
+        files.push(text_file("definition/functions.tmdl", functions_text(model.functions)))
+    }
 
     let role_stems = bloodpbi.model.StemPool.new()
     for role in model.roles {
         let stem = role_stems.unique_stem(role.name)
         files.push(text_file("definition/roles/$stem.tmdl", role_text(role)))
+    }
+    let perspective_stems = bloodpbi.model.StemPool.new()
+    for perspective in model.perspectives {
+        let stem = perspective_stems.unique_stem(perspective.name)
+        files.push(text_file("definition/perspectives/$stem.tmdl", perspective_text(perspective)))
+    }
+    let culture_stems = bloodpbi.model.StemPool.new()
+    for culture in model.cultures {
+        let stem = culture_stems.unique_stem(culture.name)
+        files.push(text_file("definition/cultures/$stem.tmdl", culture_text(culture)))
     }
     let table_stems = bloodpbi.model.StemPool.new()
     for table in model.tables {
@@ -49,7 +66,18 @@ priv fn model_text(model: bloodpbi.model.SemanticModel) -> str {
     push_header(mut text, 0, "model", "Model", model.description)
     text.push("\n")
     push_text(mut text, 1, "culture", model.culture)
+    push_text(mut text, 1, "defaultPowerBIDataSourceVersion", model.default_data_source_version)
     if model.default_mode is .Import {} else { push_value(mut text, 1, "defaultMode", model.default_mode.as_str()) }
+    for group in model.query_groups {
+        text.push("\n")
+        push_header(mut text, 0, "queryGroup", group.folder, group.description)
+        text.push("\n")
+        push_annotations(mut text, 1, group.annotations)
+    }
+    if !model.annotations.is_empty() {
+        text.push("\n")
+        push_annotations(mut text, 0, model.annotations)
+    }
     if model.tables.len() > 1 {
         text.push("\n")
         for table in model.tables {
@@ -62,6 +90,18 @@ priv fn model_text(model: bloodpbi.model.SemanticModel) -> str {
             push_ref(mut text, "role", role.name)
         }
     }
+    if model.perspectives.len() > 1 {
+        text.push("\n")
+        for perspective in model.perspectives {
+            push_ref(mut text, "perspective", perspective.name)
+        }
+    }
+    if model.cultures.len() > 1 {
+        text.push("\n")
+        for culture in model.cultures {
+            push_ref(mut text, "cultureInfo", culture.name)
+        }
+    }
     text
 }
 
@@ -71,6 +111,68 @@ priv fn push_ref(mut text: str, kind: str, name: str) {
     text.push(" ")
     text.push(quote_name(name))
     text.push("\n")
+}
+
+priv fn data_sources_text(sources: [bloodpbi.model.DataSource]) -> str {
+    let text = ""
+    for source in sources {
+        push_separator(mut text)
+        push_header(mut text, 0, "dataSource", source.name, source.description)
+        if source.kind == "provider" || source.kind == "structured" {
+            text.push(" = ")
+            text.push(source.kind)
+        }
+        text.push("\n")
+        if !source.kind.is_empty() && source.kind != "provider" && source.kind != "structured" {
+            push_text(mut text, 1, "type", source.kind)
+        }
+        push_text(mut text, 1, "connectionString", source.connection_string)
+        push_text(mut text, 1, "provider", source.provider)
+        push_text(mut text, 1, "impersonationMode", source.impersonation_mode)
+        if !source.protocol.is_empty() || !source.address_json.is_empty() {
+            push_property_expression(
+                mut text,
+                1,
+                "connectionDetails",
+                encode_connection_details_json(source.protocol, source.address_json),
+            )
+        }
+        push_property_expression(mut text, 1, "credential", source.credential_json)
+        push_property_expression(mut text, 1, "options", source.options_json)
+        push_property_expression(mut text, 1, "contextExpression", source.context_expression)
+        push_text(mut text, 1, "lineageTag", source.lineage_tag)
+        push_annotations(mut text, 1, source.annotations)
+    }
+    text
+}
+
+priv fn is_canonical_json_container(value: str) -> bool {
+    let trimmed = trim_blank(value)
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") { return false }
+    let .Ok(doc) = (try std.json.Doc.parse(value)) else { return false }
+    doc.root().encode() == value
+}
+
+priv fn encode_connection_details_json(protocol: str, address_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let has_field = false
+    if !protocol.is_empty() {
+        out.push_str("\"protocol\":")
+        std.json.push_str_with(mut out, protocol, std.json.PutStrOptions {})
+        has_field = true
+    }
+    if !address_json.is_empty() {
+        if has_field { out.push_byte(',') }
+        out.push_str("\"address\":")
+        if is_canonical_json_container(address_json) {
+            out.push_str(address_json)
+        } else {
+            std.json.push_str_with(mut out, address_json, std.json.PutStrOptions {})
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn relationships_text(relationships: [bloodpbi.model.Relationship]) -> str {
@@ -92,6 +194,7 @@ priv fn relationships_text(relationships: [bloodpbi.model.Relationship]) -> str 
         }
         push_endpoint(mut text, "fromColumn", relationship.from_table, relationship.from_column)
         push_endpoint(mut text, "toColumn", relationship.to_table, relationship.to_column)
+        push_annotations(mut text, 1, relationship.annotations)
     }
     text
 }
@@ -109,8 +212,22 @@ priv fn expressions_text(expressions: [bloodpbi.model.SharedExpression]) -> str 
         push_separator(mut text)
         push_header(mut text, 0, "expression", expression.name, expression.description)
         push_expression(mut text, 0, expression.expression)
+        if expression.kind != "m" { push_text(mut text, 1, "kind", expression.kind) }
         push_reference(mut text, 1, "queryGroup", expression.query_group)
         push_text(mut text, 1, "lineageTag", expression.lineage_tag)
+        push_annotations(mut text, 1, expression.annotations)
+    }
+    text
+}
+
+priv fn functions_text(functions: [bloodpbi.model.DaxFunction]) -> str {
+    let text = ""
+    for function in functions {
+        push_separator(mut text)
+        push_header(mut text, 0, "function", function.name, function.description)
+        push_expression(mut text, 0, function.expression)
+        push_text(mut text, 1, "lineageTag", function.lineage_tag)
+        push_annotations(mut text, 1, function.annotations)
     }
     text
 }
@@ -125,7 +242,8 @@ priv fn role_text(role: bloodpbi.model.Role) -> str {
         text.push("\n")
         push_header(mut text, 1, "tablePermission", permission.table, "")
         push_expression(mut text, 1, permission.filter_expression)
-        if !permission.filter_expression.is_empty() {
+        push_text(mut text, 2, "metadataPermission", permission.metadata_permission)
+        if has_own_permission(permission) {
             push_table_column_permissions(mut text, role.column_permissions, permission.table, mut emitted)
         }
     }
@@ -139,10 +257,86 @@ priv fn role_text(role: bloodpbi.model.Role) -> str {
     }
     for member in role.members {
         text.push("\n")
-        push_header(mut text, 1, "member", member, "")
+        push_header(mut text, 1, "member", member.label(), "")
         text.push("\n")
+        push_text(mut text, 2, "memberId", member.member_id)
+        push_text(mut text, 2, "identityProvider", member.identity_provider)
+        push_text(mut text, 2, "memberType", member.member_type)
     }
+    push_annotations(mut text, 1, role.annotations)
     text
+}
+
+priv fn perspective_text(perspective: bloodpbi.model.Perspective) -> str {
+    let text = ""
+    push_header(mut text, 0, "perspective", perspective.name, perspective.description)
+    text.push("\n")
+    for table in perspective.tables {
+        text.push("\n")
+        push_header(mut text, 1, "perspectiveTable", table.table, "")
+        text.push("\n")
+        push_flag(mut text, 2, "includeAll", table.include_all)
+        for column in table.columns {
+            push_header(mut text, 2, "perspectiveColumn", column, "")
+            text.push("\n")
+        }
+        for measure in table.measures {
+            push_header(mut text, 2, "perspectiveMeasure", measure, "")
+            text.push("\n")
+        }
+        for hierarchy in table.hierarchies {
+            push_header(mut text, 2, "perspectiveHierarchy", hierarchy, "")
+            text.push("\n")
+        }
+        push_annotations(mut text, 2, table.annotations)
+    }
+    push_annotations(mut text, 1, perspective.annotations)
+    text
+}
+
+priv fn is_json_object_text(value: str) -> bool {
+    let trimmed = trim_blank(value)
+    if !trimmed.starts_with("{") { return false }
+    let .Ok(doc) = (try std.json.Doc.parse(value)) else { return false }
+    doc.root().is_object()
+}
+
+priv fn culture_text(culture: bloodpbi.model.Culture) -> str {
+    let text = ""
+    push_header(mut text, 0, "cultureInfo", culture.name, "")
+    text.push("\n")
+    push_property_expression(mut text, 1, "linguisticMetadata", culture.linguistic_metadata)
+    if is_json_object_text(culture.linguistic_metadata) {
+        push_value(mut text, 2, "contentType", "json")
+    }
+    if !culture.translations.is_empty() {
+        let tree = bloodpbi.model.group_translations(culture.translations)
+        text.push("\n\ttranslations\n\t\tmodel Model\n")
+        push_translated_object(mut text, 3, culture.translations, tree, 0)
+    }
+    push_annotations(mut text, 1, culture.annotations)
+    text
+}
+
+/// Writes the translated properties of one object and then its translated child objects.
+priv fn push_translated_object(
+    mut text: str,
+    level: u64,
+    translations: [bloodpbi.model.ObjectTranslation],
+    tree: bloodpbi.model.TranslationTree,
+    node: u64,
+) {
+    for entry in tree.nodes[node].entries {
+        push_text(mut text, level, translations[entry].property, translations[entry].value)
+    }
+    for object_kind in ["table", "column", "measure", "hierarchy", "level", "perspective"] {
+        for child in tree.children_of(node, object_kind) {
+            text.push("\n")
+            push_header(mut text, level, object_kind, tree.nodes[child].name, "")
+            text.push("\n")
+            push_translated_object(mut text, level + 1, translations, tree, child)
+        }
+    }
 }
 
 priv fn push_table_column_permissions(
@@ -167,11 +361,13 @@ priv fn table_text(table: bloodpbi.model.Table) -> str {
     push_flag(mut text, 1, "isPrivate", table.is_private)
     push_text(mut text, 1, "dataCategory", table.data_category)
     push_text(mut text, 1, "lineageTag", table.lineage_tag)
-    if !table.calculation_items.is_empty() {
-        text.push("\n\tcalculationGroup\n")
-        for item in table.calculation_items {
-            push_calculation_item(mut text, item)
-        }
+    if table.calculation_group is .Some(group) {
+        push_calculation_group(mut text, group, table.calculation_items)
+    } else if !table.calculation_items.is_empty() {
+        push_calculation_group(mut text, bloodpbi.model.CalculationGroup {}, table.calculation_items)
+    }
+    if table.refresh_policy is .Some(policy) {
+        push_refresh_policy(mut text, policy)
     }
     for measure in table.measures {
         push_measure(mut text, measure)
@@ -186,7 +382,70 @@ priv fn table_text(table: bloodpbi.model.Table) -> str {
     for partition in table.partitions {
         push_partition(mut text, partition)
     }
+    push_annotations(mut text, 1, table.annotations)
     text
+}
+
+/// One calculation group selection expression block to emit.
+priv struct SelectionBlock {
+    keyword: str
+    expression: str
+    format_string_expression: str
+    description: str
+}
+
+priv fn push_calculation_group(
+    mut text: str,
+    group: bloodpbi.model.CalculationGroup,
+    items: [bloodpbi.model.CalculationItem],
+) {
+    text.push("\n")
+    push_description_lines(mut text, 1, group.description)
+    text.push("\tcalculationGroup\n")
+    if group.precedence != 0 { push_value(mut text, 2, "precedence", "${group.precedence}") }
+    push_selection_expression(mut text, SelectionBlock {
+        keyword: "multipleOrEmptySelectionExpression"
+        expression: group.multiple_or_empty_selection_expression.clone()
+        format_string_expression: group.multiple_or_empty_selection_format_string_expression.clone()
+        description: group.multiple_or_empty_selection_description.clone()
+    })
+    push_selection_expression(mut text, SelectionBlock {
+        keyword: "noSelectionExpression"
+        expression: group.no_selection_expression.clone()
+        format_string_expression: group.no_selection_format_string_expression.clone()
+        description: group.no_selection_description.clone()
+    })
+    for item in items {
+        push_calculation_item(mut text, item)
+    }
+}
+
+priv fn push_selection_expression(mut text: str, block: SelectionBlock) {
+    if block.expression.is_empty() && block.format_string_expression.is_empty() && block.description.is_empty() { return }
+    text.push("\n")
+    push_description_lines(mut text, 2, block.description)
+    push_indent(mut text, 2)
+    text.push(block.keyword)
+    push_expression(mut text, 2, block.expression)
+    push_property_expression(mut text, 3, "formatStringDefinition", block.format_string_expression)
+}
+
+priv fn push_refresh_policy(mut text: str, policy: bloodpbi.model.RefreshPolicy) {
+    text.push("\n\trefreshPolicy\n")
+    push_text(mut text, 2, "policyType", policy.policy_type)
+    push_text(mut text, 2, "rollingWindowGranularity", policy.rolling_window_granularity)
+    if policy.rolling_window_periods != 0 {
+        push_value(mut text, 2, "rollingWindowPeriods", "${policy.rolling_window_periods}")
+    }
+    push_text(mut text, 2, "incrementalGranularity", policy.incremental_granularity)
+    if policy.incremental_periods != 0 {
+        push_value(mut text, 2, "incrementalPeriods", "${policy.incremental_periods}")
+    }
+    if policy.incremental_periods_offset != 0 {
+        push_value(mut text, 2, "incrementalPeriodsOffset", "${policy.incremental_periods_offset}")
+    }
+    push_property_expression(mut text, 2, "pollingExpression", policy.polling_expression)
+    push_property_expression(mut text, 2, "sourceExpression", policy.source_expression)
 }
 
 priv fn push_calculation_item(mut text: str, item: bloodpbi.model.CalculationItem) {
@@ -195,6 +454,7 @@ priv fn push_calculation_item(mut text: str, item: bloodpbi.model.CalculationIte
     push_expression(mut text, 2, item.expression)
     if item.ordinal != 0 { push_value(mut text, 3, "ordinal", "${item.ordinal}") }
     push_property_expression(mut text, 3, "formatStringDefinition", item.format_string_expression)
+    push_annotations(mut text, 3, item.annotations)
 }
 
 priv fn push_measure(mut text: str, measure: bloodpbi.model.Measure) {
@@ -207,6 +467,7 @@ priv fn push_measure(mut text: str, measure: bloodpbi.model.Measure) {
     push_text(mut text, 2, "displayFolder", measure.display_folder)
     push_text(mut text, 2, "lineageTag", measure.lineage_tag)
     push_property_expression(mut text, 2, "formatStringDefinition", measure.format_string_expression)
+    push_annotations(mut text, 2, measure.annotations)
 }
 
 priv fn push_column(mut text: str, column: bloodpbi.model.Column, is_calculated_table: bool) {
@@ -227,6 +488,25 @@ priv fn push_column(mut text: str, column: bloodpbi.model.Column, is_calculated_
     push_text(mut text, 2, "summarizeBy", column.summarize_by)
     push_text(mut text, 2, "sourceColumn", column.source_column)
     push_reference(mut text, 2, "sortByColumn", column.sort_by_column)
+    if !column.group_by_columns.is_empty() {
+        text.push("\n\t\trelatedColumnDetails\n")
+        for group_column in column.group_by_columns {
+            push_value(mut text, 3, "groupByColumn", quote_name(group_column))
+        }
+    }
+    for property in column.extended_properties {
+        push_extended_property(mut text, 2, property)
+    }
+    push_annotations(mut text, 2, column.annotations)
+}
+
+priv fn push_extended_property(mut text: str, level: u64, property: bloodpbi.model.ExtendedProperty) {
+    text.push("\n")
+    push_header(mut text, level, "extendedProperty", property.name, "")
+    push_expression(mut text, level, property.value)
+    if !property.kind.is_empty() && property.kind != "json" {
+        push_text(mut text, level + 1, "type", property.kind)
+    }
 }
 
 priv fn push_hierarchy(mut text: str, hierarchy: bloodpbi.model.Hierarchy) {
@@ -244,6 +524,7 @@ priv fn push_hierarchy(mut text: str, hierarchy: bloodpbi.model.Hierarchy) {
         if level.ordinal != index { push_value(mut text, 3, "ordinal", "${level.ordinal}") }
         push_value(mut text, 3, "column", quote_name(level.column))
     }
+    push_annotations(mut text, 2, hierarchy.annotations)
 }
 
 priv fn push_partition(mut text: str, partition: bloodpbi.model.Partition) {
@@ -253,14 +534,17 @@ priv fn push_partition(mut text: str, partition: bloodpbi.model.Partition) {
     text.push(partition.kind.as_str())
     text.push("\n")
     if partition.mode is .Default {} else { push_value(mut text, 2, "mode", partition.mode.as_str()) }
+    push_reference(mut text, 2, "queryGroup", partition.query_group)
 
-    let has_source_properties = partition.kind is .Query | .Entity
+    let is_policy_range = partition.kind is .PolicyRange
+    let has_source_properties = partition.kind is .Query | .Entity | .PolicyRange
         || !partition.data_source.is_empty()
         || !partition.entity_name.is_empty()
         || !partition.schema_name.is_empty()
         || !partition.expression_source.is_empty()
     if !has_source_properties {
         push_property_expression(mut text, 2, "source", partition.expression)
+        push_annotations(mut text, 2, partition.annotations)
         return
     }
 
@@ -271,6 +555,28 @@ priv fn push_partition(mut text: str, partition: bloodpbi.model.Partition) {
     push_text(mut text, 3, "entityName", partition.entity_name)
     push_text(mut text, 3, "schemaName", partition.schema_name)
     push_reference(mut text, 3, "expressionSource", partition.expression_source)
+    if is_policy_range {
+        push_text(mut text, 3, "start", format_tmdl_policy_date(partition.policy_start))
+        push_text(mut text, 3, "end", format_tmdl_policy_date(partition.policy_end))
+        push_text(mut text, 3, "granularity", partition.policy_granularity)
+    }
+    push_annotations(mut text, 2, partition.annotations)
+}
+
+priv fn format_tmdl_policy_date(value: str) -> str {
+    if value.len() >= 19 && starts_with_date(value) && value.byte(10) == 'T' {
+        let suffix = value[10..]
+        if suffix == "T00:00:00" { return value[..10].clone() }
+        return "${value[..10]} ${value[11..]}"
+    }
+    value.clone()
+}
+
+priv fn push_annotations(mut text: str, level: u64, annotations: [bloodpbi.model.Annotation]) {
+    for annotation in annotations {
+        push_header(mut text, level, "annotation", annotation.name, "")
+        push_expression(mut text, level, annotation.value)
+    }
 }
 
 priv fn push_separator(mut text: str) {
@@ -283,19 +589,22 @@ priv fn push_indent(mut text: str, level: u64) {
     }
 }
 
+priv fn push_description_lines(mut text: str, level: u64, description: str) {
+    if description.is_empty() { return }
+    for line in description.split("\n") {
+        push_indent(mut text, level)
+        text.push("///")
+        if !line.is_empty() {
+            text.push(" ")
+            text.push(line)
+        }
+        text.push("\n")
+    }
+}
+
 /// Writes the description lines and the header of an object without a line ending.
 priv fn push_header(mut text: str, level: u64, keyword: str, name: str, description: str) {
-    if !description.is_empty() {
-        for line in description.split("\n") {
-            push_indent(mut text, level)
-            text.push("///")
-            if !line.is_empty() {
-                text.push(" ")
-                text.push(line)
-            }
-            text.push("\n")
-        }
-    }
+    push_description_lines(mut text, level, description)
     push_indent(mut text, level)
     text.push(keyword)
     text.push(" ")

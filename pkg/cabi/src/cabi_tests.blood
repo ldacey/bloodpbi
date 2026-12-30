@@ -184,6 +184,7 @@ test "text that is not UTF-8 and unknown hints are bad arguments" {
     assert export_ipc_into("a", "", MODEL, b"\xFF", mut nothing) == -1
     assert export_parquet_into("a", "xlsx", MODEL, "tables", mut nothing) == -1
     assert convert_tmdl_json_into("a", "xlsx", MODEL, mut nothing) == -1
+    assert convert_bim_into("a", "xlsx", MODEL, mut nothing) == -1
     assert diff_bytes_into("a", "xlsx", MODEL, "b", "", MODEL, mut nothing) == -1
     assert diff_bytes_into("a", "", MODEL, "b", "xlsx", MODEL, mut nothing) == -1
 }
@@ -198,6 +199,7 @@ test "damaged input is a decode failure" {
     assert export_ipc_into("a", "", "?", "tables", mut nothing) == -2
     assert export_parquet_into("a", "", "?", "tables", mut nothing) == -2
     assert convert_tmdl_json_into("a", "", "?", mut nothing) == -2
+    assert convert_bim_into("a", "", "?", mut nothing) == -2
     assert diff_bytes_into("a", "", "?", "b", "", MODEL, mut nothing) == -2
     assert diff_bytes_into("a", "", MODEL, "b", "", "?", mut nothing) == -2
 }
@@ -207,6 +209,39 @@ test "unknown tables and missing models have their own codes" {
     assert export_ipc_into("a", "", MODEL, "sales", mut nothing) == -3
     assert export_parquet_into("a", "", MODEL, "", mut nothing) == -3
     assert convert_tmdl_json_into("a", "", LAYOUT, mut nothing) == -5
+    assert convert_bim_into("a", "", LAYOUT, mut nothing) == -5
+    assert export_vpax_into("a", "", LAYOUT, mut nothing) == -5
+}
+
+test "convert_bim_into emits TMSL with zero diff and reads SaveToFolder files_json" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(convert_bim_into("a", "", MODEL, mut nothing))
+    assert convert_bim_into("a", "", MODEL, mut out) == out.len().to_i64()
+
+    let source = bloodpbi.frontend.decode("a", MODEL)?
+    let converted = bloodpbi.frontend.decode("model.bim", out)?
+    assert bloodpbi.export.diff_artifacts(source, converted).changes.is_empty()
+
+    let folder_json = r#"[{"path":"database.json","text":"{\"name\":\"Retail\",\"compatibilityLevel\":1567,\"model\":{\"culture\":\"en-US\"}}"},{"path":"tables/Sales/Sales.json","text":"{\"name\":\"Sales\"}"},{"path":"tables/Sales/columns/Amount.json","text":"{\"name\":\"Amount\",\"dataType\":\"int64\"}"},{"path":"tables/Sales/measures/Total.json","text":"{\"name\":\"Total\",\"expression\":\"SUM(Sales[Amount])\"}"}]"#
+    let bim = buffer_for(convert_bim_into("Retail", "files_json", folder_json, mut nothing))
+    assert convert_bim_into("Retail", "files_json", folder_json, mut bim) == bim.len().to_i64()
+    let from_folder = decode_input("Retail", "files_json", folder_json) catch { _ => return assert false }
+    let from_bim = bloodpbi.frontend.decode("model.bim", bim)?
+    assert bloodpbi.export.diff_artifacts(from_folder, from_bim).changes.is_empty()
+}
+
+test "export_vpax_into writes a .vpax archive that decodes back as vpax" {
+    let nothing: Vec<u8> = []
+    let out = buffer_for(export_vpax_into("a", "", MODEL, mut nothing))
+    assert export_vpax_into("a", "", MODEL, mut out) == out.len().to_i64()
+
+    let decoded = bloodpbi.frontend.decode("out.vpax", out)?
+    assert decoded.kind is .Vpax
+    let .Some(model) = decoded.semantic_model else { return assert false }
+    assert model.name == "Retail"
+    assert [table.name.clone() for table in model.tables] == ["Sales"]
+    assert export_vpax_into("a", "xlsx", MODEL, mut nothing) == -1
+    assert export_vpax_into("a", "", "?", mut nothing) == -2
 }
 
 test "failure codes stay fixed and apart from resize results" {

@@ -155,10 +155,13 @@ test "a .vpax archive with DaxModel.json only builds both semantic model and sto
     assert storage.compression == "vpax"
     assert storage.tables.len() == 2
     assert storage.tables[0].row_count == 50_000
+    assert storage.tables[0].partition_count == 1
     assert storage.tables[0].relationship_bytes == 4_096
     assert storage.tables[0].user_hierarchy_bytes == 1_024
+    assert storage.tables[0].columns[0].physical_encoding == "VALUE"
     assert storage.tables[0].columns[1].distinct_count == 1_200
     assert storage.tables[0].columns[1].encoding_hint == "Hash"
+    assert storage.tables[0].columns[1].physical_encoding == "HASH"
     assert storage.total_bytes() == 743_040
 
     let tmdl = bloodpbi.tmdl.emit(model)
@@ -247,4 +250,246 @@ test "damaged or ambiguous vpax inputs fail with typed errors" {
 
     let mixed = archive_of([text_file("DataModel", "a"), text_file("DaxModel.json", VPAX_DAX_MODEL)])?
     assert (try decode("mixed.pbix", mixed)).err() == .Some(.Ambiguous { first: "DataModel", second: "DaxModel.json" })
+}
+
+test "vpax decodes physical encoding, partition count, and segment metrics" {
+    let metrics_json = """
+        {
+          "ModelName": "MetricsVpax",
+          "Tables": [
+            {
+              "TableName": "Facts",
+              "RowsCount": 10000,
+              "PartitionsCount": 4,
+              "Columns": [
+                {
+                  "ColumnName": "Key",
+                  "DataType": "Int64",
+                  "Encoding": 2,
+                  "EncodingHint": "Default",
+                  "SegmentsCount": 8,
+                  "PartitionsCount": 4,
+                  "MaxBitWidth": 16,
+                  "PackedRowCount": 2500,
+                  "RleRowCount": 7500,
+                  "HasNulls": false,
+                  "DataSize": 20000
+                },
+                {
+                  "ColumnName": "Label",
+                  "DataType": "String",
+                  "Encoding": "Hash",
+                  "EncodingHint": "Default",
+                  "TotalSegments": 4,
+                  "PartitionsCount": 4,
+                  "MaxBitWidth": 8,
+                  "PackedRowCount": 1000,
+                  "RleRowCount": 9000,
+                  "HasNulls": true,
+                  "DataSize": 10000,
+                  "DictionarySize": 4000
+                }
+              ]
+            }
+          ]
+        }
+        """
+    let artifact = decode("DaxModel.json", metrics_json)?
+    let .Some(storage) = artifact.storage else { return assert false }
+    assert storage.tables[0].partition_count == 4
+    let key_col = storage.tables[0].columns[0]
+    assert key_col.encoding_hint == "Default"
+    assert key_col.physical_encoding == "VALUE"
+    assert key_col.segment_count == 8
+    assert key_col.partition_count == 4
+    assert key_col.max_bit_width == 16
+    assert key_col.packed_row_count == 2500
+    assert key_col.rle_row_count == 7500
+    assert !key_col.has_nulls
+
+    let label_col = storage.tables[0].columns[1]
+    assert label_col.encoding_hint == "Default"
+    assert label_col.physical_encoding == "HASH"
+    assert label_col.segment_count == 4
+    assert label_col.partition_count == 4
+    assert label_col.max_bit_width == 8
+    assert label_col.packed_row_count == 1000
+    assert label_col.rle_row_count == 9000
+    assert label_col.has_nulls
+}
+
+test "vpax decodes Dax.Metadata $id/$ref relationships, role table refs, and ColumnSegments bytes" {
+    let ref_json = """
+        {
+          "$$id": "1",
+          "ModelName": "DaxStudioExport",
+          "Tables": [
+            {
+              "$$id": "2",
+              "TableName": "Sales",
+              "RowsCount": 100,
+              "Partitions": [
+                { "$$id": "12", "PartitionName": "Sales-1" },
+                { "$$id": "13", "PartitionName": "Sales-2" }
+              ],
+              "UserHierarchies": [{ "$$id": "14", "HierarchyName": "Region", "UsedSize": 9 }],
+              "Columns": [
+                {
+                  "$$id": "3",
+                  "ColumnName": "CustKey",
+                  "DataType": "Int64",
+                  "Encoding": "VALUE",
+                  "ColumnSegments": [
+                    { "$$id": "4", "Partition": { "$$ref": "12" }, "SegmentRows": 50, "UsedSize": 70, "BitsCount": 3 },
+                    { "$$id": "5", "Partition": { "$$ref": "13" }, "SegmentRows": 10, "UsedSize": 80, "BitsCount": 4 },
+                    { "$$id": "15", "Partition": { "$$ref": "12" }, "SegmentRows": 40, "UsedSize": 50, "BitsCount": 5 }
+                  ],
+                  "ColumnHierarchies": [
+                    { "$$id": "6", "UsedSize": 32 }
+                  ]
+                }
+              ]
+            },
+            {
+              "$$id": "7",
+              "TableName": "Customer",
+              "RowsCount": 10,
+              "Columns": [
+                { "$$id": "8", "ColumnName": "CustKey", "DataType": "Int64", "Encoding": "HASH" }
+              ]
+            }
+          ],
+          "Relationships": [
+            {
+              "$$id": "9",
+              "Name": "rel1",
+              "FromColumn": { "$$ref": "3" },
+              "ToColumn": { "$$ref": "8" },
+              "FromCardinalityType": "Many",
+              "ToCardinalityType": "One",
+              "CrossFilteringBehavior": "OneDirection",
+              "IsActive": true,
+              "UsedSizeFrom": 11,
+              "UsedSizeTo": 5
+            }
+          ],
+          "Roles": [
+            {
+              "$$id": "10",
+              "RoleName": "SalesOnly",
+              "TablePermissions": [
+                { "$$id": "11", "Table": { "$$ref": "2" }, "FilterExpression": "Sales[CustKey] > 0" }
+              ]
+            }
+          ]
+        }
+        """
+    let artifact = decode("DaxModel.json", ref_json)?
+    let .Some(model) = artifact.semantic_model else { return assert false }
+    assert model.relationships.len() == 1
+    assert model.relationships[0].from_table == "Sales"
+    assert model.relationships[0].from_column == "CustKey"
+    assert model.relationships[0].to_table == "Customer"
+    assert model.relationships[0].to_column == "CustKey"
+    assert model.roles.len() == 1
+    assert model.roles[0].table_permissions == [
+        bloodpbi.model.TablePermission { table: "Sales", filter_expression: "Sales[CustKey] > 0" },
+    ]
+    let .Some(storage) = artifact.storage else { return assert false }
+    assert storage.tables[0].columns[0].segment_count == 3
+    assert storage.tables[0].columns[0].data_bytes == 200
+    assert storage.tables[0].columns[0].hierarchy_bytes == 32
+    assert storage.tables[0].columns[0].partitions == [
+        bloodpbi.model.PartitionFootprint { partition: "Sales-1", data_bytes: 120, row_count: 90, segment_count: 2, max_bit_width: 5 },
+        bloodpbi.model.PartitionFootprint { partition: "Sales-2", data_bytes: 80, row_count: 10, segment_count: 1, max_bit_width: 4 },
+    ]
+    assert storage.tables[0].user_hierarchy_bytes == 9
+    assert storage.tables[0].relationship_bytes == 11
+    assert storage.tables[1].relationship_bytes == 5
+}
+
+test "vpax names with multi-byte characters around the table prefix length decode without a trap" {
+    let json = """
+        {
+          "ModelName": "Units",
+          "Tables": [
+            {
+              "TableName": "Sensor",
+              "Columns": [
+                { "ColumnName": "Temp [°C]" },
+                { "ColumnName": "sensor[Druck €]" },
+                { "ColumnName": "'Sensor'[Höhe]" },
+                { "ColumnName": "'Senso€'[x]" }
+              ],
+              "Measures": [{ "MeasureName": "Mean [°C]", "MeasureExpression": "1" }]
+            }
+          ],
+          "Relationships": [
+            { "FromTableName": "Sensor", "FromColumnName": "Temp [°C]", "ToTableName": "Sensor", "ToColumnName": "'Sensor'[Höhe]" }
+          ],
+          "Roles": [
+            {
+              "RoleName": "R",
+              "TablePermissions": [
+                {
+                  "TableName": "Sensor",
+                  "ColumnPermissions": [{ "ColumnName": "Temp [°C]", "MetadataPermission": "None" }]
+                }
+              ]
+            }
+          ]
+        }
+        """
+    let .Some(model) = decode("DaxModel.json", json)?.semantic_model else { return assert false }
+    let names = [column.name.clone() for column in model.tables[0].columns]
+    assert names == ["Temp [°C]", "Druck €", "Höhe", "'Senso€'[x]"]
+    assert model.tables[0].measures[0].name == "Mean [°C]"
+    assert model.relationships[0].from_column == "Temp [°C]"
+    assert model.relationships[0].to_column == "Höhe"
+    assert model.roles[0].column_permissions[0].column == "Temp [°C]"
+}
+
+test "a present vpax property of the wrong JSON type fails with its path" {
+    let cases = [
+        (r#"{"ModelName":7,"Tables":[]}"#, "ModelName"),
+        (r#"{"DaxModel":[],"Tables":[]}"#, "DaxModel"),
+        (r#"{"ModelName":"M","Tables":{}}"#, "Tables"),
+        (r#"{"ModelName":"M","Tables":["Sales"]}"#, "Tables[0]"),
+        (r#"{"ModelName":"M","CompatibilityLevel":"1600","Tables":[]}"#, "CompatibilityLevel"),
+        (r#"{"Tables":[{"TableName":"Sales","RowsCount":"250000"}]}"#, "Tables[0].RowsCount"),
+        (r#"{"Tables":[{"TableName":"Sales","RowsCount":-1}]}"#, "Tables[0].RowsCount"),
+        (r#"{"Tables":[{"TableName":"Sales","IsHidden":"true"}]}"#, "Tables[0].IsHidden"),
+        (r#"{"Tables":[{"TableName":"Sales","Columns":{"ColumnName":"Amount"}}]}"#, "Tables[0].Columns"),
+        (r#"{"Tables":[{"TableName":"Sales","Columns":[{"ColumnName":"A","DataSize":"900"}]}]}"#, "Tables[0].Columns[0].DataSize"),
+        (r#"{"Tables":[{"TableName":"Sales","Columns":[{"ColumnName":"A","DataType":true}]}]}"#, "Tables[0].Columns[0].DataType"),
+        (r#"{"Tables":[{"TableName":"Sales","Columns":[{"ColumnName":"A","ColumnSegments":[{"UsedSize":"1"}]}]}]}"#, "Tables[0].Columns[0].ColumnSegments[0].UsedSize"),
+        (r#"{"Tables":[{"TableName":{"Name":3}}]}"#, "Tables[0].TableName.Name"),
+        (r#"{"Tables":[{"TableName":"Sales","Partitions":1}]}"#, "Tables[0].Partitions"),
+        (r#"{"Tables":[{"TableName":"Sales","Measures":[{"MeasureName":"M","MeasureExpression":["1",2]}]}]}"#, "Tables[0].Measures[0].MeasureExpression"),
+        (r#"{"Tables":[{"$id":1,"TableName":"Sales"}]}"#, r"Tables[0].$id"),
+        (r#"{"ModelName":"M","Tables":[],"Columns":{}}"#, "Columns"),
+        (r#"{"ModelName":"M","Tables":[],"Measures":[1]}"#, "Measures[0]"),
+        (r#"{"ModelName":"M","Tables":[],"Relationships":""}"#, "Relationships"),
+        (r#"{"ModelName":"M","Tables":[],"Relationships":[{"FromColumn":{"$ref":1}}]}"#, r"Relationships[0].FromColumn.$ref"),
+        (r#"{"ModelName":"M","Tables":[],"Roles":[{"RoleName":"R","Members":[4]}]}"#, "Roles[0].Members[0]"),
+        (r#"{"ModelName":"M","Tables":[],"Roles":[{"RoleName":"R","TablePermissions":[{"TableName":"T","MetadataPermission":1}]}]}"#, "Roles[0].TablePermissions[0].MetadataPermission"),
+        (r#"{"ModelName":"M","Tables":[],"Functions":[{"FunctionName":"F","FunctionExpression":1}]}"#, "Functions[0].FunctionExpression"),
+    ]
+    for (json, at_path) in cases {
+        let failure = (try decode_with_hint("DaxModel.json", "vpax", json)).err()
+        assert failure == .Some(.Vpax { fault: .WrongType, path: "DaxModel.json#$at_path", at: 0 })
+    }
+}
+
+test "absent and null vpax properties keep their defaults" {
+    let json = r#"{"ModelName":"M","Tables":[{"TableName":"Sales","RowsCount":null,"Columns":null,"IsHidden":null}],"Roles":null}"#
+    let artifact = decode("DaxModel.json", json)?
+    let .Some(storage) = artifact.storage else { return assert false }
+    assert storage.tables == [bloodpbi.model.TableFootprint { table: "Sales" }]
+}
+
+test "a vpax document that lists a table twice is refused" {
+    let json = r#"{"Tables":[{"TableName":"Sales","RowsCount":1},{"TableName":"Sales","RowsCount":2}]}"#
+    let failure = (try decode("DaxModel.json", json)).err()
+    assert failure == .Some(.Vpax { fault: .DuplicateTable, path: "DaxModel.json#Tables[1].TableName", at: 0 })
 }

@@ -22,6 +22,23 @@ priv struct IndexedModel {
     index: ModelIndex
 }
 
+/// Object ID indexes used to attach Annotation rows to their owning model objects.
+priv struct AnnotationTargets {
+    measures: IdIndex<ColumnSlot>
+    partitions: IdIndex<ColumnSlot>
+    hierarchies: IdIndex<ColumnSlot>
+    calculation_items: IdIndex<ColumnSlot>
+    relationships: IdIndex<u64>
+    roles: IdIndex<u64>
+    expressions: IdIndex<u64>
+    data_sources: IdIndex<u64>
+    perspectives: IdIndex<u64>
+    perspective_tables: IdIndex<ColumnSlot>
+    cultures: IdIndex<u64>
+    functions: IdIndex<u64>
+    query_groups: IdIndex<u64>
+}
+
 /// Reads the semantic model from the bytes of metadata.sqlitedb. Engine-internal tables are left out.
 pub fn read_semantic_model(metadata: [u8]) -> bloodpbi.model.SemanticModel fails { Error } {
     let database = open_database(metadata)?
@@ -31,17 +48,45 @@ pub fn read_semantic_model(metadata: [u8]) -> bloodpbi.model.SemanticModel fails
 priv fn read_indexed_model(bytes: [u8], database: Database) -> IndexedModel fails { Error } {
     let model = read_model_properties(database.read_table(bytes, "Model")?)
     let table_ids = add_tables(mut model, database.read_table(bytes, "Table")?)
-    let column_ids = add_columns(mut model, table_ids, database.read_table(bytes, "Column")?)
+    let column_rows = database.read_table(bytes, "Column")?
+    let column_ids = add_columns(mut model, table_ids, column_rows)
     let index = ModelIndex { tables: move table_ids, columns: move column_ids }
 
     let formats = read_format_strings(bytes, database)?
-    add_measures(mut model, index, read_optional(bytes, database, "Measure")?, formats)
-    add_partitions(mut model, index, bytes, database)?
-    add_hierarchies(mut model, index, bytes, database)?
-    add_calculation_items(mut model, index, bytes, database, formats)?
-    add_relationships(mut model, index, read_optional(bytes, database, "Relationship")?)
-    add_roles(mut model, index, bytes, database)?
-    add_expressions(mut model, bytes, database)?
+    let measures = add_measures(mut model, index, read_optional(bytes, database, "Measure")?, formats)
+    let data_sources = add_data_sources(mut model, read_optional(bytes, database, "DataSource")?)?
+    let query_groups = add_query_groups(mut model, read_optional(bytes, database, "QueryGroup")?)
+    let partitions = add_partitions(mut model, index, query_groups, bytes, database)?
+    let hierarchies = add_hierarchies(mut model, index, bytes, database)?
+    let calculation_items = add_calculation_items(mut model, index, bytes, database, formats)?
+    let relationships = add_relationships(mut model, index, read_optional(bytes, database, "Relationship")?)
+    let roles = add_roles(mut model, index, bytes, database)?
+    let expressions = add_expressions(mut model, query_groups, read_optional(bytes, database, "Expression")?)
+    add_related_column_details(mut model, index, column_rows, bytes, database)?
+    add_extended_properties(mut model, index, read_optional(bytes, database, "ExtendedProperty")?)
+    add_refresh_policies(mut model, index, read_optional(bytes, database, "RefreshPolicy")?)
+    let (perspectives, perspective_tables) = add_perspectives(mut model, index, measures, hierarchies, bytes, database)?
+    let cultures = add_cultures(mut model, index, measures, hierarchies, perspectives, bytes, database)?
+    let functions = add_functions(mut model, read_optional(bytes, database, "Function")?)
+    let targets = AnnotationTargets {
+        measures
+        partitions
+        hierarchies
+        calculation_items
+        relationships
+        roles
+        expressions
+        data_sources
+        perspectives
+        perspective_tables
+        cultures
+        functions
+        query_groups
+    }
+    add_annotations(mut model, index, targets, read_optional(bytes, database, "Annotation")?)
+    for owner in mut model.tables {
+        owner.calculation_items.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
+    }
     IndexedModel { model, index }
 }
 
@@ -53,9 +98,20 @@ priv fn read_model_properties(table: TableRows) -> bloodpbi.model.SemanticModel 
     model.name = text_of(table, row, "Name")
     model.description = text_of(table, row, "Description")
     model.culture = text_of(table, row, "Culture")
+    model.default_data_source_version = data_source_version_name(id_of(table, row, "DefaultPowerBIDataSourceVersion"))
     let mode = integer_at(row, table.find_column("DefaultMode")) ?? 0
     model.default_mode = bloodpbi.model.StorageMode.from_tmschema_code(mode) ?? .Import
     model
+}
+
+/// The TMSL spelling of a data source version code, or an empty string for the default that every row
+/// stores and for an unknown code.
+priv fn data_source_version_name(code: i64) -> str {
+    match code {
+        1 => "powerBI_V2",
+        2 => "powerBI_V3",
+        _ => "",
+    }
 }
 
 priv fn add_tables(mut model: bloodpbi.model.SemanticModel, table: TableRows) -> IdIndex<u64> {
@@ -179,7 +235,8 @@ priv fn add_measures(
     index: ModelIndex,
     table: TableRows,
     formats: FormatStrings,
-) {
+) -> IdIndex<ColumnSlot> {
+    let id = table.find_column("ID")
     let table_id = table.find_column("TableID")
     let name = table.find_column("Name")
     let expression = table.find_column("Expression")
@@ -190,8 +247,11 @@ priv fn add_measures(
     let data_type = table.find_column("DataType")
     let lineage_tag = table.find_column("LineageTag")
     let is_hidden = table.find_column("IsHidden")
+    let slots: Vec<IdItem<ColumnSlot>> = []
     for row in table.rows {
         let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
+        let slot = ColumnSlot { table: owner, column: model.tables[owner].measures.len() }
+        slots.push(IdItem { id: id_at(row, id), value: slot })
         model.tables[owner].measures.push(bloodpbi.model.Measure {
             name: text_at(row, name)
             expression: text_at(row, expression)
@@ -204,20 +264,23 @@ priv fn add_measures(
             is_hidden: flag_at(row, is_hidden)
         })
     }
+    index_ids(move slots)
 }
 
 /// Adds the partitions. An entity partition stores the name of its entity as its query.
 priv fn add_partitions(
     mut model: bloodpbi.model.SemanticModel,
     index: ModelIndex,
+    query_groups: IdIndex<u64>,
     bytes: [u8],
     database: Database,
-) fails { Error } {
+) -> IdIndex<ColumnSlot> fails { Error } {
     let sources = read_optional(bytes, database, "DataSource")?
     let source_index = index_rows(sources)
     let expressions = read_optional(bytes, database, "Expression")?
     let expression_index = index_rows(expressions)
     let table = read_optional(bytes, database, "Partition")?
+    let id = table.find_column("ID")
     let table_id = table.find_column("TableID")
     let name = table.find_column("Name")
     let kind = find_renamed_column(table, "Type", "BindingType")
@@ -225,13 +288,21 @@ priv fn add_partitions(
     let query = table.find_column("QueryDefinition")
     let source_id = table.find_column("DataSourceID")
     let schema_name = table.find_column("SchemaName")
+    let group_id = table.find_column("QueryGroupID")
     let expression_id = table.find_column("ExpressionSourceID")
+    let range_start = find_renamed_column(table, "RangeStart", "Start")
+    let range_end = find_renamed_column(table, "RangeEnd", "End")
+    let range_granularity = find_renamed_column(table, "RangeGranularity", "Granularity")
+    let slots: Vec<IdItem<ColumnSlot>> = []
     for row in table.rows {
         let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
 
         let partition_kind = bloodpbi.model.PartitionKind.from_tmschema_code(id_at(row, kind)) ?? .None
         let is_entity = partition_kind is .Entity
+        let is_policy_range = partition_kind is .PolicyRange
         let mode_code = integer_at(row, mode) ?? 2
+        let slot = ColumnSlot { table: owner, column: model.tables[owner].partitions.len() }
+        slots.push(IdItem { id: id_at(row, id), value: slot })
         model.tables[owner].partitions.push(bloodpbi.model.Partition {
             name: text_at(row, name)
             kind: partition_kind
@@ -241,8 +312,13 @@ priv fn add_partitions(
             entity_name: if is_entity { text_at(row, query) } else { "" }
             schema_name: text_at(row, schema_name)
             expression_source: name_of(expressions, expression_index, id_at(row, expression_id))
+            policy_start: if is_policy_range { policy_bound_at(row, range_start) } else { "" }
+            policy_end: if is_policy_range { policy_bound_at(row, range_end) } else { "" }
+            policy_granularity: if is_policy_range { granularity_at(row, range_granularity) } else { "" }
+            query_group: query_group_name(model, query_groups, id_at(row, group_id))
         })
     }
+    index_ids(move slots)
 }
 
 /// The Name of the row with this ID, or an empty string.
@@ -255,7 +331,7 @@ priv fn add_hierarchies(
     index: ModelIndex,
     bytes: [u8],
     database: Database,
-) fails { Error } {
+) -> IdIndex<ColumnSlot> fails { Error } {
     let table = read_optional(bytes, database, "Hierarchy")?
     let id = table.find_column("ID")
     let table_id = table.find_column("TableID")
@@ -290,6 +366,7 @@ priv fn add_hierarchies(
             hierarchy.levels.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
         }
     }
+    hierarchies
 }
 
 priv fn add_calculation_items(
@@ -298,15 +375,75 @@ priv fn add_calculation_items(
     bytes: [u8],
     database: Database,
     formats: FormatStrings,
-) fails { Error } {
+) -> IdIndex<ColumnSlot> fails { Error } {
     let groups = read_optional(bytes, database, "CalculationGroup")?
     let group_index = index_rows(groups)
     let group_table_id = groups.find_column("TableID")
+    let selection_table = read_optional(bytes, database, "SelectionExpression")?
+    let selections = if selection_table.rows.is_empty() {
+        read_optional(bytes, database, "CalculationGroupExpression")?
+    } else {
+        selection_table
+    }
+    let selection_index = index_rows(selections)
+    let selection_group_col = selections.find_column("CalculationGroupID")
+    let selection_type_col = find_renamed_column(selections, "Type", "Kind")
+
+    let group_id_col = groups.find_column("ID")
+    let precedence_col = groups.find_column("Precedence")
+    let description_col = groups.find_column("Description")
+    let multi_expr_col = groups.find_column("MultipleOrEmptySelectionExpressionID")
+    let no_expr_col = groups.find_column("NoSelectionExpressionID")
+    for row in groups.rows {
+        let .Some(owner) = find_id(index.tables, id_at(row, group_table_id)) else { continue }
+        let group = bloodpbi.model.CalculationGroup {
+            precedence: id_at(row, precedence_col)
+            description: text_at(row, description_col)
+        }
+        if find_id(selection_index, id_at(row, multi_expr_col)) is .Some(pos) {
+            let sel = selections.rows[pos]
+            group.multiple_or_empty_selection_expression = text_of(selections, sel, "Expression")
+            group.multiple_or_empty_selection_format_string_expression =
+                format_string_of(formats, id_of(selections, sel, "FormatStringDefinitionID"))
+            group.multiple_or_empty_selection_description = text_of(selections, sel, "Description")
+        }
+        if find_id(selection_index, id_at(row, no_expr_col)) is .Some(pos) {
+            let sel = selections.rows[pos]
+            group.no_selection_expression = text_of(selections, sel, "Expression")
+            group.no_selection_format_string_expression =
+                format_string_of(formats, id_of(selections, sel, "FormatStringDefinitionID"))
+            group.no_selection_description = text_of(selections, sel, "Description")
+        }
+        let current_group_id = id_at(row, group_id_col)
+        if selection_group_col is .Some(_) {
+            for sel in selections.rows {
+                if id_at(sel, selection_group_col) != current_group_id { continue }
+                let expr_kind = id_at(sel, selection_type_col)
+                if expr_kind == 1 {
+                    group.multiple_or_empty_selection_expression = text_of(selections, sel, "Expression")
+                    group.multiple_or_empty_selection_format_string_expression =
+                        format_string_of(formats, id_of(selections, sel, "FormatStringDefinitionID"))
+                    group.multiple_or_empty_selection_description = text_of(selections, sel, "Description")
+                } else if expr_kind == 2 {
+                    group.no_selection_expression = text_of(selections, sel, "Expression")
+                    group.no_selection_format_string_expression =
+                        format_string_of(formats, id_of(selections, sel, "FormatStringDefinitionID"))
+                    group.no_selection_description = text_of(selections, sel, "Description")
+                }
+            }
+        }
+        model.tables[owner].calculation_group = .Some(group)
+    }
+
     let table = read_optional(bytes, database, "CalculationItem")?
+    let id = table.find_column("ID")
     let group_id = table.find_column("CalculationGroupID")
+    let slots: Vec<IdItem<ColumnSlot>> = []
     for row in table.rows {
         let .Some(position) = find_id(group_index, id_at(row, group_id)) else { continue }
         let .Some(owner) = find_id(index.tables, id_at(groups.rows[position], group_table_id)) else { continue }
+        let slot = ColumnSlot { table: owner, column: model.tables[owner].calculation_items.len() }
+        slots.push(IdItem { id: id_at(row, id), value: slot })
         model.tables[owner].calculation_items.push(bloodpbi.model.CalculationItem {
             name: text_of(table, row, "Name")
             expression: text_of(table, row, "Expression")
@@ -315,21 +452,26 @@ priv fn add_calculation_items(
             ordinal: id_of(table, row, "Ordinal")
         })
     }
-    for owner in mut model.tables {
-        owner.calculation_items.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
-    }
+    index_ids(move slots)
 }
 
 /// Adds the relationships whose two columns belong to visible tables.
-priv fn add_relationships(mut model: bloodpbi.model.SemanticModel, index: ModelIndex, table: TableRows) {
+priv fn add_relationships(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    table: TableRows,
+) -> IdIndex<u64> {
+    let id = table.find_column("ID")
     let from_id = find_renamed_column(table, "FromColumnID", "FromEndColumnID")
     let to_id = find_renamed_column(table, "ToColumnID", "ToEndColumnID")
     let from_cardinality = find_renamed_column(table, "FromCardinality", "FromEndCardinality")
     let to_cardinality = find_renamed_column(table, "ToCardinality", "ToEndCardinality")
     let cross_filter = table.find_column("CrossFilteringBehavior")
+    let slots: Vec<IdItem<u64>> = []
     for row in table.rows {
         let .Some(from) = find_id(index.columns, id_at(row, from_id)) else { continue }
         let .Some(to) = find_id(index.columns, id_at(row, to_id)) else { continue }
+        slots.push(IdItem { id: id_at(row, id), value: model.relationships.len() })
         model.relationships.push(bloodpbi.model.Relationship {
             name: text_of(table, row, "Name")
             from_table: model.tables[from.table].name.clone()
@@ -343,6 +485,7 @@ priv fn add_relationships(mut model: bloodpbi.model.SemanticModel, index: ModelI
             relies_on_referential_integrity: flag_of(table, row, "RelyOnReferentialIntegrity")
         })
     }
+    index_ids(move slots)
 }
 
 /// One TablePermission row before its ColumnPermission children are attached.
@@ -350,6 +493,7 @@ priv struct PendingTablePermission {
     role: u64
     table: u64
     filter_expression: str
+    metadata_permission: str
     has_column_permissions: bool = false
 }
 
@@ -358,7 +502,7 @@ priv fn add_roles(
     index: ModelIndex,
     bytes: [u8],
     database: Database,
-) fails { Error } {
+) -> IdIndex<u64> fails { Error } {
     let table = read_optional(bytes, database, "Role")?
     for row in table.rows {
         model.roles.push(bloodpbi.model.Role {
@@ -372,7 +516,12 @@ priv fn add_roles(
     let members = read_optional(bytes, database, "RoleMembership")?
     for row in members.rows {
         let .Some(role) = find_id(roles, id_of(members, row, "RoleID")) else { continue }
-        model.roles[role].members.push(text_of(members, row, "MemberName"))
+        model.roles[role].members.push(bloodpbi.model.RoleMember {
+            name: text_of(members, row, "MemberName")
+            member_id: text_of(members, row, "MemberID")
+            identity_provider: text_of(members, row, "IdentityProvider")
+            member_type: member_type_name(id_of(members, row, "MemberType"))
+        })
     }
 
     let permissions = read_optional(bytes, database, "TablePermission")?
@@ -386,6 +535,7 @@ priv fn add_roles(
             role
             table: owner
             filter_expression: text_of(permissions, row, "FilterExpression")
+            metadata_permission: table_permission_name(id_of(permissions, row, "MetadataPermission"))
         })
     }
 
@@ -415,13 +565,31 @@ priv fn add_roles(
     }
 
     for entry in pending {
-        if !entry.filter_expression.is_empty() || !entry.has_column_permissions {
+        let has_own_permission = !entry.filter_expression.is_empty() || !entry.metadata_permission.is_empty()
+        if has_own_permission || !entry.has_column_permissions {
             model.roles[entry.role].table_permissions.push(bloodpbi.model.TablePermission {
                 table: model.tables[entry.table].name.clone()
                 filter_expression: entry.filter_expression.clone()
+                metadata_permission: entry.metadata_permission.clone()
             })
         }
     }
+    roles
+}
+
+/// The TMSL spelling of a member type code, or an empty string for the automatic type that every row
+/// stores and for an unknown code.
+priv fn member_type_name(code: i64) -> str {
+    match code {
+        2 => "user",
+        3 => "group",
+        _ => "",
+    }
+}
+
+/// The metadata permission of a table, or an empty string for the default that every row stores.
+priv fn table_permission_name(code: i64) -> str {
+    if code == 0 { "" } else { metadata_permission_name(code) }
 }
 
 /// The TMSL spelling of a metadata permission code, or an empty string for an unknown code.
@@ -446,19 +614,535 @@ priv fn model_permission_name(code: i64) -> str {
     }
 }
 
-priv fn add_expressions(mut model: bloodpbi.model.SemanticModel, bytes: [u8], database: Database) fails { Error } {
-    let groups = read_optional(bytes, database, "QueryGroup")?
-    let group_index = index_rows(groups)
-    let folder = groups.find_column("Folder")
-    let table = read_optional(bytes, database, "Expression")?
+priv fn add_query_groups(mut model: bloodpbi.model.SemanticModel, table: TableRows) -> IdIndex<u64> {
     for row in table.rows {
-        let group = find_id(group_index, id_of(table, row, "QueryGroupID"))
+        model.query_groups.push(bloodpbi.model.QueryGroup {
+            folder: text_of(table, row, "Folder")
+            description: text_of(table, row, "Description")
+        })
+    }
+    index_rows(table)
+}
+
+/// The folder of the query group with this ID, or an empty string.
+priv fn query_group_name(model: bloodpbi.model.SemanticModel, index: IdIndex<u64>, id: i64) -> str {
+    if find_id(index, id) is .Some(position) { model.query_groups[position].folder.clone() } else { "" }
+}
+
+priv fn add_expressions(
+    mut model: bloodpbi.model.SemanticModel,
+    query_groups: IdIndex<u64>,
+    table: TableRows,
+) -> IdIndex<u64> {
+    let id = table.find_column("ID")
+    let slots: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        slots.push(IdItem { id: id_at(row, id), value: model.expressions.len() })
         model.expressions.push(bloodpbi.model.SharedExpression {
+            name: text_of(table, row, "Name")
+            kind: if id_of(table, row, "Kind") == 0 { "m" } else { "" }
+            expression: text_of(table, row, "Expression")
+            description: text_of(table, row, "Description")
+            query_group: query_group_name(model, query_groups, id_of(table, row, "QueryGroupID"))
+            lineage_tag: text_of(table, row, "LineageTag")
+        })
+    }
+    index_ids(move slots)
+}
+
+priv fn add_data_sources(
+    mut model: bloodpbi.model.SemanticModel,
+    table: TableRows,
+) -> IdIndex<u64> fails { Error } {
+    let id = table.find_column("ID")
+    let type_col = table.find_column("Type")
+    let impersonation_col = table.find_column("ImpersonationMode")
+    let slots: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        let kind = if integer_at(row, type_col) is .Some(code) {
+            if code == 2 { "structured" } else { "provider" }
+        } else {
+            let text_kind = text_at(row, type_col)
+            if text_kind.is_empty() { "provider" } else { text_kind }
+        }
+        let impersonation_mode = if integer_at(row, impersonation_col) is .Some(code) {
+            impersonation_mode_name(code)
+        } else {
+            text_at(row, impersonation_col)
+        }
+        let protocol = text_of(table, row, "Protocol")
+        let address_json = text_of(table, row, "Address")
+        let details_text = text_of(table, row, "ConnectionDetails")
+        if !details_text.is_empty() {
+            let .Some(details) = bloodpbi.model.parse_connection_details(details_text) else {
+                fail Error { kind: .BadConnectionDetails, at: model.data_sources.len() }
+            }
+            if protocol.is_empty() { protocol = details.protocol.clone() }
+            if address_json.is_empty() { address_json = details.address_json.clone() }
+        }
+        slots.push(IdItem { id: id_at(row, id), value: model.data_sources.len() })
+        model.data_sources.push(bloodpbi.model.DataSource {
+            name: text_of(table, row, "Name")
+            kind
+            description: text_of(table, row, "Description")
+            lineage_tag: text_of(table, row, "LineageTag")
+            connection_string: text_of(table, row, "ConnectionString")
+            provider: text_of(table, row, "Provider")
+            impersonation_mode
+            protocol
+            address_json
+            credential_json: text_of(table, row, "Credential")
+            options_json: text_of(table, row, "Options")
+            context_expression: text_of(table, row, "ContextExpression")
+        })
+    }
+    index_ids(move slots)
+}
+
+priv fn impersonation_mode_name(code: i64) -> str {
+    match code {
+        1 => "default",
+        2 => "impersonateAccount",
+        3 => "impersonateAnonymous",
+        4 => "impersonateCurrentUser",
+        5 => "impersonateServiceAccount",
+        6 => "impersonateUnattendedAccount",
+        _ => "",
+    }
+}
+
+priv fn add_related_column_details(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    column_rows: TableRows,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let details_slots: Vec<IdItem<ColumnSlot>> = []
+    let col_id = column_rows.find_column("ID")
+    let col_details_id = column_rows.find_column("RelatedColumnDetailsID")
+    if col_details_id is .Some(_) {
+        for row in column_rows.rows {
+            let details_id = id_at(row, col_details_id)
+            if details_id == 0 { continue }
+            let .Some(slot) = find_id(index.columns, id_at(row, col_id)) else { continue }
+            details_slots.push(IdItem { id: details_id, value: slot })
+        }
+    }
+    let related = read_optional(bytes, database, "RelatedColumnDetails")?
+    let related_id = related.find_column("ID")
+    let related_col_id = related.find_column("ColumnID")
+    for row in related.rows {
+        let .Some(slot) = find_id(index.columns, id_at(row, related_col_id)) else { continue }
+        details_slots.push(IdItem { id: id_at(row, related_id), value: slot })
+    }
+    let details_index = index_ids(move details_slots)
+
+    let group_by = read_optional(bytes, database, "GroupByColumn")?
+    let group_details_id = group_by.find_column("RelatedColumnDetailsID")
+    let group_owner_col_id = group_by.find_column("ColumnID")
+    let grouping_col_id = group_by.find_column("GroupingColumnID")
+    let grouping_col_name = group_by.find_column("GroupingColumn")
+    for row in group_by.rows {
+        let owner: Option<ColumnSlot> = match find_id(details_index, id_at(row, group_details_id)) {
+            .Some(found) => .Some(found),
+            .None => find_id(index.columns, id_at(row, group_owner_col_id)),
+        }
+        let .Some(owner_slot) = owner else { continue }
+        let grouping_name = column_name(model, find_id(index.columns, id_at(row, grouping_col_id)))
+        let resolved = if grouping_name.is_empty() { text_at(row, grouping_col_name) } else { grouping_name }
+        if !resolved.is_empty() {
+            model.tables[owner_slot.table].columns[owner_slot.column].group_by_columns.push(resolved)
+        }
+    }
+}
+
+priv fn add_extended_properties(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    table: TableRows,
+) {
+    let object_id = table.find_column("ObjectID")
+    let object_type = table.find_column("ObjectType")
+    let type_col = table.find_column("Type")
+    let name_col = table.find_column("Name")
+    let value_col = table.find_column("Value")
+    for row in table.rows {
+        if object_kind_of(id_at(row, object_type)) != .Some(.Column) { continue }
+        let .Some(slot) = find_id(index.columns, id_at(row, object_id)) else { continue }
+        let kind = if integer_at(row, type_col) is .Some(code) {
+            if code == 1 { "string" } else { "json" }
+        } else {
+            let text_kind = text_at(row, type_col)
+            if text_kind.is_empty() { "json" } else { text_kind }
+        }
+        model.tables[slot.table].columns[slot.column].extended_properties.push(bloodpbi.model.ExtendedProperty {
+            kind
+            name: text_at(row, name_col)
+            value: text_at(row, value_col)
+        })
+    }
+}
+
+priv fn add_refresh_policies(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    table: TableRows,
+) {
+    let table_id = table.find_column("TableID")
+    let policy_type_col = table.find_column("PolicyType")
+    let rolling_granularity_col = table.find_column("RollingWindowGranularity")
+    let incremental_granularity_col = table.find_column("IncrementalGranularity")
+    for row in table.rows {
+        let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
+        let policy_type = if integer_at(row, policy_type_col) is .Some(code) {
+            if code == 0 { "basic" } else { "" }
+        } else {
+            text_at(row, policy_type_col)
+        }
+        model.tables[owner].refresh_policy = .Some(bloodpbi.model.RefreshPolicy {
+            policy_type: if policy_type.is_empty() { "basic" } else { policy_type }
+            rolling_window_granularity: granularity_at(row, rolling_granularity_col)
+            rolling_window_periods: id_of(table, row, "RollingWindowPeriods")
+            incremental_granularity: granularity_at(row, incremental_granularity_col)
+            incremental_periods: id_of(table, row, "IncrementalPeriods")
+            incremental_periods_offset: id_of(table, row, "IncrementalPeriodsOffset")
+            polling_expression: text_of(table, row, "PollingExpression")
+            source_expression: text_of(table, row, "SourceExpression")
+        })
+    }
+}
+
+priv fn policy_bound_at(row: Row, column: Option<u64>) -> str {
+    if integer_at(row, column) is .Some(code) {
+        if code == 0 { return "" }
+    }
+    text_at(row, column)
+}
+
+priv fn granularity_at(row: Row, column: Option<u64>) -> str {
+    if integer_at(row, column) is .Some(code) {
+        return match code {
+            0 => "day",
+            1 => "month",
+            2 => "quarter",
+            3 => "year",
+            _ => "",
+        }
+    }
+    text_at(row, column)
+}
+
+priv fn add_perspectives(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    measures: IdIndex<ColumnSlot>,
+    hierarchies: IdIndex<ColumnSlot>,
+    bytes: [u8],
+    database: Database,
+) -> (IdIndex<u64>, IdIndex<ColumnSlot>) fails { Error } {
+    let table = read_optional(bytes, database, "Perspective")?
+    let id = table.find_column("ID")
+    let perspective_slots: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        perspective_slots.push(IdItem { id: id_at(row, id), value: model.perspectives.len() })
+        model.perspectives.push(bloodpbi.model.Perspective {
+            name: text_of(table, row, "Name")
+            description: text_of(table, row, "Description")
+        })
+    }
+    let perspective_index = index_ids(move perspective_slots)
+
+    let p_tables = read_optional(bytes, database, "PerspectiveTable")?
+    let pt_id = p_tables.find_column("ID")
+    let pt_perspective_id = p_tables.find_column("PerspectiveID")
+    let pt_table_id = p_tables.find_column("TableID")
+    let pt_slots: Vec<IdItem<ColumnSlot>> = []
+    for row in p_tables.rows {
+        let .Some(p_pos) = find_id(perspective_index, id_at(row, pt_perspective_id)) else { continue }
+        let .Some(t_pos) = find_id(index.tables, id_at(row, pt_table_id)) else { continue }
+        let slot = ColumnSlot { table: p_pos, column: model.perspectives[p_pos].tables.len() }
+        pt_slots.push(IdItem { id: id_at(row, pt_id), value: slot })
+        model.perspectives[p_pos].tables.push(bloodpbi.model.PerspectiveTable {
+            table: model.tables[t_pos].name.clone()
+            include_all: flag_of(p_tables, row, "IncludeAll")
+        })
+    }
+    let pt_index = index_ids(move pt_slots)
+
+    let p_cols = read_optional(bytes, database, "PerspectiveColumn")?
+    let pc_pt_id = p_cols.find_column("PerspectiveTableID")
+    let pc_col_id = p_cols.find_column("ColumnID")
+    for row in p_cols.rows {
+        let .Some(pt_slot) = find_id(pt_index, id_at(row, pc_pt_id)) else { continue }
+        let col_name = column_name(model, find_id(index.columns, id_at(row, pc_col_id)))
+        if !col_name.is_empty() { model.perspectives[pt_slot.table].tables[pt_slot.column].columns.push(col_name) }
+    }
+
+    let p_measures = read_optional(bytes, database, "PerspectiveMeasure")?
+    let pm_pt_id = p_measures.find_column("PerspectiveTableID")
+    let pm_measure_id = p_measures.find_column("MeasureID")
+    for row in p_measures.rows {
+        let .Some(pt_slot) = find_id(pt_index, id_at(row, pm_pt_id)) else { continue }
+        let .Some(m_slot) = find_id(measures, id_at(row, pm_measure_id)) else { continue }
+        let measure_name = model.tables[m_slot.table].measures[m_slot.column].name.clone()
+        model.perspectives[pt_slot.table].tables[pt_slot.column].measures.push(measure_name)
+    }
+
+    let p_hierarchies = read_optional(bytes, database, "PerspectiveHierarchy")?
+    let ph_pt_id = p_hierarchies.find_column("PerspectiveTableID")
+    let ph_hier_id = p_hierarchies.find_column("HierarchyID")
+    for row in p_hierarchies.rows {
+        let .Some(pt_slot) = find_id(pt_index, id_at(row, ph_pt_id)) else { continue }
+        let .Some(h_slot) = find_id(hierarchies, id_at(row, ph_hier_id)) else { continue }
+        let hierarchy_name = model.tables[h_slot.table].hierarchies[h_slot.column].name.clone()
+        model.perspectives[pt_slot.table].tables[pt_slot.column].hierarchies.push(hierarchy_name)
+    }
+    (perspective_index, pt_index)
+}
+
+priv fn add_cultures(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    measures: IdIndex<ColumnSlot>,
+    hierarchies: IdIndex<ColumnSlot>,
+    perspectives: IdIndex<u64>,
+    bytes: [u8],
+    database: Database,
+) -> IdIndex<u64> fails { Error } {
+    let table = read_optional(bytes, database, "Culture")?
+    let id = table.find_column("ID")
+    let slots: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        slots.push(IdItem { id: id_at(row, id), value: model.cultures.len() })
+        model.cultures.push(bloodpbi.model.Culture { name: text_of(table, row, "Name") })
+    }
+    let culture_index = index_ids(move slots)
+
+    let linguistic = read_optional(bytes, database, "LinguisticMetadata")?
+    let ling_culture_id = linguistic.find_column("CultureID")
+    for row in linguistic.rows {
+        let .Some(c_pos) = find_id(culture_index, id_at(row, ling_culture_id)) else { continue }
+        let content = text_of(linguistic, row, "Content")
+        if !content.is_empty() { model.cultures[c_pos].linguistic_metadata = content }
+    }
+
+    let levels = read_optional(bytes, database, "Level")?
+    let level_index = index_rows(levels)
+    let translations = read_optional(bytes, database, "ObjectTranslation")?
+    let tr_culture_id = translations.find_column("CultureID")
+    let tr_object_id = translations.find_column("ObjectID")
+    let tr_object_type = translations.find_column("ObjectType")
+    let tr_property = translations.find_column("Property")
+    let tr_value = translations.find_column("Value")
+    for row in translations.rows {
+        let .Some(c_pos) = find_id(culture_index, id_at(row, tr_culture_id)) else { continue }
+        let prop = translation_property_at(row, tr_property)
+        if prop.is_empty() { continue }
+        let value = text_at(row, tr_value)
+        let obj_id = id_at(row, tr_object_id)
+        let .Some(object_kind) = object_kind_of(id_at(row, tr_object_type)) else { continue }
+        match object_kind {
+            .Model => model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                object_kind: "model", property: prop, value
+            }),
+            .Table => if find_id(index.tables, obj_id) is .Some(t_pos) {
+                model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                    object_kind: "table", table: model.tables[t_pos].name.clone(), property: prop, value
+                })
+            },
+            .Column => if find_id(index.columns, obj_id) is .Some(slot) {
+                model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                    object_kind: "column"
+                    table: model.tables[slot.table].name.clone()
+                    name: model.tables[slot.table].columns[slot.column].name.clone()
+                    property: prop
+                    value
+                })
+            },
+            .Measure => if find_id(measures, obj_id) is .Some(slot) {
+                model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                    object_kind: "measure"
+                    table: model.tables[slot.table].name.clone()
+                    name: model.tables[slot.table].measures[slot.column].name.clone()
+                    property: prop
+                    value
+                })
+            },
+            .Hierarchy => if find_id(hierarchies, obj_id) is .Some(slot) {
+                model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                    object_kind: "hierarchy"
+                    table: model.tables[slot.table].name.clone()
+                    name: model.tables[slot.table].hierarchies[slot.column].name.clone()
+                    property: prop
+                    value
+                })
+            },
+            .Level => if find_id(level_index, obj_id) is .Some(position) {
+                let level = levels.rows[position]
+                if find_id(hierarchies, id_of(levels, level, "HierarchyID")) is .Some(slot) {
+                    model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                        object_kind: "level"
+                        table: model.tables[slot.table].name.clone()
+                        name: text_of(levels, level, "Name")
+                        parent: model.tables[slot.table].hierarchies[slot.column].name.clone()
+                        property: prop
+                        value
+                    })
+                }
+            },
+            .Perspective => if find_id(perspectives, obj_id) is .Some(p_pos) {
+                model.cultures[c_pos].translations.push(bloodpbi.model.ObjectTranslation {
+                    object_kind: "perspective"
+                    name: model.perspectives[p_pos].name.clone()
+                    property: prop
+                    value
+                })
+            },
+            _ => {}
+        }
+    }
+    culture_index
+}
+
+/// The kinds of model object that annotations and translations attach to.
+@derive(Copy, Eq, Show)
+priv enum ObjectKind {
+    Model
+    DataSource
+    Table
+    Column
+    Partition
+    Relationship
+    Measure
+    Hierarchy
+    Level
+    Culture
+    Perspective
+    PerspectiveTable
+    Role
+    Expression
+    CalculationItem
+    QueryGroup
+    Function
+}
+
+/// The kind of a code of the TOM ObjectType enumeration, or None for a kind the model does not hold.
+priv fn object_kind_of(code: i64) -> Option<ObjectKind> {
+    match code {
+        1 => .Some(.Model),
+        2 => .Some(.DataSource),
+        3 => .Some(.Table),
+        4 => .Some(.Column),
+        6 => .Some(.Partition),
+        7 => .Some(.Relationship),
+        8 => .Some(.Measure),
+        9 => .Some(.Hierarchy),
+        10 => .Some(.Level),
+        13 => .Some(.Culture),
+        29 => .Some(.Perspective),
+        30 => .Some(.PerspectiveTable),
+        34 => .Some(.Role),
+        41 => .Some(.Expression),
+        47 => .Some(.CalculationItem),
+        51 => .Some(.QueryGroup),
+        63 => .Some(.Function),
+        _ => .None,
+    }
+}
+
+priv fn translation_property_at(row: Row, column: Option<u64>) -> str {
+    if integer_at(row, column) is .Some(code) {
+        return match code {
+            1 => "caption",
+            2 => "description",
+            3 => "displayFolder",
+            _ => "",
+        }
+    }
+    text_at(row, column)
+}
+
+priv fn add_functions(mut model: bloodpbi.model.SemanticModel, table: TableRows) -> IdIndex<u64> {
+    let id = table.find_column("ID")
+    let slots: Vec<IdItem<u64>> = []
+    for row in table.rows {
+        slots.push(IdItem { id: id_at(row, id), value: model.functions.len() })
+        model.functions.push(bloodpbi.model.DaxFunction {
             name: text_of(table, row, "Name")
             expression: text_of(table, row, "Expression")
             description: text_of(table, row, "Description")
-            query_group: if group is .Some(position) { text_at(groups.rows[position], folder) } else { "" }
             lineage_tag: text_of(table, row, "LineageTag")
         })
+    }
+    index_ids(move slots)
+}
+
+priv fn add_annotations(
+    mut model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    targets: AnnotationTargets,
+    table: TableRows,
+) {
+    let object_id = table.find_column("ObjectID")
+    let object_type = table.find_column("ObjectType")
+    let name_col = table.find_column("Name")
+    let value_col = table.find_column("Value")
+    for row in table.rows {
+        let annotation = bloodpbi.model.Annotation {
+            name: text_at(row, name_col)
+            value: text_at(row, value_col)
+        }
+        let target_id = id_at(row, object_id)
+        let .Some(object_kind) = object_kind_of(id_at(row, object_type)) else { continue }
+        match object_kind {
+            .Model => model.annotations.push(annotation),
+            .DataSource => if find_id(targets.data_sources, target_id) is .Some(pos) {
+                model.data_sources[pos].annotations.push(annotation)
+            },
+            .Table => if find_id(index.tables, target_id) is .Some(pos) {
+                model.tables[pos].annotations.push(annotation)
+            },
+            .Column => if find_id(index.columns, target_id) is .Some(slot) {
+                model.tables[slot.table].columns[slot.column].annotations.push(annotation)
+            },
+            .Partition => if find_id(targets.partitions, target_id) is .Some(slot) {
+                model.tables[slot.table].partitions[slot.column].annotations.push(annotation)
+            },
+            .Relationship => if find_id(targets.relationships, target_id) is .Some(pos) {
+                model.relationships[pos].annotations.push(annotation)
+            },
+            .Measure => if find_id(targets.measures, target_id) is .Some(slot) {
+                model.tables[slot.table].measures[slot.column].annotations.push(annotation)
+            },
+            .Hierarchy => if find_id(targets.hierarchies, target_id) is .Some(slot) {
+                model.tables[slot.table].hierarchies[slot.column].annotations.push(annotation)
+            },
+            .Culture => if find_id(targets.cultures, target_id) is .Some(pos) {
+                model.cultures[pos].annotations.push(annotation)
+            },
+            .Perspective => if find_id(targets.perspectives, target_id) is .Some(pos) {
+                model.perspectives[pos].annotations.push(annotation)
+            },
+            .PerspectiveTable => if find_id(targets.perspective_tables, target_id) is .Some(slot) {
+                model.perspectives[slot.table].tables[slot.column].annotations.push(annotation)
+            },
+            .Role => if find_id(targets.roles, target_id) is .Some(pos) {
+                model.roles[pos].annotations.push(annotation)
+            },
+            .Expression => if find_id(targets.expressions, target_id) is .Some(pos) {
+                model.expressions[pos].annotations.push(annotation)
+            },
+            .CalculationItem => if find_id(targets.calculation_items, target_id) is .Some(slot) {
+                model.tables[slot.table].calculation_items[slot.column].annotations.push(annotation)
+            },
+            .QueryGroup => if find_id(targets.query_groups, target_id) is .Some(pos) {
+                model.query_groups[pos].annotations.push(annotation)
+            },
+            .Function => if find_id(targets.functions, target_id) is .Some(pos) {
+                model.functions[pos].annotations.push(annotation)
+            },
+            .Level => {}
+        }
     }
 }

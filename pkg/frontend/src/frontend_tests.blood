@@ -348,6 +348,19 @@ test "a file list holds text and base64 content" {
     assert decode_virtual_files_json("[]")?.is_empty()
 }
 
+test "SaveToFolder columns named Model or report do not collide with dataflow or report detection" {
+    let files = [
+        text_file("aw_te/database.json", r#"{"name":"AW","compatibilityLevel":1567,"model":{"culture":"en-US"}}"#),
+        text_file("aw_te/tables/Product/Product.json", r#"{"name":"Product"}"#),
+        text_file("aw_te/tables/Product/columns/Model.json", r#"{"name":"Model","dataType":"string"}"#),
+        text_file("aw_te/tables/Product/columns/report.json", r#"{"name":"report","dataType":"string"}"#),
+    ].to_vec()
+    let artifact = decode_files("aw_te", files)?
+    assert artifact.kind is .Bim
+    let .Some(model) = artifact.semantic_model else { return assert false }
+    assert [column.name.clone() for column in model.tables[0].columns] == ["Model", "report"]
+}
+
 test "a malformed file list is refused at its item" {
     assert list_failure("") is .Some(.FileList { fault: .InvalidJson, .. })
     assert list_failure("[") is .Some(.FileList { fault: .InvalidJson, .. })
@@ -371,4 +384,81 @@ test "OLE2 sensitivity-label encrypted pbix and pbit files fail with Encrypted" 
         == .Some(.Encrypted { path: "Confidential.pbix" })
     let streamed = try decode_at("Confidential.pbix", ole2.len(), { at, count => ole2[at..at + count].to_vec() })
     assert streamed.err() == .Some(.Encrypted { path: "Confidential.pbix" })
+    assert (try decode_with_hint("upload", "pbix", ole2)).err() == .Some(.Encrypted { path: "upload" })
+}
+
+test "an OLE2 file that is not a pbix or pbit file is an unknown format" {
+    let ole2: Vec<u8> = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00\x00\x00\x00\x00"
+    for path in ["Budget.xls", "setup.msi", "Mail.msg"] {
+        assert (try decode(path, ole2)).err() == .Some(.UnknownFormat { path: path.clone() })
+        let streamed = try decode_at(path, ole2.len(), { at, count => ole2[at..at + count].to_vec() })
+        assert streamed.err() == .Some(.UnknownFormat { path: path.clone() })
+    }
+}
+
+test "a Tabular Editor SaveToFolder directory decodes standalone and inside a PBIP project" {
+    let standalone = decode_files("SalesModel", [
+        text_file("SalesModel/database.json", r#"{"name":"Retail","compatibilityLevel":1567,"model":{"culture":"en-US"}}"#),
+        text_file("SalesModel/tables/Sales/Sales.json", r#"{"name":"Sales"}"#),
+        text_file("SalesModel/tables/Sales/columns/Amount.json", r#"{"name":"Amount","dataType":"int64"}"#),
+        text_file("SalesModel/tables/Sales/measures/Total.json", r#"{"name":"Total","expression":"SUM(Sales[Amount])"}"#),
+        text_file("SalesModel/roles/Reader.json", r#"{"name":"Reader","modelPermission":"read"}"#),
+        text_file("SalesModel/expressions/Param.json", r#"{"name":"Param","kind":"m","expression":"1"}"#),
+    ])?
+    assert standalone.kind is .Bim
+    assert table_names(standalone) == ["Sales"]
+    let .Some(model) = standalone.semantic_model else { return assert false }
+    assert model.tables[0].columns.len() == 1
+    assert model.tables[0].measures.len() == 1
+    assert model.roles.len() == 1
+    assert model.expressions.len() == 1
+
+    let pbip_files = pbir_files("Retail.Report/")
+    pbip_files.push(text_file("Retail.pbip", "{}"))
+    pbip_files.push(text_file("Retail.SemanticModel/database.json", r#"{"name":"Retail","compatibilityLevel":1600,"model":{"culture":"en-US"}}"#))
+    pbip_files.push(text_file("Retail.SemanticModel/tables/Sales.json", r#"{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}]}"#))
+    let pbip = decode_files("Retail", pbip_files)?
+    assert pbip.kind is .Pbip
+    assert table_names(pbip) == ["Sales"]
+    assert page_names(pbip) == ["Overview"]
+
+    let dataset_pbip = decode_files("Retail", [
+        text_file("Retail.Dataset/database.json", r#"{"name":"Retail","compatibilityLevel":1567,"model":{}}"#),
+        text_file("Retail.Dataset/tables/Sales.json", r#"{"name":"Sales"}"#),
+        text_file("Retail.Report/report.json", LAYOUT),
+    ])?
+    assert dataset_pbip.kind is .Pbip
+    assert table_names(dataset_pbip) == ["Sales"]
+    assert page_names(dataset_pbip) == ["Overview"]
+}
+
+test "mixing database.json with model.bim, TMDL or another database.json is refused" {
+    let with_bim = [
+        text_file("A/database.json", r#"{"name":"A","model":{}}"#),
+        text_file("A/model.bim", MODEL_TMSL),
+    ].to_vec()
+    assert (try decode_files("a", with_bim)).err()
+        == .Some(.Ambiguous { first: "A/database.json", second: "A/model.bim" })
+
+    let with_tmdl = [
+        text_file("A/database.json", r#"{"name":"A","model":{}}"#),
+        text_file("A/definition/tables/Sales.tmdl", MODEL_TMDL),
+    ].to_vec()
+    assert (try decode_files("a", with_tmdl)).err()
+        == .Some(.Ambiguous { first: "A/database.json", second: "A/definition/tables/Sales.tmdl" })
+
+    let two_folders = [
+        text_file("A/database.json", r#"{"name":"A","model":{}}"#),
+        text_file("B/database.json", r#"{"name":"B","model":{}}"#),
+    ].to_vec()
+    assert (try decode_files("a", two_folders)).err()
+        == .Some(.Ambiguous { first: "A/database.json", second: "B/database.json" })
+}
+
+test "a database.json without tables is refused when it comes alone" {
+    let split_root = r#"{"name":"Retail","compatibilityLevel":1567,"model":{"culture":"en-US"}}"#
+    assert (try decode("Model/database.json", split_root)).err() == .Some(.SplitModel { path: "Model/database.json" })
+    assert (try decode_with_hint("Database.json", "bim", split_root)).err() == .Some(.SplitModel { path: "Database.json" })
+    assert table_names(decode("database.json", MODEL_TMSL)?).len() > 0
+    assert table_names(decode("empty.bim", split_root)?).is_empty()
 }

@@ -23,6 +23,7 @@ JsonObject = dict[str, Any]
 
 DATABASE_NAME = "Sales"
 COMPATIBILITY_LEVEL = 1567
+DATA_SOURCE_VERSION_CODES = {"powerBI_V1": 0, "powerBI_V2": 1, "powerBI_V3": 2}
 DATE_TABLE_NAME = "LocalDateTable_0f4a5d3c-6a0e-4a55-9d0b-5c7c1c2f8a11"
 ROW_NUMBER_COLUMN_NAME = "RowNumber-2662979B-1795-4F74-8F37-6A1BA8059B61"
 BROKEN_MEASURE_NAME = "Deleted Measure"
@@ -112,7 +113,8 @@ COLUMN_STORAGES = (
 
 METADATA_SCHEMA = """
 CREATE TABLE [Model] (ID INTEGER PRIMARY KEY, Name TEXT, Description TEXT, StorageLocation TEXT,
-    DefaultMode INTEGER, DefaultDataView INTEGER, Culture TEXT, Collation TEXT, ModifiedTime INTEGER, Version INTEGER);
+    DefaultMode INTEGER, DefaultDataView INTEGER, Culture TEXT, Collation TEXT, ModifiedTime INTEGER, Version INTEGER,
+    DefaultPowerBIDataSourceVersion INTEGER);
 CREATE TABLE [Table] (ID INTEGER PRIMARY KEY, ModelID INTEGER, Name TEXT COLLATE NOCASE, DataCategory TEXT,
     Description TEXT, IsHidden INTEGER, TableStorageID INTEGER, ModifiedTime INTEGER, StructureModifiedTime INTEGER,
     SystemFlags INTEGER, ShowAsVariationsOnly INTEGER, IsPrivate INTEGER, LineageTag TEXT);
@@ -735,7 +737,13 @@ class DataModelBuilder:
         """Builds every file of the data model by its path in the backup."""
         model = self._definition["model"]
         model_identifier = self._insert(
-            "Model", Name="Model", DefaultMode=0, DefaultDataView=0, Culture=model["culture"], Version=1
+            "Model",
+            Name="Model",
+            DefaultMode=0,
+            DefaultDataView=0,
+            Culture=model["culture"],
+            Version=1,
+            DefaultPowerBIDataSourceVersion=DATA_SOURCE_VERSION_CODES[model["defaultPowerBIDataSourceVersion"]],
         )
         for table in model["tables"]:
             self._add_table(model_identifier, table)

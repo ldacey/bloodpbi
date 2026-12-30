@@ -1,5 +1,114 @@
-/// The semantic model: tables, relationships, roles and shared expressions.
+/// The semantic model: tables, relationships, roles, data sources, perspectives, cultures, functions and expressions.
 namespace bloodpbi.model
+
+/// One name-value annotation attached to a model object.
+@derive(Eq, Show)
+pub struct Annotation {
+    pub name: str
+    pub value: str = ""
+}
+
+/// One typed extended property attached to a column or object.
+@derive(Eq, Show)
+pub struct ExtendedProperty {
+    pub kind: str = "json"
+    pub name: str
+    pub value: str = ""
+}
+
+/// Metadata for a calculation group table, including precedence and selection expressions.
+@derive(Eq, Show)
+pub struct CalculationGroup {
+    pub precedence: i64 = 0
+    pub description: str = ""
+    pub multiple_or_empty_selection_expression: str = ""
+    pub multiple_or_empty_selection_format_string_expression: str = ""
+    pub multiple_or_empty_selection_description: str = ""
+    pub no_selection_expression: str = ""
+    pub no_selection_format_string_expression: str = ""
+    pub no_selection_description: str = ""
+}
+
+/// One model-level data source, either a legacy provider source or a structured M source.
+@derive(Eq, Show)
+pub struct DataSource {
+    pub name: str
+    pub kind: str = "provider"
+    pub description: str = ""
+    pub lineage_tag: str = ""
+    pub connection_string: str = ""
+    pub provider: str = ""
+    pub impersonation_mode: str = ""
+    pub protocol: str = ""
+    pub address_json: str = ""
+    pub credential_json: str = ""
+    pub options_json: str = ""
+    pub context_expression: str = ""
+    pub annotations: Vec<Annotation> = []
+}
+
+/// Incremental refresh policy attached to a table.
+@derive(Eq, Show)
+pub struct RefreshPolicy {
+    pub policy_type: str = "basic"
+    pub rolling_window_granularity: str = ""
+    pub rolling_window_periods: i64 = 0
+    pub incremental_granularity: str = ""
+    pub incremental_periods: i64 = 0
+    pub incremental_periods_offset: i64 = 0
+    pub polling_expression: str = ""
+    pub source_expression: str = ""
+}
+
+/// One table included in a perspective, with its included members or include-all flag.
+@derive(Eq, Show)
+pub struct PerspectiveTable {
+    pub table: str
+    pub include_all: bool = false
+    pub columns: Vec<str> = []
+    pub measures: Vec<str> = []
+    pub hierarchies: Vec<str> = []
+    pub annotations: Vec<Annotation> = []
+}
+
+/// One model perspective selecting a subset of tables and members.
+@derive(Eq, Show)
+pub struct Perspective {
+    pub name: str
+    pub description: str = ""
+    pub tables: Vec<PerspectiveTable> = []
+    pub annotations: Vec<Annotation> = []
+}
+
+/// One translated caption, description or display folder for a model object.
+@derive(Eq, Show)
+pub struct ObjectTranslation {
+    pub object_kind: str
+    pub table: str = ""
+    pub name: str = ""
+    pub parent: str = ""
+    pub property: str
+    pub value: str = ""
+}
+
+/// One culture with its linguistic metadata and object translations.
+@derive(Eq, Show)
+pub struct Culture {
+    pub name: str
+    pub linguistic_metadata: str = ""
+    pub translations: Vec<ObjectTranslation> = []
+    pub annotations: Vec<Annotation> = []
+}
+
+/// One model-level DAX user-defined function.
+@derive(Eq, Show)
+pub struct DaxFunction {
+    pub name: str
+    pub expression: str = ""
+    pub description: str = ""
+    pub lineage_tag: str = ""
+    pub annotations: Vec<Annotation> = []
+}
 
 /// One column of a table. An empty string means the source did not set the property.
 @derive(Eq, Show)
@@ -19,6 +128,9 @@ pub struct Column {
     pub is_hidden: bool = false
     pub is_key: bool = false
     pub is_nullable: bool = true
+    pub group_by_columns: Vec<str> = []
+    pub extended_properties: Vec<ExtendedProperty> = []
+    pub annotations: Vec<Annotation> = []
 }
 
 /// One DAX measure.
@@ -33,6 +145,7 @@ pub struct Measure {
     pub data_type: DataType = .Unknown
     pub lineage_tag: str = ""
     pub is_hidden: bool = false
+    pub annotations: Vec<Annotation> = []
 }
 
 /// One partition. The expression holds M, DAX or a native query, depending on kind.
@@ -46,6 +159,11 @@ pub struct Partition {
     pub entity_name: str = ""
     pub schema_name: str = ""
     pub expression_source: str = ""
+    pub policy_start: str = ""
+    pub policy_end: str = ""
+    pub policy_granularity: str = ""
+    pub query_group: str = ""
+    pub annotations: Vec<Annotation> = []
 }
 
 /// One level of a hierarchy, bound to a column of the same table.
@@ -65,6 +183,7 @@ pub struct Hierarchy {
     pub display_folder: str = ""
     pub lineage_tag: str = ""
     pub is_hidden: bool = false
+    pub annotations: Vec<Annotation> = []
 }
 
 /// One calculation item of a calculation group table.
@@ -75,6 +194,7 @@ pub struct CalculationItem {
     pub format_string_expression: str = ""
     pub description: str = ""
     pub ordinal: i64 = 0
+    pub annotations: Vec<Annotation> = []
 }
 
 /// One table with its columns, measures, partitions, hierarchies and calculation items.
@@ -86,11 +206,14 @@ pub struct Table {
     pub partitions: Vec<Partition> = []
     pub hierarchies: Vec<Hierarchy> = []
     pub calculation_items: Vec<CalculationItem> = []
+    pub calculation_group: Option<CalculationGroup> = .None
+    pub refresh_policy: Option<RefreshPolicy> = .None
     pub description: str = ""
     pub data_category: str = ""
     pub lineage_tag: str = ""
     pub is_hidden: bool = false
     pub is_private: bool = false
+    pub annotations: Vec<Annotation> = []
 }
 
 /// The index of the column with this name, ignoring ASCII case.
@@ -121,13 +244,15 @@ pub struct Relationship {
     pub cross_filter: CrossFilter = .OneDirection
     pub is_active: bool = true
     pub relies_on_referential_integrity: bool = false
+    pub annotations: Vec<Annotation> = []
 }
 
-/// The row filter one role applies to one table.
+/// The row filter and the object-level permission one role applies to one table.
 @derive(Eq, Show)
 pub struct TablePermission {
     pub table: str
     pub filter_expression: str = ""
+    pub metadata_permission: str = ""
 }
 
 /// An object-level permission one role applies to one column of a table.
@@ -138,6 +263,20 @@ pub struct ColumnPermission {
     pub metadata_permission: str = ""
 }
 
+/// One member of a security role. An empty string means the source did not set the property.
+@derive(Eq, Show)
+pub struct RoleMember {
+    pub name: str = ""
+    pub member_id: str = ""
+    pub identity_provider: str = ""
+    pub member_type: str = ""
+}
+
+/// The name of a member, or its ID when it has no name.
+pub fn RoleMember.label(member: RoleMember) -> str {
+    if member.name.is_empty() { member.member_id.clone() } else { member.name.clone() }
+}
+
 /// One security role.
 @derive(Eq, Show)
 pub struct Role {
@@ -146,17 +285,34 @@ pub struct Role {
     pub model_permission: str = ""
     pub table_permissions: Vec<TablePermission> = []
     pub column_permissions: Vec<ColumnPermission> = []
-    pub members: Vec<str> = []
+    pub members: Vec<RoleMember> = []
+    pub annotations: Vec<Annotation> = []
 }
 
-/// One model-level M expression, such as a parameter or a shared function.
+/// The label of every member of a role.
+pub fn Role.member_labels(role: Role) -> Vec<str> {
+    [member.label() for member in role.members]
+}
+
+/// One folder of queries. Partitions and shared expressions name it by its path.
+@derive(Eq, Show)
+pub struct QueryGroup {
+    pub folder: str
+    pub description: str = ""
+    pub annotations: Vec<Annotation> = []
+}
+
+/// One model-level expression, such as a parameter or a shared function. The kind is empty when the
+/// source did not set one.
 @derive(Eq, Show)
 pub struct SharedExpression {
     pub name: str
+    pub kind: str = "m"
     pub expression: str = ""
     pub description: str = ""
     pub query_group: str = ""
     pub lineage_tag: str = ""
+    pub annotations: Vec<Annotation> = []
 }
 
 /// One tabular semantic model.
@@ -166,11 +322,18 @@ pub struct SemanticModel {
     pub description: str = ""
     pub culture: str = ""
     pub compatibility_level: u64 = 0
+    pub default_data_source_version: str = ""
     pub default_mode: StorageMode = .Import
     pub tables: Vec<Table> = []
     pub relationships: Vec<Relationship> = []
     pub roles: Vec<Role> = []
     pub expressions: Vec<SharedExpression> = []
+    pub data_sources: Vec<DataSource> = []
+    pub perspectives: Vec<Perspective> = []
+    pub cultures: Vec<Culture> = []
+    pub functions: Vec<DaxFunction> = []
+    pub query_groups: Vec<QueryGroup> = []
+    pub annotations: Vec<Annotation> = []
 }
 
 /// Where a measure sits in a semantic model.

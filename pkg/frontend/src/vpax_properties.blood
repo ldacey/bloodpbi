@@ -1,0 +1,125 @@
+/// Typed access to JSON properties in DaxModel.json documents.
+namespace bloodpbi.frontend
+
+/// The first property that is present and not null, or None.
+priv fn vpax_field(node: std.json.DocNode, keys: [str]) -> Option<std.json.DocNode> from { node } {
+    for key in keys {
+        if node.get(key) is .Some(found) && !found.is_null() { return .Some(found) }
+    }
+    .None
+}
+
+/// Text stored as a string or as an array of lines.
+priv fn vpax_node_text(node: std.json.DocNode, path: str) -> str fails { Error } {
+    if node.as_str() is .Some(text) { return text }
+    if !node.is_array() { fail vpax_type_error(path) }
+
+    let lines: Vec<str> = []
+    let elems = node.elems()
+    while elems.next(node) is .Some(item) {
+        let .Some(line) = item.as_str() else { fail vpax_type_error(path) }
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The text of a property, or an empty string when it is absent or null.
+priv fn vpax_text(node: std.json.DocNode, keys: [str], path: str) -> str fails { Error } {
+    let .Some(found) = vpax_field(node, keys) else { return "" }
+    vpax_node_text(found, vpax_path(path, keys[0]))?
+}
+
+/// A name stored as text or as an object with a Name property.
+priv fn vpax_name(node: std.json.DocNode, keys: [str], path: str) -> str fails { Error } {
+    vpax_wrapped_text(node, keys, ["Name", "name"], path)?
+}
+
+/// An expression stored as text or as an object with an Expression property.
+priv fn vpax_expression(node: std.json.DocNode, keys: [str], path: str) -> str fails { Error } {
+    vpax_wrapped_text(node, keys, ["Expression", "expression"], path)?
+}
+
+priv fn vpax_wrapped_text(node: std.json.DocNode, keys: [str], inner_keys: [str], path: str) -> str fails { Error } {
+    let .Some(found) = vpax_field(node, keys) else { return "" }
+    if found.is_object() { return vpax_text(found, inner_keys, vpax_path(path, keys[0]))? }
+    vpax_node_text(found, vpax_path(path, keys[0]))?
+}
+
+/// A non-negative whole number, or 0 when the property is absent or null.
+priv fn vpax_u64(node: std.json.DocNode, keys: [str], path: str) -> u64 fails { Error } {
+    let .Some(found) = vpax_field(node, keys) else { return 0 }
+    let .Some(value) = found.as_u64() else { fail vpax_type_error(vpax_path(path, keys[0])) }
+    value
+}
+
+priv fn vpax_bool(node: std.json.DocNode, keys: [str], fallback: bool, path: str) -> bool fails { Error } {
+    let .Some(found) = vpax_field(node, keys) else { return fallback }
+    let .Some(value) = found.as_bool() else { fail vpax_type_error(vpax_path(path, keys[0])) }
+    value
+}
+
+/// An enumeration value stored as its name or its whole number code, or None when absent or null.
+priv fn vpax_choice(
+    node: std.json.DocNode,
+    keys: [str],
+    path: str,
+) -> Option<std.json.DocNode> from { node } fails { Error } {
+    let .Some(found) = vpax_field(node, keys) else { return .None }
+    if !found.is_str() && found.as_i64().is_none() { fail vpax_type_error(vpax_path(path, keys[0])) }
+    .Some(found)
+}
+
+/// The Newtonsoft $id or $ref text of an object, or None when it is absent or null.
+priv fn vpax_reference(node: std.json.DocNode, key: str, path: str) -> Option<str> fails { Error } {
+    let .Some(found) = node.get(key) else { return .None }
+    if found.is_null() { return .None }
+    let .Some(value) = found.as_str() else { fail vpax_type_error(vpax_path(path, key)) }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The $ref target of a property that holds a reference object, or None for any other shape.
+priv fn vpax_ref_id(node: std.json.DocNode, keys: [str], path: str) -> Option<str> fails { Error } {
+    let .Some(found) = vpax_field(node, keys) else { return .None }
+    if !found.is_object() { return .None }
+    vpax_reference(found, r"$ref", vpax_path(path, keys[0]))?
+}
+
+/// Visits every item of an array property with its path. An absent or null array has no items.
+priv fn each_vpax_item(
+    node: std.json.DocNode,
+    keys: [str],
+    path: str,
+    visit: (std.json.DocNode, str) -> () fails E,
+) fails { Error, E } {
+    let .Some(array) = vpax_field(node, keys) else { return }
+    let array_path = vpax_path(path, keys[0])
+    if !array.is_array() { fail vpax_type_error(array_path) }
+
+    let index: u64 = 0
+    let elems = array.elems()
+    while elems.next(array) is .Some(item) {
+        visit(item, "${array_path}[$index]")?
+        index += 1
+    }
+}
+
+/// Visits every object of an array property with its path.
+priv fn each_vpax_object(
+    node: std.json.DocNode,
+    keys: [str],
+    path: str,
+    visit: (std.json.DocNode, str) -> () fails E,
+) fails { Error, E } {
+    each_vpax_item(node, keys, path) { item, item_path =>
+        if !item.is_object() { fail vpax_type_error(item_path) }
+        visit(item, item_path)?
+    }?
+}
+
+priv fn vpax_type_error(path: str) -> Error {
+    .Vpax { fault: .WrongType, path: path.clone(), at: 0 }
+}
+
+priv fn vpax_path(path: str, key: str) -> str {
+    if path.ends_with("#") { "$path$key" } else { "$path.$key" }
+}

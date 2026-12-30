@@ -92,13 +92,18 @@ dist target="": release
     rm -rf "$stage"
     printf '%s\n' "build/dist/bloodpbi-${host_target}.tar.gz"
 
-pytest: cabi cli wasm
+vpax-oracle:
+    python3 tests/vpax_oracle.py build
+
+pytest: cabi cli wasm vpax-oracle
     #!/usr/bin/env bash
     set -euo pipefail
+    export VPAX_ORACLE_REQUIRED=1
     suites=(
         tests/test_fixture_builders.py
         tests/test_cabi_harness.py
         tests/test_external_judges.py
+        tests/test_vpax_judges.py
         tests/test_mit_corpus.py
         tests/test_phase2_rows.py
         tests/test_parquet_v2.py

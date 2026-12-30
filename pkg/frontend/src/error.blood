@@ -10,6 +10,8 @@ pub enum Error {
     UnknownFormat { path: str }
     /// The file is encrypted by a sensitivity label or password.
     Encrypted { path: str }
+    /// The database.json names no tables, because Tabular Editor saved them in other files.
+    SplitModel { path: str }
     /// Two files hold the same part, such as the semantic models of two projects in one folder.
     Ambiguous { first: str, second: str }
     /// Two files have the same path.
@@ -45,6 +47,7 @@ pub enum Error.VpaxFault {
     InvalidJson
     WrongType
     MissingTables
+    DuplicateTable
 }
 
 /// Why a JSON list of files was refused.

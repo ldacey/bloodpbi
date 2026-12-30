@@ -6,14 +6,17 @@ Package {
     deps: [
         Dep { name: "bloodpbi.model" }
         Dep { name: "bloodpbi.audit" }
+        Dep { name: "bloodpbi.tmsl" }
         Dep { name: "bloodpbi.tmdl" }
         Dep { name: "bloodpbi.xpress9" }
         Dep { name: "bloodpbi.abf" }
         Dep { name: "bloodpbi.vertipaq" }
         Dep { name: "arrow", source: .Blood }
+        Dep { name: "zip", source: .Blood }
     ]
     test_deps: [
         Dep { name: "parquet", source: .Blood }
+        Dep { name: "bloodpbi.frontend" }
         Dep { name: "bloodpbi.testfixtures" }
     ]
 }

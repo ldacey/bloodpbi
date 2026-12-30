@@ -197,6 +197,7 @@ test "reads hierarchies in level order and calculation items" {
         bloodpbi.model.HierarchyLevel { name: "Year", column: "Year", ordinal: 0 },
         bloodpbi.model.HierarchyLevel { name: "Month", column: "MonthName", ordinal: 1 },
     ]
+    assert model.tables[1].calculation_group == .Some(bloodpbi.model.CalculationGroup { precedence: 1 })
     assert model.tables[1].calculation_items == [bloodpbi.model.CalculationItem {
         name: "YTD"
         expression: "CALCULATE(\n)"
@@ -237,7 +238,7 @@ test "reads relationships, roles and shared expressions" {
             bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region]\n = \"EU\"" },
             bloodpbi.model.TablePermission { table: "Date" },
         ]
-        members: ["a@example.com", "S-1-5"]
+        members: [bloodpbi.model.RoleMember { name: "a@example.com" }, bloodpbi.model.RoleMember { member_id: "S-1-5" }]
     }]
     assert model.expressions == [bloodpbi.model.SharedExpression {
         name: "Server"
@@ -352,5 +353,275 @@ test "reads column permissions on roles with and without row filters" {
             bloodpbi.model.ColumnPermission { table: "Cost", column: "UnitCost", metadata_permission: "none" },
             bloodpbi.model.ColumnPermission { table: "Cost", column: "Category", metadata_permission: "read" },
         ]
+    }]
+}
+
+test "reads calculation groups, field parameters, data sources, refresh policies, perspectives, cultures, annotations and functions" {
+    let text = """
+        {
+          "name": "Enterprise",
+          "compatibilityLevel": 1604,
+          "model": {
+            "culture": "en-US",
+            "annotations": [
+              { "name": "PBI_QueryOrder", "value": "[\\"Sales\\"]" },
+              { "name": "MultiLine", "value": ["a", "b"] }
+            ],
+            "dataSources": [
+              {
+                "type": "provider",
+                "name": "LegacySql",
+                "connectionString": "Provider=SQLNCLI11;Server=sql01",
+                "provider": "System.Data.SqlClient",
+                "impersonationMode": "impersonateServiceAccount",
+                "description": "Legacy warehouse",
+                "lineageTag": "ds-1",
+                "annotations": [{ "name": "Env", "value": "Prod" }]
+              },
+              {
+                "type": "structured",
+                "name": "SQL/sql01;DW",
+                "connectionDetails": {
+                  "protocol": "tds",
+                  "address": { "server": "sql01", "database": "DW" }
+                },
+                "credential": { "AuthenticationKind": "OAuth2", "EncryptConnection": true },
+                "options": { "commandTimeout": "00:10:00" },
+                "contextExpression": ["let", "  src = 1", "in", "  src"],
+                "description": "Structured DW",
+                "lineageTag": "ds-2"
+              }
+            ],
+            "tables": [
+              {
+                "name": "Sales",
+                "annotations": [{ "name": "TableTag", "value": "Fact" }],
+                "refreshPolicy": {
+                  "policyType": "basic",
+                  "rollingWindowGranularity": "year",
+                  "rollingWindowPeriods": 5,
+                  "incrementalGranularity": "month",
+                  "incrementalPeriods": 3,
+                  "incrementalPeriodsOffset": -1,
+                  "pollingExpression": "let MaxDate = List.Max(Sales[ModifiedDate]) in MaxDate",
+                  "sourceExpression": ["let", "  Source = Sql.Database(\\"sql01\\", \\"DW\\")", "in", "  Source"]
+                },
+                "columns": [
+                  {
+                    "name": "Amount",
+                    "dataType": "decimal",
+                    "annotations": [{ "name": "ColTag", "value": "Currency" }]
+                  }
+                ],
+                "partitions": [
+                  {
+                    "name": "2024Q1",
+                    "mode": "import",
+                    "source": {
+                      "type": "policyRange",
+                      "start": "2024-01-01T00:00:00",
+                      "end": "2024-04-01T00:00:00",
+                      "granularity": "quarter"
+                    },
+                    "annotations": [{ "name": "PartTag", "value": "Q1" }]
+                  }
+                ]
+              },
+              {
+                "name": "Metric Parameter",
+                "columns": [
+                  {
+                    "name": "Metric Parameter",
+                    "dataType": "string",
+                    "sourceColumn": "[Value1]",
+                    "sortByColumn": "Metric Order",
+                    "relatedColumnDetails": {
+                      "groupByColumns": [{ "groupingColumn": "Metric Fields" }]
+                    },
+                    "extendedProperties": [
+                      { "type": "json", "name": "ParameterMetadata", "value": { "version": 3, "kind": 2 } },
+                      { "type": "string", "name": "DisplayHint", "value": "Slicer" }
+                    ]
+                  },
+                  { "name": "Metric Fields", "dataType": "string", "sourceColumn": "[Value2]" },
+                  { "name": "Metric Order", "dataType": "int64", "sourceColumn": "[Value3]" }
+                ]
+              },
+              {
+                "name": "Time Intelligence",
+                "calculationGroup": {
+                  "precedence": 20,
+                  "description": "Time calcs",
+                  "multipleOrEmptySelectionExpression": {
+                    "expression": "SELECTEDMEASURE()",
+                    "formatStringDefinition": { "expression": "\\"#,0\\"" },
+                    "description": "Fallback when multiple selected"
+                  },
+                  "noSelectionExpression": {
+                    "expression": "CALCULATE(SELECTEDMEASURE(), Sales[Amount] > 0)",
+                    "formatStringExpression": "\\"0.0%\\"",
+                    "description": "Default when nothing selected"
+                  },
+                  "calculationItems": [
+                    {
+                      "name": "YTD",
+                      "expression": "SELECTEDMEASURE()",
+                      "ordinal": 0,
+                      "annotations": [{ "name": "CalcTag", "value": "Time" }]
+                    }
+                  ]
+                },
+                "partitions": [{ "name": "CG", "source": { "type": "calculationGroup" } }]
+              }
+            ],
+            "perspectives": [
+              {
+                "name": "Executive",
+                "description": "Exec view",
+                "tables": [
+                  {
+                    "name": "Sales",
+                    "columns": [{ "name": "Amount" }],
+                    "measures": [{ "name": "Total Sales" }],
+                    "hierarchies": [{ "name": "Calendar" }],
+                    "annotations": [{ "name": "PTableTag", "value": "1" }]
+                  },
+                  { "name": "Time Intelligence", "includeAll": true }
+                ],
+                "annotations": [{ "name": "PerspTag", "value": "Exec" }]
+              }
+            ],
+            "cultures": [
+              {
+                "name": "fr-FR",
+                "linguisticMetadata": { "content": { "Version": "1.0.0", "Language": "fr-FR" }, "contentType": "json" },
+                "translations": {
+                  "model": {
+                    "name": "Model",
+                    "translatedCaption": "Entreprise",
+                    "translatedDescription": "Modele",
+                    "tables": [
+                      {
+                        "name": "Sales",
+                        "translatedCaption": "Ventes",
+                        "columns": [{ "name": "Amount", "translatedCaption": "Montant", "translatedDisplayFolder": "Finances" }],
+                        "measures": [{ "name": "Total Sales", "translatedCaption": "Total Ventes" }],
+                        "hierarchies": [
+                          {
+                            "name": "Calendar",
+                            "translatedCaption": "Calendrier",
+                            "levels": [{ "name": "Year", "translatedCaption": "Annee" }]
+                          }
+                        ]
+                      }
+                    ],
+                    "perspectives": [{ "name": "Executive", "translatedCaption": "Direction" }]
+                  }
+                },
+                "annotations": [{ "name": "Locale", "value": "FR" }]
+              }
+            ],
+            "functions": [
+              {
+                "name": "AddTax",
+                "description": "Adds tax",
+                "expression": ["( amount : NUMERIC VAL, rate : DOUBLE VAL ) =>", "    amount * ( 1 + rate )"],
+                "lineageTag": "fn-1",
+                "annotations": [{ "name": "Group", "value": "Math" }]
+              }
+            ]
+          }
+        }
+        """
+    let model = parse(text)?
+    assert model.annotations == [
+        bloodpbi.model.Annotation { name: "PBI_QueryOrder", value: "[\"Sales\"]" },
+        bloodpbi.model.Annotation { name: "MultiLine", value: "a\nb" },
+    ]
+    assert model.data_sources == [
+        bloodpbi.model.DataSource {
+            name: "LegacySql"
+            kind: "provider"
+            description: "Legacy warehouse"
+            lineage_tag: "ds-1"
+            connection_string: "Provider=SQLNCLI11;Server=sql01"
+            provider: "System.Data.SqlClient"
+            impersonation_mode: "impersonateServiceAccount"
+            annotations: [bloodpbi.model.Annotation { name: "Env", value: "Prod" }]
+        },
+        bloodpbi.model.DataSource {
+            name: "SQL/sql01;DW"
+            kind: "structured"
+            description: "Structured DW"
+            lineage_tag: "ds-2"
+            protocol: "tds"
+            address_json: "{\"server\":\"sql01\",\"database\":\"DW\"}"
+            credential_json: "{\"AuthenticationKind\":\"OAuth2\",\"EncryptConnection\":true}"
+            options_json: "{\"commandTimeout\":\"00:10:00\"}"
+            context_expression: "let\n  src = 1\nin\n  src"
+        },
+    ]
+    assert model.tables[0].refresh_policy == .Some(bloodpbi.model.RefreshPolicy {
+        policy_type: "basic"
+        rolling_window_granularity: "year"
+        rolling_window_periods: 5
+        incremental_granularity: "month"
+        incremental_periods: 3
+        incremental_periods_offset: -1
+        polling_expression: "let MaxDate = List.Max(Sales[ModifiedDate]) in MaxDate"
+        source_expression: "let\n  Source = Sql.Database(\"sql01\", \"DW\")\nin\n  Source"
+    })
+    assert model.tables[0].partitions[0] == bloodpbi.model.Partition {
+        name: "2024Q1"
+        kind: .PolicyRange
+        mode: .Import
+        policy_start: "2024-01-01T00:00:00"
+        policy_end: "2024-04-01T00:00:00"
+        policy_granularity: "quarter"
+        annotations: [bloodpbi.model.Annotation { name: "PartTag", value: "Q1" }]
+    }
+    let param_col = model.tables[1].columns[0].clone()
+    assert param_col.group_by_columns == ["Metric Fields"]
+    assert param_col.extended_properties == [
+        bloodpbi.model.ExtendedProperty { kind: "json", name: "ParameterMetadata", value: "{\"version\":3,\"kind\":2}" },
+        bloodpbi.model.ExtendedProperty { kind: "string", name: "DisplayHint", value: "Slicer" },
+    ]
+    assert model.tables[2].calculation_group == .Some(bloodpbi.model.CalculationGroup {
+        precedence: 20
+        description: "Time calcs"
+        multiple_or_empty_selection_expression: "SELECTEDMEASURE()"
+        multiple_or_empty_selection_format_string_expression: "\"#,0\""
+        multiple_or_empty_selection_description: "Fallback when multiple selected"
+        no_selection_expression: "CALCULATE(SELECTEDMEASURE(), Sales[Amount] > 0)"
+        no_selection_format_string_expression: "\"0.0%\""
+        no_selection_description: "Default when nothing selected"
+    })
+    assert model.tables[2].calculation_items[0].annotations == [bloodpbi.model.Annotation { name: "CalcTag", value: "Time" }]
+    assert model.perspectives == [bloodpbi.model.Perspective {
+        name: "Executive"
+        description: "Exec view"
+        tables: [
+            bloodpbi.model.PerspectiveTable {
+                table: "Sales"
+                columns: ["Amount"]
+                measures: ["Total Sales"]
+                hierarchies: ["Calendar"]
+                annotations: [bloodpbi.model.Annotation { name: "PTableTag", value: "1" }]
+            },
+            bloodpbi.model.PerspectiveTable { table: "Time Intelligence", include_all: true },
+        ]
+        annotations: [bloodpbi.model.Annotation { name: "PerspTag", value: "Exec" }]
+    }]
+    assert model.cultures.len() == 1
+    assert model.cultures[0].name == "fr-FR"
+    assert model.cultures[0].linguistic_metadata == "{\"Version\":\"1.0.0\",\"Language\":\"fr-FR\"}"
+    assert model.cultures[0].translations.len() == 9
+    assert model.cultures[0].annotations == [bloodpbi.model.Annotation { name: "Locale", value: "FR" }]
+    assert model.functions == [bloodpbi.model.DaxFunction {
+        name: "AddTax"
+        expression: "( amount : NUMERIC VAL, rate : DOUBLE VAL ) =>\n    amount * ( 1 + rate )"
+        description: "Adds tax"
+        lineage_tag: "fn-1"
+        annotations: [bloodpbi.model.Annotation { name: "Group", value: "Math" }]
     }]
 }

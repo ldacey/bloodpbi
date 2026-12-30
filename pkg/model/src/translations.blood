@@ -1,0 +1,66 @@
+/// Groups the translations of a culture by the object that they translate.
+namespace bloodpbi.model
+
+/// One translated object with the positions of its translations and of its child objects. The first
+/// node of a tree is the model.
+@derive(Eq, Show)
+pub struct TranslationNode {
+    pub object_kind: str
+    pub name: str = ""
+    pub entries: Vec<u64> = []
+    pub children: Vec<u64> = []
+}
+
+/// Every translated object of a culture, in the order of its first translation.
+@derive(Eq, Show)
+pub struct TranslationTree {
+    pub nodes: Vec<TranslationNode>
+}
+
+/// The positions of the child objects of one kind.
+pub fn TranslationTree.children_of(tree: TranslationTree, parent: u64, object_kind: str) -> Vec<u64> {
+    [child for child in tree.nodes[parent].children if tree.nodes[child].object_kind == object_kind]
+}
+
+/// Groups translations in one pass. A translation of an unknown object kind is left out.
+pub fn group_translations(translations: [ObjectTranslation]) -> TranslationTree {
+    let tree = TranslationTree { nodes: [TranslationNode { object_kind: "model" }] }
+    let positions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for index in 0..translations.len() {
+        let item: view ObjectTranslation = translations[index]
+        let node = match item.object_kind {
+            "model" => 0,
+            "perspective" => find_or_add_node(mut tree, mut positions, 0, "perspective", item.name),
+            "table" => find_or_add_node(mut tree, mut positions, 0, "table", item.table),
+            "column" | "measure" | "hierarchy" => {
+                let table = find_or_add_node(mut tree, mut positions, 0, "table", item.table)
+                find_or_add_node(mut tree, mut positions, table, item.object_kind, item.name)
+            }
+            "level" => {
+                let table = find_or_add_node(mut tree, mut positions, 0, "table", item.table)
+                let hierarchy = find_or_add_node(mut tree, mut positions, table, "hierarchy", item.parent)
+                find_or_add_node(mut tree, mut positions, hierarchy, "level", item.name)
+            }
+            _ => continue,
+        }
+        tree.nodes[node].entries.push(index)
+    }
+    tree
+}
+
+priv fn find_or_add_node(
+    mut tree: TranslationTree,
+    mut positions: std.BTreeMap<str, u64>,
+    parent: u64,
+    object_kind: str,
+    name: str,
+) -> u64 {
+    let key = "$parent $object_kind $name"
+    if positions.get_cloned(key) is .Some(position) { return position }
+
+    let position = tree.nodes.len()
+    tree.nodes.push(TranslationNode { object_kind: object_kind.clone(), name: name.clone() })
+    tree.nodes[parent].children.push(position)
+    positions.insert(key, position)
+    position
+}

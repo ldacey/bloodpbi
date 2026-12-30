@@ -209,8 +209,17 @@ jobs:
           blood build bloodpbi.cabi --target wasm32-unknown-unknown --emit cdylib -o build/bloodpbi.wasm
           if ($LASTEXITCODE -ne 0) { throw "Wasm build failed" }
 
+      - name: Build Dax.Vpax reader oracle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          uv run python tests/vpax_oracle.py build
+          if ($LASTEXITCODE -ne 0) { throw "vpax_oracle build failed" }
+
       - name: Run cross-platform Python differential suites
         shell: pwsh
+        env:
+          VPAX_ORACLE_REQUIRED: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           uv run --with pytest --with duckdb --with fsspec --with pyarrow --with polars --with xpress9 --with pbixray pytest -v tests/test_cabi_harness.py tests/test_external_judges.py tests/test_vpax_judges.py tests/test_mit_corpus.py tests/test_model_judges.py tests/test_parquet_v2.py tests/test_arrow_c_stream.py

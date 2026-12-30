@@ -72,6 +72,14 @@ const name = copyText(basename(artifactPath));
 const input = copyIn(readFileSync(artifactPath));
 if (tableName === undefined) {
   writeOutput(fillBuffer("bloodpbi_inspect_bytes_into", ...name, 0, 0, ...input));
+} else if (tableName === "--inspect") {
+  const hint = format ? copyText(format) : [0, 0];
+  writeOutput(fillBuffer("bloodpbi_inspect_bytes_into", ...name, ...hint, ...input));
+} else if (tableName === "--convert-bim") {
+  const hint = format ? copyText(format) : [0, 0];
+  writeOutput(fillBuffer("bloodpbi_convert_bim_into", ...name, ...hint, ...input));
+} else if (tableName === "--vpax") {
+  writeOutput(fillBuffer("bloodpbi_export_vpax_into", ...name, 0, 0, ...input));
 } else {
   streamTable(name, input);
 }

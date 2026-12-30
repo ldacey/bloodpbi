@@ -107,6 +107,21 @@ pub fn convert_tmdl_json_into(name: [u8], kind_hint: [u8], input: [u8], mut out:
     write_result(encode_file_list(bloodpbi.tmdl.emit(model)), mut out)
 }
 
+/// Writes the semantic model of the input as a canonical TMSL model.bim JSON document.
+@export("bloodpbi_convert_bim_into")
+pub fn convert_bim_into(name: [u8], kind_hint: [u8], input: [u8], mut out: [u8]) -> i64 {
+    let artifact = decode_input(name, kind_hint, input) catch { failure => return failure_code(failure) }
+    let .Some(model) = artifact.semantic_model else { return failure_code(.NoModel) }
+    write_result(bloodpbi.export.to_bim_json(model), mut out)
+}
+
+/// Writes the semantic model and VertiPaq storage metrics as an offline .vpax ZIP archive.
+@export("bloodpbi_export_vpax_into")
+pub fn export_vpax_into(name: [u8], kind_hint: [u8], input: [u8], mut out: [u8]) -> i64 {
+    let bytes = export_vpax(name, kind_hint, input) catch { failure => return failure_code(failure) }
+    write_result(bytes, mut out)
+}
+
 /// Writes the differences between two inputs as one JSON object.
 @export("bloodpbi_diff_bytes_into")
 pub fn diff_bytes_into(
@@ -152,6 +167,18 @@ priv fn read_argument(bytes: [u8]) -> str fails { Failure } {
 priv enum TableFormat {
     Ipc
     Parquet
+}
+
+priv fn export_vpax(
+    name: [u8],
+    kind_hint: [u8],
+    input: [u8],
+) -> Vec<u8> fails { Failure } {
+    let artifact = decode_input(name, kind_hint, input)?
+    bloodpbi.export.to_vpax_bytes(artifact) catch {
+        bloodpbi.export.Error.NoModel => fail .NoModel,
+        _ => fail .Export,
+    }
 }
 
 priv fn export_table(

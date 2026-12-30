@@ -82,6 +82,19 @@ priv fn mark_model_uses(mut trace: ColumnTrace, model: bloodpbi.model.SemanticMo
             mark_all_used(mut trace, columns_read_by(index, item.expression, context))
             mark_all_used(mut trace, columns_read_by(index, item.format_string_expression, context))
         }
+        if table.calculation_group is .Some(group) {
+            mark_all_used(mut trace, columns_read_by(index, group.multiple_or_empty_selection_expression, context))
+            mark_all_used(
+                mut trace,
+                columns_read_by(index, group.multiple_or_empty_selection_format_string_expression, context),
+            )
+            mark_all_used(mut trace, columns_read_by(index, group.no_selection_expression, context))
+            mark_all_used(mut trace, columns_read_by(index, group.no_selection_format_string_expression, context))
+        }
+        if table.refresh_policy is .Some(policy) {
+            mark_all_used(mut trace, columns_read_by(index, policy.source_expression, context))
+            mark_all_used(mut trace, columns_read_by(index, policy.polling_expression, context))
+        }
         for partition in table.partitions {
             if partition.kind is .Calculated {
                 mark_all_used(mut trace, columns_read_by(index, partition.expression, .CalculatedTable))
@@ -115,9 +128,12 @@ priv fn mark_model_uses(mut trace: ColumnTrace, model: bloodpbi.model.SemanticMo
             mark_all_used(mut trace, columns_read_by(index, permission.filter_expression, context))
         }
     }
+    for function in model.functions {
+        mark_all_used(mut trace, columns_read_by(index, function.expression, .Model))
+    }
 }
 
-/// The columns one column needs: those its expression reads and the one it sorts by.
+/// The columns one column needs: those its expression reads, the one it sorts by and any grouping columns.
 priv fn column_dependencies(model: bloodpbi.model.SemanticModel, index: ModelIndex, column: u64) -> Vec<u64> {
     let location = index.locations[column]
     let table = model.tables[location.table_index]
@@ -131,6 +147,13 @@ priv fn column_dependencies(model: bloodpbi.model.SemanticModel, index: ModelInd
     if !source.sort_by_column.is_empty() {
         if find_column_number(index, table.name, source.sort_by_column) is .Some(sort_column) {
             dependencies.push(sort_column)
+        }
+    }
+    for group_column_name in source.group_by_columns {
+        if !group_column_name.is_empty() {
+            if find_column_number(index, table.name, group_column_name) is .Some(group_column) {
+                dependencies.push(group_column)
+            }
         }
     }
     dependencies

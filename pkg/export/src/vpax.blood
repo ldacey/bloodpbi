@@ -1,0 +1,927 @@
+/// Encodes a decoded Power BI artifact as a VertiPaq Analyzer (.vpax) OPC ZIP archive.
+namespace bloodpbi.export
+
+/// Open Packaging Conventions content-types manifest required by System.IO.Packaging in Dax.Vpax.
+priv const VPAX_CONTENT_TYPES_XML: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"json\" ContentType=\"application/json\" /><Default Extension=\"bim\" ContentType=\"application/json\" /><Default Extension=\"txt\" ContentType=\"text/plain\" /></Types>"
+
+/// Combined model and storage view of one column for VPAX serialization.
+priv struct VpaxColumn {
+    id: u64
+    table: str
+    column: bloodpbi.model.Column
+    footprint: bloodpbi.model.ColumnFootprint
+}
+
+/// Numbered partition entry with its DaxModel.json reference identifier.
+priv struct VpaxPartition {
+    id: u64
+    number: u64
+    partition: bloodpbi.model.Partition
+}
+
+/// Combined model and storage view of one table for VPAX serialization.
+priv struct VpaxTable {
+    id: u64
+    table: bloodpbi.model.Table
+    columns: Vec<VpaxColumn>
+    partitions: Vec<VpaxPartition>
+    row_count: u64
+    partition_count: u64
+    relationship_bytes: u64
+    user_hierarchy_bytes: u64
+    relationships: Vec<bloodpbi.model.ObjectFootprint>
+    user_hierarchies: Vec<bloodpbi.model.ObjectFootprint>
+    columns_total_bytes: u64
+    total_bytes: u64
+}
+
+/// Combined measure with its owning table name for flat VPAX arrays.
+priv struct VpaxMeasure {
+    table: str
+    measure: bloodpbi.model.Measure
+}
+
+/// Resolved relationship with optional Dax.Metadata column reference identifiers and byte charges.
+priv struct VpaxRelationship {
+    relationship: bloodpbi.model.Relationship
+    from_column_id: Option<u64>
+    to_column_id: Option<u64>
+    used_size_from: u64
+    used_size_to: u64
+}
+
+/// Grouped role table and column permissions for DaxModel.json.
+priv struct VpaxTablePermission {
+    table: str
+    table_id: Option<u64>
+    filter_expression: str
+    metadata_permission: str
+    column_permissions: Vec<bloodpbi.model.ColumnPermission>
+}
+
+/// Encodes an artifact as a standard .vpax OPC ZIP archive containing DaxModel.json and DaxVpaView.json.
+pub fn to_vpax_bytes(artifact: bloodpbi.model.Artifact) -> Vec<u8> fails { Error } {
+    if artifact.semantic_model.is_none() && artifact.storage.is_none() { fail .NoModel }
+
+    let model = match artifact.semantic_model {
+        .Some(present) => present,
+        .None => bloodpbi.model.SemanticModel { name: artifact.name.clone() },
+    }
+    let storage = match artifact.storage {
+        .Some(present) => present,
+        .None => bloodpbi.model.StorageSummary {},
+    }
+
+    let compatibility_mode = vpax_compatibility_mode(artifact.kind)
+    let next_id: u64 = 2
+    let tables: Vec<VpaxTable> = []
+    let flat_columns: Vec<VpaxColumn> = []
+    let measures: Vec<VpaxMeasure> = []
+    let used_storage_tables: Vec<bool> = Vec.filled(storage.tables.len(), false)
+    let total_size: u64 = 0
+
+    for table in model.tables {
+        let storage_index = find_storage_table(storage, table.name)
+        let footprint = match storage_index {
+            .Some(index) => {
+                used_storage_tables[index] = true
+                storage.tables[index].clone()
+            }
+            .None => bloodpbi.model.TableFootprint { table: table.name.clone() },
+        }
+        let table_id = next_id
+        next_id += 1
+        let table_columns: Vec<VpaxColumn> = []
+        let table_columns_size = collect_table_columns(table, footprint, mut next_id, mut table_columns, mut flat_columns)
+        let table_partitions = build_vpax_partitions(table, table_columns, mut next_id)
+        let table_total = table_columns_size
+            .saturating_add(footprint.relationship_bytes)
+            .saturating_add(footprint.user_hierarchy_bytes)
+        total_size = total_size.saturating_add(table_total)
+        let partition_count = if footprint.partition_count > 0 {
+            footprint.partition_count
+        } else {
+            table.partitions.len()
+        }
+        tables.push(VpaxTable {
+            id: table_id
+            table: table.clone()
+            columns: table_columns
+            partitions: table_partitions
+            row_count: footprint.row_count
+            partition_count
+            relationship_bytes: footprint.relationship_bytes
+            user_hierarchy_bytes: footprint.user_hierarchy_bytes
+            relationships: footprint.relationships.clone()
+            user_hierarchies: footprint.user_hierarchies.clone()
+            columns_total_bytes: table_columns_size
+            total_bytes: table_total
+        })
+        for measure in table.measures {
+            measures.push(VpaxMeasure { table: table.name.clone(), measure: measure.clone() })
+        }
+    }
+
+    for index in 0..storage.tables.len() {
+        if used_storage_tables[index] { continue }
+        let footprint = storage.tables[index]
+        let table_id = next_id
+        next_id += 1
+        let synthetic_table = bloodpbi.model.Table { name: footprint.table.clone() }
+        let table_columns: Vec<VpaxColumn> = []
+        let table_columns_size: u64 = 0
+        for column_footprint in footprint.columns {
+            table_columns_size = table_columns_size.saturating_add(column_footprint.total_bytes())
+            let col_id = next_id
+            next_id += 1
+            let vpax_column = VpaxColumn {
+                id: col_id
+                table: footprint.table.clone()
+                column: bloodpbi.model.Column { name: column_footprint.column.clone() }
+                footprint: column_footprint.clone()
+            }
+            table_columns.push(vpax_column.clone())
+            flat_columns.push(vpax_column)
+        }
+        let table_partitions = build_vpax_partitions(synthetic_table, table_columns, mut next_id)
+        let table_total = table_columns_size
+            .saturating_add(footprint.relationship_bytes)
+            .saturating_add(footprint.user_hierarchy_bytes)
+        total_size = total_size.saturating_add(table_total)
+        tables.push(VpaxTable {
+            id: table_id
+            table: synthetic_table
+            columns: table_columns
+            partitions: table_partitions
+            row_count: footprint.row_count
+            partition_count: footprint.partition_count
+            relationship_bytes: footprint.relationship_bytes
+            user_hierarchy_bytes: footprint.user_hierarchy_bytes
+            relationships: footprint.relationships.clone()
+            user_hierarchies: footprint.user_hierarchies.clone()
+            columns_total_bytes: table_columns_size
+            total_bytes: table_total
+        })
+    }
+
+    let relationships = build_vpax_relationships(tables, model.relationships)
+    let dax_model = encode_dax_model_json(model, compatibility_mode, tables, relationships, total_size, mut next_id)
+    let dax_vpa_view = encode_dax_vpa_view_json(tables, flat_columns, measures, relationships)
+
+    let archive = zip.Archive.new()
+    archive.put("DaxModel.json", dax_model, .Deflated) catch { cause => fail .Archive { cause } }
+    archive.put("DaxVpaView.json", dax_vpa_view, .Deflated) catch { cause => fail .Archive { cause } }
+    if artifact.semantic_model is .Some(present) {
+        let model_bim = std.bytes.of_str(bloodpbi.tmsl.emit(present))
+        archive.put("Model.bim", model_bim, .Deflated) catch { cause => fail .Archive { cause } }
+        if !compatibility_mode.is_empty() {
+            archive.put("CompatabilityMode.txt", compatibility_mode, .Deflated) catch { cause => fail .Archive { cause } }
+        }
+    }
+    archive.put("[Content_Types].xml", VPAX_CONTENT_TYPES_XML, .Deflated) catch { cause => fail .Archive { cause } }
+    archive.to_bytes()
+}
+
+/// The TOM compatibility mode of an artifact, or an empty string when its format does not name one.
+priv fn vpax_compatibility_mode(kind: bloodpbi.model.ArtifactKind) -> str {
+    match kind {
+        .Pbix | .Pbit | .Pbip => "PowerBI",
+        _ => "",
+    }
+}
+
+priv fn find_storage_table(storage: bloodpbi.model.StorageSummary, name: str) -> Option<u64> {
+    storage.tables.find_index { item => bloodpbi.model.eq_ignore_ascii_case(item.table, name) }
+}
+
+priv fn find_storage_column(footprint: bloodpbi.model.TableFootprint, name: str) -> Option<u64> {
+    footprint.columns.find_index { item => bloodpbi.model.eq_ignore_ascii_case(item.column, name) }
+}
+
+priv fn collect_table_columns(
+    table: bloodpbi.model.Table,
+    footprint: bloodpbi.model.TableFootprint,
+    mut next_id: u64,
+    mut table_out: Vec<VpaxColumn>,
+    mut flat_out: Vec<VpaxColumn>,
+) -> u64 {
+    let used: Vec<bool> = Vec.filled(footprint.columns.len(), false)
+    let total: u64 = 0
+    for column in table.columns {
+        let column_footprint = match find_storage_column(footprint, column.name) {
+            .Some(index) => {
+                used[index] = true
+                footprint.columns[index].clone()
+            }
+            .None => bloodpbi.model.ColumnFootprint { column: column.name.clone() },
+        }
+        total = total.saturating_add(column_footprint.total_bytes())
+        let col_id = next_id
+        next_id += 1
+        let entry = VpaxColumn {
+            id: col_id
+            table: table.name.clone()
+            column: column.clone()
+            footprint: column_footprint
+        }
+        table_out.push(entry.clone())
+        flat_out.push(entry)
+    }
+    for index in 0..footprint.columns.len() {
+        if used[index] { continue }
+        let column_footprint = footprint.columns[index]
+        total = total.saturating_add(column_footprint.total_bytes())
+        let col_id = next_id
+        next_id += 1
+        let entry = VpaxColumn {
+            id: col_id
+            table: table.name.clone()
+            column: bloodpbi.model.Column { name: column_footprint.column.clone() }
+            footprint: column_footprint.clone()
+        }
+        table_out.push(entry.clone())
+        flat_out.push(entry)
+    }
+    total
+}
+
+/// Numbers the partitions of the model, then the partitions that only the footprints name.
+priv fn build_vpax_partitions(
+    table: bloodpbi.model.Table,
+    columns: Vec<VpaxColumn>,
+    mut next_id: u64,
+) -> Vec<VpaxPartition> {
+    let partitions = table.partitions.clone()
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for partition in table.partitions {
+        names.insert(partition.name.clone())
+    }
+    for entry in columns {
+        for part in entry.footprint.partitions {
+            if part.partition.is_empty() || names.contains(part.partition) { continue }
+            names.insert(part.partition.clone())
+            partitions.push(bloodpbi.model.Partition { name: part.partition.clone() })
+        }
+    }
+
+    let first_id = next_id
+    next_id += partitions.len()
+    [VpaxPartition { id: first_id + number, number, partition: partitions[number].clone() } for number in 0..partitions.len()]
+}
+
+priv fn find_vpax_table_index(tables: Vec<VpaxTable>, table_name: str) -> Option<u64> {
+    tables.find_index { entry => bloodpbi.model.eq_ignore_ascii_case(entry.table.name, table_name) }
+}
+
+priv fn find_vpax_table_id(tables: Vec<VpaxTable>, table_name: str) -> Option<u64> {
+    let .Some(index) = find_vpax_table_index(tables, table_name) else { return .None }
+    .Some(tables[index].id)
+}
+
+priv fn find_vpax_table_column_id(entry: VpaxTable, column_name: str) -> Option<u64> {
+    let .Some(index) = entry.columns.find_index({ col =>
+        bloodpbi.model.eq_ignore_ascii_case(col.column.name, column_name)
+    }) else {
+        return .None
+    }
+    .Some(entry.columns[index].id)
+}
+
+priv fn find_vpax_column_id(tables: Vec<VpaxTable>, table_name: str, column_name: str) -> Option<u64> {
+    let .Some(table_index) = find_vpax_table_index(tables, table_name) else { return .None }
+    find_vpax_table_column_id(tables[table_index], column_name)
+}
+
+/// The measured bytes of the relationship or hierarchy with this name, or 0 when none were measured.
+priv fn find_used_bytes(objects: Vec<bloodpbi.model.ObjectFootprint>, name: str) -> u64 {
+    if name.is_empty() { return 0 }
+    let .Some(index) = objects.find_index({ item => bloodpbi.model.eq_ignore_ascii_case(item.name, name) }) else { return 0 }
+    objects[index].used_bytes
+}
+
+priv fn build_vpax_relationships(
+    tables: Vec<VpaxTable>,
+    relationships: Vec<bloodpbi.model.Relationship>,
+) -> Vec<VpaxRelationship> {
+    let resolved: Vec<VpaxRelationship> = []
+    for relationship in relationships {
+        let from_table_index = find_vpax_table_index(tables, relationship.from_table)
+        let to_table_index = find_vpax_table_index(tables, relationship.to_table)
+        let from_column_id = find_vpax_column_id(tables, relationship.from_table, relationship.from_column)
+        let to_column_id = find_vpax_column_id(tables, relationship.to_table, relationship.to_column)
+        let used_size_from: u64 = 0
+        let used_size_to: u64 = 0
+        if from_table_index is .Some(index) {
+            used_size_from = find_used_bytes(tables[index].relationships, relationship.name)
+        }
+        if to_table_index is .Some(index) && from_table_index != to_table_index {
+            used_size_to = find_used_bytes(tables[index].relationships, relationship.name)
+        }
+        resolved.push(VpaxRelationship {
+            relationship: relationship.clone()
+            from_column_id
+            to_column_id
+            used_size_from
+            used_size_to
+        })
+    }
+    resolved
+}
+
+priv fn encode_dax_model_json(
+    model: bloodpbi.model.SemanticModel,
+    compatibility_mode: str,
+    tables: Vec<VpaxTable>,
+    relationships: Vec<VpaxRelationship>,
+    total_size: u64,
+    mut next_id: u64,
+) -> str {
+    let json = new_json()
+    open_json(mut json, '{')
+    put_id(mut json, 1)
+    put_text(mut json, "DaxModelVersion", "1.10.0")
+    put_text(mut json, "ExtractorApp", "bloodpbi")
+    put_text(mut json, "DaxModelLib", "Dax.Metadata")
+    put_text(mut json, "ModelName", model.name)
+    put_text(mut json, "Description", model.description)
+    put_text(mut json, "Culture", model.culture)
+    put_count(mut json, "CompatibilityLevel", model.compatibility_level)
+    put_nullable_text(mut json, "CompatibilityMode", compatibility_mode)
+    put_integer(mut json, "DefaultMode", model.default_mode.tmschema_code())
+    put_count(mut json, "TotalSize", total_size)
+
+    put_key(mut json, "Tables")
+    open_json(mut json, '[')
+    for entry in tables {
+        open_json(mut json, '{')
+        put_vpax_table_fields(mut json, entry, mut next_id)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_key(mut json, "Relationships")
+    open_json(mut json, '[')
+    for entry in relationships {
+        if entry.from_column_id.is_none() || entry.to_column_id.is_none() { continue }
+        open_json(mut json, '{')
+        let rel_id = next_id
+        next_id += 1
+        put_id(mut json, rel_id)
+        put_vpax_dax_relationship_fields(mut json, entry)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_key(mut json, "Roles")
+    open_json(mut json, '[')
+    for role in model.roles {
+        open_json(mut json, '{')
+        put_vpax_role_fields(mut json, role, tables, mut next_id)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_key(mut json, "Functions")
+    open_json(mut json, '[')
+    for function in model.functions {
+        open_json(mut json, '{')
+        let fn_id = next_id
+        next_id += 1
+        put_id(mut json, fn_id)
+        put_ref(mut json, "Model", 1)
+        put_text(mut json, "FunctionName", function.name)
+        put_text(mut json, "FunctionExpression", function.expression)
+        put_text(mut json, "Description", function.description)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    close_json(mut json, '}')
+    finish_json(json)
+}
+
+priv fn encode_dax_vpa_view_json(
+    tables: Vec<VpaxTable>,
+    columns: Vec<VpaxColumn>,
+    measures: Vec<VpaxMeasure>,
+    relationships: Vec<VpaxRelationship>,
+) -> str {
+    let json = new_json()
+    open_json(mut json, '{')
+    put_objects(mut json, "Tables", tables) { mut json, entry =>
+        put_text(mut json, "TableName", entry.table.name)
+        put_count(mut json, "RowsCount", entry.row_count)
+        put_count(mut json, "PartitionsCount", entry.partition_count)
+        put_count(mut json, "ReferentialIntegrityViolationCount", 0)
+        put_flag(mut json, "IsHidden", entry.table.is_hidden)
+        put_flag(mut json, "IsPrivate", entry.table.is_private)
+        put_text(mut json, "Description", entry.table.description)
+        put_count(mut json, "ColumnsSize", entry.columns_total_bytes)
+        put_count(mut json, "ColumnsTotalSize", entry.columns_total_bytes)
+        put_count(mut json, "RelationshipsSize", entry.relationship_bytes)
+        put_count(mut json, "UserHierarchiesSize", entry.user_hierarchy_bytes)
+        put_count(mut json, "TableSize", entry.total_bytes)
+        put_count(mut json, "TotalSize", entry.total_bytes)
+    }
+    put_objects(mut json, "Columns", columns) { mut json, entry =>
+        put_text(mut json, "TableName", entry.table)
+        put_text(mut json, "ColumnName", entry.column.name)
+        put_text(mut json, "FullColumnName", "'${entry.table}'[${entry.column.name}]")
+        put_text(mut json, "DataType", vpax_data_type_name(entry.column.data_type))
+        put_text(mut json, "ColumnType", vpax_column_type_name(entry.column.kind))
+        put_nullable_text(mut json, "Encoding", resolved_vpax_encoding(entry.footprint))
+        put_text(mut json, "EncodingHint", entry.footprint.encoding_hint)
+        put_count(mut json, "ColumnCardinality", entry.footprint.distinct_count)
+        put_count(mut json, "DataSize", entry.footprint.data_bytes)
+        put_count(mut json, "DictionarySize", entry.footprint.dictionary_bytes)
+        put_count(mut json, "HierarchiesSize", entry.footprint.hierarchy_bytes)
+        put_count(mut json, "TotalSize", entry.footprint.total_bytes())
+        put_count(mut json, "SegmentsCount", entry.footprint.segment_count)
+        put_count(mut json, "PartitionsCount", entry.footprint.partition_count)
+        put_count(mut json, "MaxBitWidth", entry.footprint.max_bit_width)
+        put_count(mut json, "PackedRowCount", entry.footprint.packed_row_count)
+        put_count(mut json, "RleRowCount", entry.footprint.rle_row_count)
+        put_flag(mut json, "HasNulls", entry.footprint.has_nulls)
+        put_flag(mut json, "IsHidden", entry.column.is_hidden)
+        put_flag(mut json, "IsKey", entry.column.is_key)
+        put_flag(mut json, "IsNullable", entry.column.is_nullable)
+    }
+    put_objects(mut json, "Measures", measures) { mut json, entry => put_vpax_measure_fields(mut json, entry) }
+    put_objects(mut json, "Relationships", relationships) { mut json, entry =>
+        put_vpax_view_relationship_fields(mut json, entry)
+    }
+    close_json(mut json, '}')
+    finish_json(json)
+}
+
+priv fn vpax_table_type(table: bloodpbi.model.Table) -> str {
+    if is_calculation_group_table(table) {
+        return "CalculationGroup"
+    }
+    if table.partitions.any({ partition => partition.kind is .Calculated }) {
+        return "CalculatedTable"
+    }
+    ""
+}
+
+priv fn is_calculation_group_table(table: bloodpbi.model.Table) -> bool {
+    table.calculation_group.is_some() || !table.calculation_items.is_empty()
+}
+
+/// Returns the DAX expression of a calculated table partition, or an empty string for other tables.
+priv fn calculated_table_expression(table: bloodpbi.model.Table) -> str {
+    for partition in table.partitions {
+        if partition.kind is .Calculated && !partition.expression.is_empty() {
+            return partition.expression.clone()
+        }
+    }
+    ""
+}
+
+priv fn put_vpax_table_fields(mut json: JsonWriter, entry: VpaxTable, mut next_id: u64) {
+    put_id(mut json, entry.id)
+    put_ref(mut json, "Model", 1)
+    put_text(mut json, "TableName", entry.table.name)
+    put_nullable_text(mut json, "TableType", vpax_table_type(entry.table))
+    put_nullable_text(mut json, "TableExpression", calculated_table_expression(entry.table))
+    put_text(mut json, "Description", entry.table.description)
+    put_text(mut json, "DataCategory", entry.table.data_category)
+    put_flag(mut json, "IsHidden", entry.table.is_hidden)
+    put_flag(mut json, "IsPrivate", entry.table.is_private)
+    put_count(mut json, "RowsCount", entry.row_count)
+    put_count(mut json, "PartitionsCount", entry.partition_count)
+    put_count(mut json, "ReferentialIntegrityViolationCount", 0)
+    put_count(mut json, "RelationshipsSize", entry.relationship_bytes)
+    put_count(mut json, "UserHierarchiesSize", entry.user_hierarchy_bytes)
+    put_count(mut json, "ColumnsTotalSize", entry.columns_total_bytes)
+    put_count(mut json, "TotalSize", entry.total_bytes)
+    if is_calculation_group_table(entry.table) {
+        put_vpax_calculation_group(mut json, entry.table, mut next_id)
+    }
+
+    put_key(mut json, "Partitions")
+    open_json(mut json, '[')
+    for part in entry.partitions {
+        open_json(mut json, '{')
+        put_id(mut json, part.id)
+        put_ref(mut json, "Table", entry.id)
+        put_text(mut json, "PartitionName", part.partition.name)
+        put_count(mut json, "PartitionNumber", part.number)
+        put_integer(mut json, "State", 1)
+        put_integer(mut json, "Type", part.partition.kind.tmschema_code())
+        put_integer(mut json, "Mode", part.partition.mode.tmschema_code())
+        put_text(mut json, "QueryDefinition", part.partition.expression)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_key(mut json, "Columns")
+    open_json(mut json, '[')
+    for column_entry in entry.columns {
+        open_json(mut json, '{')
+        put_vpax_column_fields(mut json, entry, column_entry, mut next_id)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_key(mut json, "Measures")
+    open_json(mut json, '[')
+    for measure in entry.table.measures {
+        open_json(mut json, '{')
+        let measure_id = next_id
+        next_id += 1
+        put_id(mut json, measure_id)
+        put_ref(mut json, "Table", entry.id)
+        put_text(mut json, "MeasureName", measure.name)
+        put_text(mut json, "MeasureExpression", measure.expression)
+        put_nullable_text(mut json, "FormatStringExpression", measure.format_string_expression)
+        put_text(mut json, "DisplayFolder", measure.display_folder)
+        put_text(mut json, "Description", measure.description)
+        put_text(mut json, "FormatString", measure.format_string)
+        put_text(mut json, "DataType", vpax_data_type_name(measure.data_type))
+        put_flag(mut json, "IsHidden", measure.is_hidden)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_key(mut json, "UserHierarchies")
+    open_json(mut json, '[')
+    for hierarchy in entry.table.hierarchies {
+        open_json(mut json, '{')
+        let hierarchy_id = next_id
+        next_id += 1
+        put_id(mut json, hierarchy_id)
+        put_ref(mut json, "Table", entry.id)
+        put_text(mut json, "HierarchyName", hierarchy.name)
+        put_flag(mut json, "IsHidden", hierarchy.is_hidden)
+        put_count(mut json, "UsedSize", find_used_bytes(entry.user_hierarchies, hierarchy.name))
+        put_key(mut json, "Levels")
+        open_json(mut json, '[')
+        for level in hierarchy.levels {
+            if find_vpax_table_column_id(entry, level.column) is .Some(level_col_id) {
+                open_json(mut json, '{')
+                put_text(mut json, r"$ref", "$level_col_id")
+                close_json(mut json, '}')
+            }
+        }
+        close_json(mut json, ']')
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+}
+
+/// Writes the CalculationGroup object and its CalculationItems for a calculation group table.
+priv fn put_vpax_calculation_group(mut json: JsonWriter, table: bloodpbi.model.Table, mut next_id: u64) {
+    let group = match table.calculation_group {
+        .Some(present) => present,
+        .None => bloodpbi.model.CalculationGroup {},
+    }
+    let group_id = next_id
+    next_id += 1
+    put_key(mut json, "CalculationGroup")
+    open_json(mut json, '{')
+    put_id(mut json, group_id)
+    put_integer(mut json, "Precedence", group.precedence)
+    put_nullable_text(mut json, "Description", group.description)
+    put_nullable_text(mut json, "MultipleOrEmptySelectionExpression", group.multiple_or_empty_selection_expression)
+    put_nullable_text(
+        mut json,
+        "MultipleOrEmptySelectionExpressionDescription",
+        group.multiple_or_empty_selection_description,
+    )
+    put_nullable_text(
+        mut json,
+        "MultipleOrEmptySelectionFormatStringExpression",
+        group.multiple_or_empty_selection_format_string_expression,
+    )
+    put_nullable_text(mut json, "NoSelectionExpression", group.no_selection_expression)
+    put_nullable_text(mut json, "NoSelectionExpressionDescription", group.no_selection_description)
+    put_nullable_text(
+        mut json,
+        "NoSelectionFormatStringExpression",
+        group.no_selection_format_string_expression,
+    )
+    put_key(mut json, "CalculationItems")
+    open_json(mut json, '[')
+    for item in table.calculation_items {
+        open_json(mut json, '{')
+        let item_id = next_id
+        next_id += 1
+        put_id(mut json, item_id)
+        put_text(mut json, "ItemName", item.name)
+        put_nullable_text(mut json, "ItemExpression", item.expression)
+        put_nullable_text(mut json, "FormatStringDefinition", item.format_string_expression)
+        put_nullable_text(mut json, "Description", item.description)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+    close_json(mut json, '}')
+}
+
+/// How the segments of a partition store their rows, or an empty string when that is not known.
+priv fn vpax_segment_compression_type(footprint: bloodpbi.model.PartitionFootprint) -> str {
+    if footprint.rle_row_count > 0 && footprint.packed_row_count > 0 { return "HYBRID" }
+    if footprint.rle_row_count > 0 { return "RLE" }
+    if footprint.packed_row_count > 0 { "BITPACKED" } else { "" }
+}
+
+priv fn put_vpax_column_fields(
+    mut json: JsonWriter,
+    table_entry: VpaxTable,
+    entry: VpaxColumn,
+    mut next_id: u64,
+) {
+    put_id(mut json, entry.id)
+    put_ref(mut json, "Table", table_entry.id)
+    put_text(mut json, "ColumnName", entry.column.name)
+    put_text(mut json, "DataType", vpax_data_type_name(entry.column.data_type))
+    put_text(mut json, "ColumnType", vpax_column_type_name(entry.column.kind))
+    put_flag(mut json, "IsHidden", entry.column.is_hidden)
+    put_flag(mut json, "IsKey", entry.column.is_key)
+    put_flag(mut json, "IsNullable", entry.column.is_nullable)
+    put_flag(mut json, "IsRowNumber", entry.column.kind is .RowNumber)
+    put_flag(
+        mut json,
+        "IsCalculationGroupAttribute",
+        is_calculation_group_table(table_entry.table)
+            && bloodpbi.model.eq_ignore_ascii_case(entry.column.source_column, "Name"),
+    )
+    put_nullable_text(mut json, "Encoding", resolved_vpax_encoding(entry.footprint))
+    put_text(mut json, "EncodingHint", entry.footprint.encoding_hint)
+    put_count(mut json, "ColumnCardinality", entry.footprint.distinct_count)
+    put_count(mut json, "DataSize", entry.footprint.data_bytes)
+    put_count(mut json, "DictionarySize", entry.footprint.dictionary_bytes)
+    put_count(mut json, "HierarchiesSize", entry.footprint.hierarchy_bytes)
+    put_count(mut json, "TotalSize", entry.footprint.total_bytes())
+    put_count(mut json, "SegmentsCount", entry.footprint.segment_count)
+    put_count(mut json, "PartitionsCount", entry.footprint.partition_count)
+    put_count(mut json, "MaxBitWidth", entry.footprint.max_bit_width)
+    put_count(mut json, "PackedRowCount", entry.footprint.packed_row_count)
+    put_count(mut json, "RleRowCount", entry.footprint.rle_row_count)
+    put_flag(mut json, "HasNulls", entry.footprint.has_nulls)
+    put_nullable_text(mut json, "ColumnExpression", entry.column.expression)
+    put_text(mut json, "FormatString", entry.column.format_string)
+    put_text(mut json, "DisplayFolder", entry.column.display_folder)
+    put_text(mut json, "Description", entry.column.description)
+    put_nullable_text(mut json, "SortByColumnName", entry.column.sort_by_column)
+    put_text(mut json, "State", "Ready")
+
+    put_key(mut json, "ColumnHierarchies")
+    open_json(mut json, '[')
+    if entry.footprint.hierarchy_bytes > 0 {
+        open_json(mut json, '{')
+        let ch_id = next_id
+        next_id += 1
+        put_id(mut json, ch_id)
+        put_ref(mut json, "Column", entry.id)
+        put_null(mut json, "StructureName")
+        put_count(mut json, "SegmentNumber", 0)
+        put_count(mut json, "TablePartitionNumber", 0)
+        put_count(mut json, "UsedSize", entry.footprint.hierarchy_bytes)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+
+    put_vpax_column_segments(mut json, table_entry, entry, mut next_id)
+}
+
+/// Writes one entry for each partition of a column, with the measured totals of its segments.
+priv fn put_vpax_column_segments(
+    mut json: JsonWriter,
+    table_entry: VpaxTable,
+    entry: VpaxColumn,
+    mut next_id: u64,
+) {
+    put_key(mut json, "ColumnSegments")
+    open_json(mut json, '[')
+    for part in entry.footprint.partitions {
+        open_json(mut json, '{')
+        put_id(mut json, next_id)
+        next_id += 1
+        put_ref(mut json, "Column", entry.id)
+        if table_entry.partitions.find_index({ item => item.partition.name == part.partition }) is .Some(index) {
+            put_ref(mut json, "Partition", table_entry.partitions[index].id)
+        }
+        put_count(mut json, "SegmentNumber", 0)
+        put_count(mut json, "SegmentsCount", part.segment_count)
+        put_count(mut json, "SegmentRows", part.row_count)
+        put_count(mut json, "UsedSize", part.data_bytes)
+        put_nullable_text(mut json, "CompressionType", vpax_segment_compression_type(part))
+        put_count(mut json, "BitsCount", part.max_bit_width)
+        put_count(mut json, "PackedRowCount", part.packed_row_count)
+        put_count(mut json, "RleRowCount", part.rle_row_count)
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+}
+
+priv fn put_vpax_measure_fields(mut json: JsonWriter, entry: VpaxMeasure) {
+    put_text(mut json, "TableName", entry.table)
+    put_text(mut json, "MeasureName", entry.measure.name)
+    put_text(mut json, "FullMeasureName", "'${entry.table}'[${entry.measure.name}]")
+    put_text(mut json, "MeasureExpression", entry.measure.expression)
+    put_text(mut json, "Description", entry.measure.description)
+    put_text(mut json, "FormatString", entry.measure.format_string)
+    put_nullable_text(mut json, "FormatStringExpression", entry.measure.format_string_expression)
+    put_text(mut json, "DisplayFolder", entry.measure.display_folder)
+    put_text(mut json, "DataType", vpax_data_type_name(entry.measure.data_type))
+    put_flag(mut json, "IsHidden", entry.measure.is_hidden)
+}
+
+priv fn put_vpax_dax_relationship_fields(mut json: JsonWriter, entry: VpaxRelationship) {
+    if entry.from_column_id is .Some(from_id) { put_ref(mut json, "FromColumn", from_id) }
+    put_text(mut json, "FromCardinalityType", vpax_cardinality_name(entry.relationship.from_cardinality))
+    if entry.to_column_id is .Some(to_id) { put_ref(mut json, "ToColumn", to_id) }
+    put_text(mut json, "ToCardinalityType", vpax_cardinality_name(entry.relationship.to_cardinality))
+    put_text(mut json, "FromTableName", entry.relationship.from_table)
+    put_text(mut json, "FromColumnName", entry.relationship.from_column)
+    put_text(mut json, "ToTableName", entry.relationship.to_table)
+    put_text(mut json, "ToColumnName", entry.relationship.to_column)
+    put_flag(mut json, "RelyOnReferentialIntegrity", entry.relationship.relies_on_referential_integrity)
+    put_text(mut json, "JoinOnDateBehavior", "DateAndTime")
+    put_text(mut json, "CrossFilteringBehavior", vpax_cross_filter_name(entry.relationship.cross_filter))
+    put_text(mut json, "Type", "SingleColumn")
+    put_flag(mut json, "IsActive", entry.relationship.is_active)
+    put_text(mut json, "Name", entry.relationship.name)
+    put_text(mut json, "SecurityFilteringBehavior", "OneDirection")
+    put_count(mut json, "UsedSizeFrom", entry.used_size_from)
+    put_count(mut json, "UsedSizeTo", entry.used_size_to)
+    put_count(mut json, "MissingKeys", 0)
+    put_count(mut json, "InvalidRows", 0)
+}
+
+priv fn put_vpax_view_relationship_fields(mut json: JsonWriter, entry: VpaxRelationship) {
+    put_text(mut json, "Name", entry.relationship.name)
+    put_text(mut json, "RelationshipName", entry.relationship.name)
+    put_text(mut json, "FromTableName", entry.relationship.from_table)
+    put_text(mut json, "FromColumnName", entry.relationship.from_column)
+    put_text(mut json, "FromFullColumnName", "'${entry.relationship.from_table}'[${entry.relationship.from_column}]")
+    put_text(mut json, "ToTableName", entry.relationship.to_table)
+    put_text(mut json, "ToColumnName", entry.relationship.to_column)
+    put_text(mut json, "ToFullColumnName", "'${entry.relationship.to_table}'[${entry.relationship.to_column}]")
+    put_text(mut json, "FromCardinality", vpax_cardinality_name(entry.relationship.from_cardinality))
+    put_text(mut json, "FromCardinalityType", vpax_cardinality_name(entry.relationship.from_cardinality))
+    put_text(mut json, "ToCardinality", vpax_cardinality_name(entry.relationship.to_cardinality))
+    put_text(mut json, "ToCardinalityType", vpax_cardinality_name(entry.relationship.to_cardinality))
+    put_text(mut json, "CrossFilteringBehavior", vpax_cross_filter_name(entry.relationship.cross_filter))
+    put_text(mut json, "RelationshipType", "SingleColumn")
+    put_flag(mut json, "IsActive", entry.relationship.is_active)
+    put_flag(mut json, "RelyOnReferentialIntegrity", entry.relationship.relies_on_referential_integrity)
+    put_count(mut json, "UsedSizeFrom", entry.used_size_from)
+    put_count(mut json, "UsedSizeTo", entry.used_size_to)
+    put_count(mut json, "UsedSize", entry.used_size_from.saturating_add(entry.used_size_to))
+}
+
+priv fn put_vpax_role_fields(
+    mut json: JsonWriter,
+    role: bloodpbi.model.Role,
+    tables: Vec<VpaxTable>,
+    mut next_id: u64,
+) {
+    let role_id = next_id
+    next_id += 1
+    put_id(mut json, role_id)
+    put_text(mut json, "RoleName", role.name)
+    put_text(mut json, "Description", role.description)
+    put_text(mut json, "ModelPermission", role.model_permission)
+    let grouped = group_role_permissions(role, tables)
+    put_key(mut json, "TablePermissions")
+    open_json(mut json, '[')
+    for permission in grouped {
+        open_json(mut json, '{')
+        let tp_id = next_id
+        next_id += 1
+        put_id(mut json, tp_id)
+        if permission.table_id is .Some(table_ref_id) {
+            put_ref(mut json, "Table", table_ref_id)
+        }
+        put_text(mut json, "TableName", permission.table)
+        put_text(mut json, "FilterExpression", permission.filter_expression)
+        if !permission.metadata_permission.is_empty() {
+            put_text(mut json, "MetadataPermission", permission.metadata_permission)
+        }
+        put_objects(mut json, "ColumnPermissions", permission.column_permissions) { mut json, column_permission =>
+            put_text(mut json, "ColumnName", column_permission.column)
+            put_text(mut json, "MetadataPermission", column_permission.metadata_permission)
+        }
+        close_json(mut json, '}')
+    }
+    close_json(mut json, ']')
+    put_texts(mut json, "Members", role.member_labels())
+}
+
+/// Groups a role's table and column permissions by table name for DaxModel.json.
+priv fn group_role_permissions(role: bloodpbi.model.Role, tables: Vec<VpaxTable>) -> Vec<VpaxTablePermission> {
+    let grouped: Vec<VpaxTablePermission> = []
+    let used_columns: Vec<bool> = Vec.filled(role.column_permissions.len(), false)
+    for table_permission in role.table_permissions {
+        let table_id = find_vpax_table_id(tables, table_permission.table)
+        if table_id.is_none() { continue }
+        let attached: Vec<bloodpbi.model.ColumnPermission> = []
+        for index in 0..role.column_permissions.len() {
+            if used_columns[index] { continue }
+            if bloodpbi.model.eq_ignore_ascii_case(role.column_permissions[index].table, table_permission.table) {
+                used_columns[index] = true
+                attached.push(role.column_permissions[index].clone())
+            }
+        }
+        grouped.push(VpaxTablePermission {
+            table: table_permission.table.clone()
+            table_id
+            filter_expression: table_permission.filter_expression.clone()
+            metadata_permission: table_permission.metadata_permission.clone()
+            column_permissions: attached
+        })
+    }
+
+    for index in 0..role.column_permissions.len() {
+        if used_columns[index] { continue }
+        let table_name = role.column_permissions[index].table
+        let table_id = find_vpax_table_id(tables, table_name)
+        if table_id.is_none() { continue }
+        let attached: Vec<bloodpbi.model.ColumnPermission> = []
+        for other in index..role.column_permissions.len() {
+            if used_columns[other] { continue }
+            if bloodpbi.model.eq_ignore_ascii_case(role.column_permissions[other].table, table_name) {
+                used_columns[other] = true
+                attached.push(role.column_permissions[other].clone())
+            }
+        }
+        grouped.push(VpaxTablePermission {
+            table: table_name.clone()
+            table_id
+            filter_expression: ""
+            metadata_permission: ""
+            column_permissions: attached
+        })
+    }
+    grouped
+}
+
+priv fn put_id(mut json: JsonWriter, id: u64) {
+    put_text(mut json, r"$id", "$id")
+}
+
+priv fn put_ref(mut json: JsonWriter, key: str, id: u64) {
+    put_object(mut json, key) { mut inner =>
+        put_text(mut inner, r"$ref", "$id")
+    }
+}
+
+priv fn put_nullable_text(mut json: JsonWriter, key: str, value: str) {
+    if value.is_empty() {
+        put_null(mut json, key)
+    } else {
+        put_text(mut json, key, value)
+    }
+}
+
+/// Resolves the VPAX Encoding value ("VALUE" or "HASH") from physical_encoding or encoding_hint.
+priv fn resolved_vpax_encoding(footprint: bloodpbi.model.ColumnFootprint) -> str {
+    if !footprint.physical_encoding.is_empty() { return footprint.physical_encoding.clone() }
+    match bloodpbi.model.to_ascii_lower(footprint.encoding_hint) {
+        "value" => "VALUE",
+        "hash" => "HASH",
+        _ => "",
+    }
+}
+
+priv fn vpax_data_type_name(kind: bloodpbi.model.DataType) -> str {
+    match kind {
+        .Automatic => "Automatic",
+        .String => "String",
+        .Int64 => "Int64",
+        .Double => "Double",
+        .DateTime => "DateTime",
+        .Decimal => "Decimal",
+        .Boolean => "Boolean",
+        .Binary => "Binary",
+        .Unknown => "Unknown",
+        .Variant => "Variant",
+    }
+}
+
+priv fn vpax_column_type_name(kind: bloodpbi.model.ColumnKind) -> str {
+    match kind {
+        .Data => "Data",
+        .Calculated => "Calculated",
+        .RowNumber => "RowNumber",
+        .CalculatedTableColumn => "CalculatedTableColumn",
+    }
+}
+
+priv fn vpax_cardinality_name(cardinality: bloodpbi.model.Cardinality) -> str {
+    match cardinality {
+        .None => "None",
+        .One => "One",
+        .Many => "Many",
+    }
+}
+
+priv fn vpax_cross_filter_name(cross_filter: bloodpbi.model.CrossFilter) -> str {
+    match cross_filter {
+        .OneDirection => "OneDirection",
+        .BothDirections => "BothDirections",
+        .Automatic => "Automatic",
+    }
+}

@@ -54,6 +54,8 @@ INPUT_COUNTS = {
     "bloodpbi_export_parquet_into": 4,
     "bloodpbi_export_all_catalog_into": 4,
     "bloodpbi_convert_tmdl_json_into": 3,
+    "bloodpbi_convert_bim_into": 3,
+    "bloodpbi_export_vpax_into": 3,
     "bloodpbi_diff_bytes_into": 6,
 }
 
@@ -329,6 +331,26 @@ class BloodPbiLibrary:
             data: The bytes of the artifact.
         """
         return self._call_into("bloodpbi_convert_tmdl_json_into", encode_text(name), encode_text(kind_hint), data)
+
+    def convert_bim(self, name: str, kind_hint: str, data: BinaryInput) -> bytes:
+        """Converts the semantic model of an artifact to a canonical TMSL model.bim JSON document.
+
+        Args:
+            name: The artifact name, used to detect its format.
+            kind_hint: The artifact kind, files_json, or an empty string to detect it.
+            data: The bytes of the artifact.
+        """
+        return self._call_into("bloodpbi_convert_bim_into", encode_text(name), encode_text(kind_hint), data)
+
+    def export_vpax(self, name: str, kind_hint: str, data: BinaryInput) -> bytes:
+        """Exports the semantic model and storage footprints of an artifact as a .vpax archive.
+
+        Args:
+            name: The artifact name, used to detect its format.
+            kind_hint: The artifact kind, files_json, or an empty string to detect it.
+            data: The bytes of the artifact.
+        """
+        return self._call_into("bloodpbi_export_vpax_into", encode_text(name), encode_text(kind_hint), data)
 
     def diff_bytes(
         self,
@@ -1132,6 +1154,37 @@ def convert_to_tmdl(
     return {entry["path"]: entry["text"] for entry in json.loads(output)}
 
 
+def convert_to_bim(
+    library: BloodPbiLibrary, source: ArtifactSource, name: str | None = None, kind_hint: str = ""
+) -> str:
+    """Converts the semantic model of an artifact to a canonical TMSL model.bim JSON string.
+
+    Args:
+        library: The library to call.
+        source: The bytes of an artifact, or the path of a file, project folder or .pbip file.
+        name: The artifact name, or None to use the file name.
+        kind_hint: The artifact kind, or an empty string to detect it.
+    """
+    with open_artifact(source, name, kind_hint) as artifact:
+        output = library.convert_bim(artifact.name, artifact.kind_hint, artifact.data)
+    return output.decode("utf-8")
+
+
+def export_vpax(
+    library: BloodPbiLibrary, source: ArtifactSource, name: str | None = None, kind_hint: str = ""
+) -> bytes:
+    """Exports the semantic model and VertiPaq storage footprints of an artifact as a .vpax archive.
+
+    Args:
+        library: The library to call.
+        source: The bytes of an artifact, or the path of a file, project folder or .pbip file.
+        name: The artifact name, or None to use the file name.
+        kind_hint: The artifact kind, or an empty string to detect it.
+    """
+    with open_artifact(source, name, kind_hint) as artifact:
+        return library.export_vpax(artifact.name, artifact.kind_hint, artifact.data)
+
+
 def diff_artifacts(library: BloodPbiLibrary, before: ArtifactSource, after: ArtifactSource) -> dict[str, Any]:
     """Lists the objects and stored bytes that differ between two artifacts.
 
@@ -1353,7 +1406,11 @@ def list_project_files(project_path: Path) -> list[Path]:
         project_path: The .pbip file.
     """
     root = project_path.parent
-    folders = {root / f"{project_path.stem}.Report", root / f"{project_path.stem}.SemanticModel"}
+    folders = {
+        root / f"{project_path.stem}.Report",
+        root / f"{project_path.stem}.SemanticModel",
+        root / f"{project_path.stem}.Dataset",
+    }
     for artifact in read_json_object(project_path).get("artifacts", []):
         folders.add(root / artifact.get("report", {}).get("path", ""))
 

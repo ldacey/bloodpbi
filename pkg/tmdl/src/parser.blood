@@ -9,11 +9,12 @@ priv struct Builder {
     table_indexes: std.BTreeMap<str, u64>
     table_order: std.BTreeMap<str, u64>
     role_order: std.BTreeMap<str, u64>
+    perspective_order: std.BTreeMap<str, u64>
+    culture_order: std.BTreeMap<str, u64>
     seen: std.BTreeSet<str>
 }
 
-/// Parses the .tmdl files of a definition folder in path order. Objects the model types do not hold,
-/// such as annotations and perspectives, are skipped.
+/// Parses the .tmdl files of a definition folder in path order.
 pub fn parse(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticModel fails { Error } {
     let order: Vec<u64> = [
         index for index in 0..files.len()
@@ -28,6 +29,8 @@ pub fn parse(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticMode
         table_indexes: std.BTreeMap.new()
         table_order: std.BTreeMap.new()
         role_order: std.BTreeMap.new()
+        perspective_order: std.BTreeMap.new()
+        culture_order: std.BTreeMap.new()
         seen: std.BTreeSet.new()
     }
     for index in order {
@@ -39,13 +42,20 @@ pub fn parse(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticMode
     finish(move builder)
 }
 
-/// Puts tables and roles in the order of their ref lines. The others follow in reading order.
+/// Puts tables, roles, perspectives and cultures in the order of their ref lines. The others follow
+/// in reading order.
 priv fn finish(move builder: Builder) -> bloodpbi.model.SemanticModel {
     let table_order = std.mem.replace(mut builder.table_order, std.BTreeMap.new())
     let role_order = std.mem.replace(mut builder.role_order, std.BTreeMap.new())
+    let perspective_order = std.mem.replace(mut builder.perspective_order, std.BTreeMap.new())
+    let culture_order = std.mem.replace(mut builder.culture_order, std.BTreeMap.new())
     let model = std.mem.replace(mut builder.model, bloodpbi.model.SemanticModel {})
     model.tables.sort_by { left, right => rank_of(table_order, left.name).cmp(rank_of(table_order, right.name)) }
     model.roles.sort_by { left, right => rank_of(role_order, left.name).cmp(rank_of(role_order, right.name)) }
+    model.perspectives.sort_by { left, right =>
+        rank_of(perspective_order, left.name).cmp(rank_of(perspective_order, right.name))
+    }
+    model.cultures.sort_by { left, right => rank_of(culture_order, left.name).cmp(rank_of(culture_order, right.name)) }
     if model.name.is_empty() && builder.model_name != "Model" { model.name = builder.model_name.clone() }
     model
 }
@@ -92,6 +102,9 @@ priv fn parse_model(document: Document, mut at: u64, entry: Entry, mut builder: 
         match child.key {
             "culture" => builder.model.culture = take_text(document, mut at, child)?,
             "description" => builder.model.description = take_text(document, mut at, child)?,
+            "defaultpowerbidatasourceversion" => {
+                builder.model.default_data_source_version = take_text(document, mut at, child)?
+            }
             "defaultmode" => builder.model.default_mode = take_mode(document, mut at, child)?,
             _ => parse_model_object(document, mut at, child, mut builder)?,
         }
@@ -103,6 +116,12 @@ priv fn parse_model_object(document: Document, mut at: u64, entry: Entry, mut bu
     match entry.key {
         "table" => parse_table(document, mut at, entry, mut builder)?,
         "ref" => parse_ref(document, mut at, entry, mut builder)?,
+        "datasource" => {
+            let line = at
+            let source = parse_data_source(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "dataSource", source.name)?
+            builder.model.data_sources.push(source)
+        }
         "relationship" => {
             let relationship = parse_relationship(document, mut at, entry)?
             builder.model.relationships.push(relationship)
@@ -119,6 +138,31 @@ priv fn parse_model_object(document: Document, mut at: u64, entry: Entry, mut bu
             claim(document, line, mut builder.seen, "expression", expression.name)?
             builder.model.expressions.push(expression)
         }
+        "perspective" => {
+            let line = at
+            let perspective = parse_perspective(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "perspective", perspective.name)?
+            builder.model.perspectives.push(perspective)
+        }
+        "cultureinfo" => {
+            let line = at
+            let culture = parse_culture(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "culture", culture.name)?
+            builder.model.cultures.push(culture)
+        }
+        "function" => {
+            let line = at
+            let function = parse_dax_function(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "function", function.name)?
+            builder.model.functions.push(function)
+        }
+        "querygroup" => {
+            let line = at
+            let group = parse_query_group(document, mut at, entry)?
+            claim(document, line, mut builder.seen, "queryGroup", group.folder)?
+            builder.model.query_groups.push(group)
+        }
+        "annotation" => builder.model.annotations.push(parse_annotation(document, mut at, entry)?),
         _ => skip_entry(document, mut at)?,
     }
 }
@@ -137,6 +181,8 @@ priv fn parse_ref(document: Document, mut at: u64, entry: Entry, mut builder: Bu
     let name = read_header(document, at, target)?.name.clone()
     if target.key == "table" { add_to_order(mut builder.table_order, name) }
     if target.key == "role" { add_to_order(mut builder.role_order, name) }
+    if target.key == "perspective" { add_to_order(mut builder.perspective_order, name) }
+    if target.key == "cultureinfo" { add_to_order(mut builder.culture_order, name) }
     skip_entry(document, mut at)?
 }
 
@@ -206,12 +252,14 @@ priv fn parse_table(document: Document, mut at: u64, entry: Entry, mut builder: 
                 claim(document, line, mut builder.seen, "hierarchy $index", hierarchy.name)?
                 table.hierarchies.push(hierarchy)
             }
-            "calculationgroup" => parse_calculation_group(document, mut at, mut table.calculation_items)?,
+            "calculationgroup" => parse_calculation_group(document, mut at, child, mut table)?,
+            "refreshpolicy" => table.refresh_policy = .Some(parse_refresh_policy(document, mut at, child)?),
             "description" => table.description = take_text(document, mut at, child)?,
             "datacategory" => table.data_category = take_text(document, mut at, child)?,
             "lineagetag" => table.lineage_tag = take_text(document, mut at, child)?,
             "ishidden" => table.is_hidden = take_flag(document, mut at, child)?,
             "isprivate" => table.is_private = take_flag(document, mut at, child)?,
+            "annotation" => table.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
@@ -264,10 +312,62 @@ priv fn parse_column(
             "ishidden" => column.is_hidden = take_flag(document, mut at, child)?,
             "iskey" => column.is_key = take_flag(document, mut at, child)?,
             "isnullable" => column.is_nullable = take_flag(document, mut at, child)?,
+            "relatedcolumndetails" => parse_related_column_details(document, mut at, mut column.group_by_columns)?,
+            "extendedproperty" => column.extended_properties.push(parse_extended_property(document, mut at, child)?),
+            "annotation" => column.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
     column
+}
+
+priv fn parse_related_column_details(
+    document: Document,
+    mut at: u64,
+    mut group_by_columns: Vec<str>,
+) fails { Error } {
+    let level = document.lines[at].level
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if child.key == "groupbycolumn" {
+            group_by_columns.push(take_reference(document, mut at, child)?)
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+}
+
+priv fn parse_extended_property(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.ExtendedProperty fails { Error } {
+    let level = document.lines[at].level
+    let offset: u64 = 0
+    let .Some(name) = take_name(entry.rest, mut offset, ':') else {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    let tail = trim_blank(entry.rest[offset..])
+    let property = bloodpbi.model.ExtendedProperty { kind: "json", name }
+    if tail.starts_with(":") {
+        property.kind = "string"
+        property.value = unquote_text(trim_blank(tail[1..]))
+        at += 1
+    } else if tail.starts_with("=") {
+        property.value = take_expression(document, mut at, trim_blank(tail[1..]), false)?
+    } else if tail.is_empty() {
+        at += 1
+    } else {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "type" => property.kind = take_text(document, mut at, child)?,
+            "value" => property.value = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    property
 }
 
 priv fn parse_measure(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Measure fails { Error } {
@@ -285,6 +385,7 @@ priv fn parse_measure(document: Document, mut at: u64, entry: Entry) -> bloodpbi
             "datatype" => measure.data_type = take_data_type(document, mut at, child)?,
             "lineagetag" => measure.lineage_tag = take_text(document, mut at, child)?,
             "ishidden" => measure.is_hidden = take_flag(document, mut at, child)?,
+            "annotation" => measure.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
@@ -305,8 +406,10 @@ priv fn parse_partition(document: Document, mut at: u64, entry: Entry) -> bloodp
     while next_entry(document, mut at, level + 1)? is .Some(child) {
         match child.key {
             "mode" => partition.mode = take_mode(document, mut at, child)?,
+            "querygroup" => partition.query_group = take_reference(document, mut at, child)?,
             "source" if child.rest.is_empty() => parse_partition_source(document, mut at, mut partition)?,
             "source" => partition.expression = take_property_expression(document, mut at, child)?,
+            "annotation" => partition.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
@@ -327,9 +430,27 @@ priv fn parse_partition_source(
             "entityname" => partition.entity_name = take_text(document, mut at, child)?,
             "schemaname" => partition.schema_name = take_text(document, mut at, child)?,
             "expressionsource" => partition.expression_source = take_reference(document, mut at, child)?,
+            "start" => partition.policy_start = parse_tmdl_policy_date(take_text(document, mut at, child)?),
+            "end" => partition.policy_end = parse_tmdl_policy_date(take_text(document, mut at, child)?),
+            "granularity" => partition.policy_granularity = take_text(document, mut at, child)?,
             _ => skip_entry(document, mut at)?,
         }
     }
+}
+
+/// Whether text starts with a calendar date such as 2024-01-31.
+priv fn starts_with_date(value: str) -> bool {
+    value.len() >= 10 && value.is_char_boundary(10) && (try std.time.parse_date(value[..10])).is_ok()
+}
+
+priv fn parse_tmdl_policy_date(value: str) -> str {
+    if value.len() == 10 && starts_with_date(value) {
+        return "${value}T00:00:00"
+    }
+    if value.len() >= 19 && starts_with_date(value) && value.byte(10) == ' ' {
+        return "${value[..10]}T${value[11..]}"
+    }
+    value.clone()
 }
 
 priv fn parse_hierarchy(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Hierarchy fails { Error } {
@@ -347,6 +468,7 @@ priv fn parse_hierarchy(document: Document, mut at: u64, entry: Entry) -> bloodp
             "displayfolder" => hierarchy.display_folder = take_text(document, mut at, child)?,
             "lineagetag" => hierarchy.lineage_tag = take_text(document, mut at, child)?,
             "ishidden" => hierarchy.is_hidden = take_flag(document, mut at, child)?,
+            "annotation" => hierarchy.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
@@ -385,17 +507,96 @@ priv fn parse_level(
 priv fn parse_calculation_group(
     document: Document,
     mut at: u64,
-    mut items: Vec<bloodpbi.model.CalculationItem>,
+    entry: Entry,
+    mut table: bloodpbi.model.Table,
 ) fails { Error } {
     let level = document.lines[at].level
+    let group = table.calculation_group.clone() ?? bloodpbi.model.CalculationGroup {}
+    if !entry.description.is_empty() { group.description = entry.description.clone() }
     at += 1
     while next_entry(document, mut at, level + 1)? is .Some(child) {
-        if child.key == "calculationitem" {
-            items.push(parse_calculation_item(document, mut at, child)?)
-        } else {
-            skip_entry(document, mut at)?
+        match child.key {
+            "precedence" => group.precedence = take_i64(document, mut at, child)?,
+            "description" => group.description = take_text(document, mut at, child)?,
+            "multipleoremptyselectionexpression" => {
+                let (expression, format_expression, description) = parse_selection_expression(document, mut at, child)?
+                group.multiple_or_empty_selection_expression = expression
+                group.multiple_or_empty_selection_format_string_expression = format_expression
+                group.multiple_or_empty_selection_description = description
+            }
+            "noselectionexpression" => {
+                let (expression, format_expression, description) = parse_selection_expression(document, mut at, child)?
+                group.no_selection_expression = expression
+                group.no_selection_format_string_expression = format_expression
+                group.no_selection_description = description
+            }
+            "calculationitem" => table.calculation_items.push(parse_calculation_item(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
         }
     }
+    table.calculation_group = .Some(group)
+}
+
+priv fn parse_selection_expression(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> (str, str, str) fails { Error } {
+    let level = document.lines[at].level
+    let expression = ""
+    let format_expression = ""
+    let description = entry.description.clone()
+    if entry.rest.starts_with("=") {
+        expression = take_expression(document, mut at, trim_blank(entry.rest[1..]), false)?
+    } else if entry.rest.is_empty() {
+        at += 1
+    } else {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "expression" => expression = take_property_expression(document, mut at, child)?,
+            "formatstringdefinition" | "formatstringexpression" => {
+                format_expression = take_property_expression(document, mut at, child)?
+            }
+            "description" => description = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    (expression, format_expression, description)
+}
+
+priv fn parse_refresh_policy(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.RefreshPolicy fails { Error } {
+    let level = document.lines[at].level
+    let policy = bloodpbi.model.RefreshPolicy {}
+    if entry.rest.starts_with("=") {
+        let policy_type = trim_blank(entry.rest[1..])
+        if !policy_type.is_empty() { policy.policy_type = policy_type }
+    } else if entry.rest.starts_with(":") {
+        let policy_type = unquote_text(trim_blank(entry.rest[1..]))
+        if !policy_type.is_empty() { policy.policy_type = policy_type }
+    } else if !entry.rest.is_empty() {
+        fail line_error(document, at, .InvalidSyntax)
+    }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "policytype" => policy.policy_type = take_text(document, mut at, child)?,
+            "rollingwindowgranularity" => policy.rolling_window_granularity = take_text(document, mut at, child)?,
+            "rollingwindowperiods" => policy.rolling_window_periods = take_i64(document, mut at, child)?,
+            "incrementalgranularity" => policy.incremental_granularity = take_text(document, mut at, child)?,
+            "incrementalperiods" => policy.incremental_periods = take_i64(document, mut at, child)?,
+            "incrementalperiodsoffset" => policy.incremental_periods_offset = take_i64(document, mut at, child)?,
+            "pollingexpression" => policy.polling_expression = take_text(document, mut at, child)?,
+            "sourceexpression" => policy.source_expression = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    policy
 }
 
 priv fn parse_calculation_item(
@@ -413,6 +614,7 @@ priv fn parse_calculation_item(
                 item.format_string_expression = take_property_expression(document, mut at, child)?
             }
             "description" => item.description = take_text(document, mut at, child)?,
+            "annotation" => item.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
@@ -462,6 +664,7 @@ priv fn parse_relationship(
             "relyonreferentialintegrity" => {
                 relationship.relies_on_referential_integrity = take_flag(document, mut at, child)?
             }
+            "annotation" => relationship.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
@@ -480,27 +683,49 @@ priv fn parse_role(document: Document, mut at: u64, entry: Entry) -> bloodpbi.mo
             "description" => role.description = take_text(document, mut at, child)?,
             "tablepermission" => {
                 let (table, filter_expression) = take_expression_header(document, mut at, child)?
+                let metadata_permission = ""
                 let has_column_permissions = false
                 while next_entry(document, mut at, level + 2)? is .Some(grandchild) {
                     if grandchild.key == "columnpermission" {
                         role.column_permissions.push(parse_column_permission(document, mut at, grandchild, table)?)
                         has_column_permissions = true
+                    } else if grandchild.key == "metadatapermission" {
+                        metadata_permission = take_text(document, mut at, grandchild)?
                     } else {
                         skip_entry(document, mut at)?
                     }
                 }
-                if !filter_expression.is_empty() || !has_column_permissions {
-                    role.table_permissions.push(bloodpbi.model.TablePermission { table, filter_expression })
-                }
+                let permission = bloodpbi.model.TablePermission { table, filter_expression, metadata_permission }
+                if has_own_permission(permission) || !has_column_permissions { role.table_permissions.push(permission) }
             }
-            "member" => {
-                role.members.push(read_header(document, at, child)?.name.clone())
-                skip_entry(document, mut at)?
-            }
+            "member" => role.members.push(parse_role_member(document, mut at, child)?),
+            "annotation" => role.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
     role
+}
+
+/// Parses a role member. A member whose header repeats its ID has no name.
+priv fn parse_role_member(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.RoleMember fails { Error } {
+    let level = document.lines[at].level
+    let member = bloodpbi.model.RoleMember { name: read_header(document, at, entry)?.name.clone() }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "memberid" => member.member_id = take_text(document, mut at, child)?,
+            "identityprovider" => member.identity_provider = take_text(document, mut at, child)?,
+            "membertype" => member.member_type = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    if member.name == member.member_id { member.name = "" }
+    member
+}
+
+/// Whether a table permission sets more than the permissions of its columns.
+priv fn has_own_permission(permission: bloodpbi.model.TablePermission) -> bool {
+    !permission.filter_expression.is_empty() || !permission.metadata_permission.is_empty()
 }
 
 priv fn parse_column_permission(
@@ -540,12 +765,372 @@ priv fn parse_shared_expression(
     while next_entry(document, mut at, level + 1)? is .Some(child) {
         match child.key {
             "description" => expression.description = take_text(document, mut at, child)?,
+            "kind" => expression.kind = take_text(document, mut at, child)?,
             "querygroup" => expression.query_group = take_reference(document, mut at, child)?,
             "lineagetag" => expression.lineage_tag = take_text(document, mut at, child)?,
+            "annotation" => expression.annotations.push(parse_annotation(document, mut at, child)?),
             _ => skip_entry(document, mut at)?,
         }
     }
     expression
+}
+
+priv fn parse_query_group(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.QueryGroup fails { Error } {
+    let level = document.lines[at].level
+    let folder = read_header(document, at, entry)?.name.clone()
+    let group = bloodpbi.model.QueryGroup { folder, description: entry.description.clone() }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "description" => group.description = take_text(document, mut at, child)?,
+            "annotation" => group.annotations.push(parse_annotation(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    group
+}
+
+priv fn parse_annotation(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Annotation fails { Error } {
+    let level = document.lines[at].level
+    let (name, value) = take_expression_header(document, mut at, entry)?
+    let annotation = bloodpbi.model.Annotation { name, value }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if child.key == "value" {
+            annotation.value = take_text(document, mut at, child)?
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+    annotation
+}
+
+priv fn parse_data_source(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.DataSource fails { Error } {
+    let level = document.lines[at].level
+    let header = read_header(document, at, entry)?
+    let source = bloodpbi.model.DataSource {
+        name: header.name.clone()
+        description: entry.description.clone()
+    }
+    let has_explicit_kind = false
+    if header.default_text is .Some(kind_text) {
+        if !kind_text.is_empty() {
+            source.kind = kind_text
+            has_explicit_kind = true
+        }
+    }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "type" => {
+                source.kind = take_text(document, mut at, child)?
+                has_explicit_kind = true
+            }
+            "description" => source.description = take_text(document, mut at, child)?,
+            "lineagetag" => source.lineage_tag = take_text(document, mut at, child)?,
+            "connectionstring" => source.connection_string = take_text(document, mut at, child)?,
+            "provider" => source.provider = take_text(document, mut at, child)?,
+            "impersonationmode" => source.impersonation_mode = take_text(document, mut at, child)?,
+            "protocol" => source.protocol = take_text(document, mut at, child)?,
+            "address" => source.address_json = take_text(document, mut at, child)?,
+            "credential" => source.credential_json = take_text(document, mut at, child)?,
+            "options" => source.options_json = take_text(document, mut at, child)?,
+            "contextexpression" => source.context_expression = take_text(document, mut at, child)?,
+            "connectiondetails" => parse_connection_details(document, mut at, child, mut source)?,
+            "annotation" => source.annotations.push(parse_annotation(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    let has_structured_fields = !source.protocol.is_empty()
+        || !source.address_json.is_empty()
+        || !source.credential_json.is_empty()
+        || !source.options_json.is_empty()
+        || !source.context_expression.is_empty()
+    if !has_explicit_kind && source.connection_string.is_empty() && source.provider.is_empty() && has_structured_fields {
+        source.kind = "structured"
+    }
+    source
+}
+
+priv fn parse_connection_details(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    mut source: bloodpbi.model.DataSource,
+) fails { Error } {
+    if !entry.rest.is_empty() {
+        let line = at
+        let details_text = take_text(document, mut at, entry)?
+        let .Some(details) = bloodpbi.model.parse_connection_details(details_text) else {
+            fail line_error(document, line, .InvalidSyntax)
+        }
+        if !details.protocol.is_empty() { source.protocol = details.protocol.clone() }
+        if !details.address_json.is_empty() { source.address_json = details.address_json.clone() }
+        return
+    }
+    let level = document.lines[at].level
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "protocol" => source.protocol = take_text(document, mut at, child)?,
+            "address" => source.address_json = take_text(document, mut at, child)?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+}
+
+priv fn parse_perspective(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Perspective fails { Error } {
+    let level = document.lines[at].level
+    let name = read_header(document, at, entry)?.name.clone()
+    let perspective = bloodpbi.model.Perspective { name, description: entry.description.clone() }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "description" => perspective.description = take_text(document, mut at, child)?,
+            "perspectivetable" => perspective.tables.push(parse_perspective_table(document, mut at, child)?),
+            "annotation" => perspective.annotations.push(parse_annotation(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    perspective
+}
+
+priv fn parse_perspective_table(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.PerspectiveTable fails { Error } {
+    let level = document.lines[at].level
+    let table = bloodpbi.model.PerspectiveTable { table: read_header(document, at, entry)?.name.clone() }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "includeall" => table.include_all = take_flag(document, mut at, child)?,
+            "perspectivecolumn" => {
+                table.columns.push(read_header(document, at, child)?.name.clone())
+                skip_entry(document, mut at)?
+            }
+            "perspectivemeasure" => {
+                table.measures.push(read_header(document, at, child)?.name.clone())
+                skip_entry(document, mut at)?
+            }
+            "perspectivehierarchy" => {
+                table.hierarchies.push(read_header(document, at, child)?.name.clone())
+                skip_entry(document, mut at)?
+            }
+            "annotation" => table.annotations.push(parse_annotation(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    table
+}
+
+priv fn parse_culture(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.Culture fails { Error } {
+    let level = document.lines[at].level
+    let name = read_header(document, at, entry)?.name.clone()
+    let culture = bloodpbi.model.Culture { name }
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "linguisticmetadata" => culture.linguistic_metadata = parse_linguistic_metadata(document, mut at, child)?,
+            "translations" => parse_culture_translations(document, mut at, mut culture.translations)?,
+            "annotation" => culture.annotations.push(parse_annotation(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    culture
+}
+
+priv fn parse_linguistic_metadata(document: Document, mut at: u64, entry: Entry) -> str fails { Error } {
+    let level = document.lines[at].level
+    let content = if entry.rest.is_empty() {
+        at += 1
+        ""
+    } else if entry.rest.starts_with("=") {
+        take_expression(document, mut at, trim_blank(entry.rest[1..]), false)?
+    } else {
+        take_text(document, mut at, entry)?
+    }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if child.key == "content" {
+            content = take_text(document, mut at, child)?
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+    content
+}
+
+priv fn translation_property_name(key: str) -> Option<str> {
+    match key {
+        "caption" => .Some("caption"),
+        "description" => .Some("description"),
+        "displayfolder" => .Some("displayFolder"),
+        _ => .None,
+    }
+}
+
+priv fn parse_culture_translations(
+    document: Document,
+    mut at: u64,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    let level = document.lines[at].level
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "model" => parse_culture_model_translations(document, mut at, mut translations)?,
+            "table" => parse_culture_table_translations(document, mut at, child, mut translations)?,
+            "perspective" => parse_culture_leaf_translations(
+                document,
+                mut at,
+                child,
+                "perspective",
+                "",
+                "",
+                mut translations,
+            )?,
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+}
+
+priv fn parse_culture_model_translations(
+    document: Document,
+    mut at: u64,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    let level = document.lines[at].level
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if translation_property_name(child.key) is .Some(property) {
+            translations.push(bloodpbi.model.ObjectTranslation {
+                object_kind: "model"
+                property
+                value: take_text(document, mut at, child)?
+            })
+        } else if child.key == "table" {
+            parse_culture_table_translations(document, mut at, child, mut translations)?
+        } else if child.key == "perspective" {
+            parse_culture_leaf_translations(document, mut at, child, "perspective", "", "", mut translations)?
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+}
+
+priv fn parse_culture_table_translations(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    let level = document.lines[at].level
+    let table_name = read_header(document, at, entry)?.name.clone()
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if translation_property_name(child.key) is .Some(property) {
+            translations.push(bloodpbi.model.ObjectTranslation {
+                object_kind: "table"
+                table: table_name.clone()
+                property
+                value: take_text(document, mut at, child)?
+            })
+        } else if child.key == "column" {
+            parse_culture_leaf_translations(document, mut at, child, "column", table_name, "", mut translations)?
+        } else if child.key == "measure" {
+            parse_culture_leaf_translations(document, mut at, child, "measure", table_name, "", mut translations)?
+        } else if child.key == "hierarchy" {
+            parse_culture_hierarchy_translations(document, mut at, child, table_name, mut translations)?
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+}
+
+priv fn parse_culture_hierarchy_translations(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    table_name: str,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    let level = document.lines[at].level
+    let hierarchy_name = read_header(document, at, entry)?.name.clone()
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if translation_property_name(child.key) is .Some(property) {
+            translations.push(bloodpbi.model.ObjectTranslation {
+                object_kind: "hierarchy"
+                table: table_name.clone()
+                name: hierarchy_name.clone()
+                property
+                value: take_text(document, mut at, child)?
+            })
+        } else if child.key == "level" {
+            parse_culture_leaf_translations(
+                document,
+                mut at,
+                child,
+                "level",
+                table_name,
+                hierarchy_name,
+                mut translations,
+            )?
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+}
+
+priv fn parse_culture_leaf_translations(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+    object_kind: str,
+    table_name: str,
+    parent_name: str,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    let level = document.lines[at].level
+    let name = read_header(document, at, entry)?.name.clone()
+    at += 1
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        if translation_property_name(child.key) is .Some(property) {
+            translations.push(bloodpbi.model.ObjectTranslation {
+                object_kind: object_kind.clone()
+                table: table_name.clone()
+                name: name.clone()
+                parent: parent_name.clone()
+                property
+                value: take_text(document, mut at, child)?
+            })
+        } else {
+            skip_entry(document, mut at)?
+        }
+    }
+}
+
+priv fn parse_dax_function(
+    document: Document,
+    mut at: u64,
+    entry: Entry,
+) -> bloodpbi.model.DaxFunction fails { Error } {
+    let level = document.lines[at].level
+    let (name, expression) = take_expression_header(document, mut at, entry)?
+    let function = bloodpbi.model.DaxFunction {
+        name
+        expression
+        description: entry.description.clone()
+    }
+    while next_entry(document, mut at, level + 1)? is .Some(child) {
+        match child.key {
+            "description" => function.description = take_text(document, mut at, child)?,
+            "lineagetag" => function.lineage_tag = take_text(document, mut at, child)?,
+            "annotation" => function.annotations.push(parse_annotation(document, mut at, child)?),
+            _ => skip_entry(document, mut at)?,
+        }
+    }
+    function
 }
 
 priv fn take_mode(document: Document, mut at: u64, entry: Entry) -> bloodpbi.model.StorageMode fails { Error } {

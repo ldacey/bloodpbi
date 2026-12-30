@@ -42,6 +42,13 @@ pub fn to_inspect_json(artifact: bloodpbi.model.Artifact) -> str {
     finish_json(json)
 }
 
+priv fn put_annotations(mut json: JsonWriter, annotations: Vec<bloodpbi.model.Annotation>) {
+    put_objects(mut json, "annotations", annotations) { mut json, annotation =>
+        put_text(mut json, "name", annotation.name)
+        put_text(mut json, "value", annotation.value)
+    }
+}
+
 priv fn put_model_fields(mut json: JsonWriter, model: bloodpbi.model.SemanticModel) {
     put_text(mut json, "name", model.name)
     put_text(mut json, "description", model.description)
@@ -60,6 +67,7 @@ priv fn put_model_fields(mut json: JsonWriter, model: bloodpbi.model.SemanticMod
         put_text(mut json, "cross_filter", relationship.cross_filter.as_str())
         put_flag(mut json, "is_active", relationship.is_active)
         put_flag(mut json, "relies_on_referential_integrity", relationship.relies_on_referential_integrity)
+        put_annotations(mut json, relationship.annotations)
     }
     put_objects(mut json, "roles", model.roles) { mut json, role =>
         put_text(mut json, "name", role.name)
@@ -68,13 +76,15 @@ priv fn put_model_fields(mut json: JsonWriter, model: bloodpbi.model.SemanticMod
         put_objects(mut json, "table_permissions", role.table_permissions) { mut json, permission =>
             put_text(mut json, "table", permission.table)
             put_text(mut json, "filter_expression", permission.filter_expression)
+            put_text(mut json, "metadata_permission", permission.metadata_permission)
         }
         put_objects(mut json, "column_permissions", role.column_permissions) { mut json, permission =>
             put_text(mut json, "table", permission.table)
             put_text(mut json, "column", permission.column)
             put_text(mut json, "metadata_permission", permission.metadata_permission)
         }
-        put_texts(mut json, "members", role.members)
+        put_texts(mut json, "members", role.member_labels())
+        put_annotations(mut json, role.annotations)
     }
     put_objects(mut json, "expressions", model.expressions) { mut json, shared =>
         put_text(mut json, "name", shared.name)
@@ -82,7 +92,57 @@ priv fn put_model_fields(mut json: JsonWriter, model: bloodpbi.model.SemanticMod
         put_text(mut json, "description", shared.description)
         put_text(mut json, "query_group", shared.query_group)
         put_text(mut json, "lineage_tag", shared.lineage_tag)
+        put_annotations(mut json, shared.annotations)
     }
+    put_objects(mut json, "data_sources", model.data_sources) { mut json, source =>
+        put_text(mut json, "name", source.name)
+        put_text(mut json, "kind", source.kind)
+        put_text(mut json, "description", source.description)
+        put_text(mut json, "lineage_tag", source.lineage_tag)
+        put_text(mut json, "connection_string", source.connection_string)
+        put_text(mut json, "provider", source.provider)
+        put_text(mut json, "impersonation_mode", source.impersonation_mode)
+        put_text(mut json, "protocol", source.protocol)
+        put_text(mut json, "address_json", source.address_json)
+        put_text(mut json, "credential_json", source.credential_json)
+        put_text(mut json, "options_json", source.options_json)
+        put_text(mut json, "context_expression", source.context_expression)
+        put_annotations(mut json, source.annotations)
+    }
+    put_objects(mut json, "perspectives", model.perspectives) { mut json, perspective =>
+        put_text(mut json, "name", perspective.name)
+        put_text(mut json, "description", perspective.description)
+        put_objects(mut json, "tables", perspective.tables) { mut json, table =>
+            put_text(mut json, "table", table.table)
+            put_flag(mut json, "include_all", table.include_all)
+            put_texts(mut json, "columns", table.columns)
+            put_texts(mut json, "measures", table.measures)
+            put_texts(mut json, "hierarchies", table.hierarchies)
+            put_annotations(mut json, table.annotations)
+        }
+        put_annotations(mut json, perspective.annotations)
+    }
+    put_objects(mut json, "cultures", model.cultures) { mut json, culture =>
+        put_text(mut json, "name", culture.name)
+        put_text(mut json, "linguistic_metadata", culture.linguistic_metadata)
+        put_objects(mut json, "translations", culture.translations) { mut json, entry =>
+            put_text(mut json, "object_kind", entry.object_kind)
+            put_text(mut json, "table", entry.table)
+            put_text(mut json, "name", entry.name)
+            put_text(mut json, "parent", entry.parent)
+            put_text(mut json, "property", entry.property)
+            put_text(mut json, "value", entry.value)
+        }
+        put_annotations(mut json, culture.annotations)
+    }
+    put_objects(mut json, "functions", model.functions) { mut json, function =>
+        put_text(mut json, "name", function.name)
+        put_text(mut json, "expression", function.expression)
+        put_text(mut json, "description", function.description)
+        put_text(mut json, "lineage_tag", function.lineage_tag)
+        put_annotations(mut json, function.annotations)
+    }
+    put_annotations(mut json, model.annotations)
 }
 
 priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
@@ -108,6 +168,13 @@ priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
         put_flag(mut json, "is_hidden", column.is_hidden)
         put_flag(mut json, "is_key", column.is_key)
         put_flag(mut json, "is_nullable", column.is_nullable)
+        put_texts(mut json, "group_by_columns", column.group_by_columns)
+        put_objects(mut json, "extended_properties", column.extended_properties) { mut json, property =>
+            put_text(mut json, "kind", property.kind)
+            put_text(mut json, "name", property.name)
+            put_text(mut json, "value", property.value)
+        }
+        put_annotations(mut json, column.annotations)
     }
     put_objects(mut json, "measures", table.measures) { mut json, measure =>
         put_measure_fields(mut json, measure)
@@ -121,6 +188,10 @@ priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
         put_text(mut json, "entity_name", partition.entity_name)
         put_text(mut json, "schema_name", partition.schema_name)
         put_text(mut json, "expression_source", partition.expression_source)
+        put_text(mut json, "policy_start", partition.policy_start)
+        put_text(mut json, "policy_end", partition.policy_end)
+        put_text(mut json, "policy_granularity", partition.policy_granularity)
+        put_annotations(mut json, partition.annotations)
     }
     put_objects(mut json, "hierarchies", table.hierarchies) { mut json, hierarchy =>
         put_text(mut json, "name", hierarchy.name)
@@ -133,6 +204,7 @@ priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
             put_text(mut json, "column", level.column)
             put_count(mut json, "ordinal", level.ordinal)
         }
+        put_annotations(mut json, hierarchy.annotations)
     }
     put_objects(mut json, "calculation_items", table.calculation_items) { mut json, item =>
         put_text(mut json, "name", item.name)
@@ -140,7 +212,53 @@ priv fn put_table_fields(mut json: JsonWriter, table: bloodpbi.model.Table) {
         put_text(mut json, "format_string_expression", item.format_string_expression)
         put_text(mut json, "description", item.description)
         put_integer(mut json, "ordinal", item.ordinal)
+        put_annotations(mut json, item.annotations)
     }
+    if table.calculation_group is .Some(group) {
+        put_object(mut json, "calculation_group") { mut json =>
+            put_integer(mut json, "precedence", group.precedence)
+            put_text(mut json, "description", group.description)
+            put_text(
+                mut json,
+                "multiple_or_empty_selection_expression",
+                group.multiple_or_empty_selection_expression,
+            )
+            put_text(
+                mut json,
+                "multiple_or_empty_selection_format_string_expression",
+                group.multiple_or_empty_selection_format_string_expression,
+            )
+            put_text(
+                mut json,
+                "multiple_or_empty_selection_description",
+                group.multiple_or_empty_selection_description,
+            )
+            put_text(mut json, "no_selection_expression", group.no_selection_expression)
+            put_text(
+                mut json,
+                "no_selection_format_string_expression",
+                group.no_selection_format_string_expression,
+            )
+            put_text(mut json, "no_selection_description", group.no_selection_description)
+        }
+    } else {
+        put_null(mut json, "calculation_group")
+    }
+    if table.refresh_policy is .Some(policy) {
+        put_object(mut json, "refresh_policy") { mut json =>
+            put_text(mut json, "policy_type", policy.policy_type)
+            put_text(mut json, "rolling_window_granularity", policy.rolling_window_granularity)
+            put_integer(mut json, "rolling_window_periods", policy.rolling_window_periods)
+            put_text(mut json, "incremental_granularity", policy.incremental_granularity)
+            put_integer(mut json, "incremental_periods", policy.incremental_periods)
+            put_integer(mut json, "incremental_periods_offset", policy.incremental_periods_offset)
+            put_text(mut json, "polling_expression", policy.polling_expression)
+            put_text(mut json, "source_expression", policy.source_expression)
+        }
+    } else {
+        put_null(mut json, "refresh_policy")
+    }
+    put_annotations(mut json, table.annotations)
 }
 
 priv fn put_measure_fields(mut json: JsonWriter, measure: bloodpbi.model.Measure) {
@@ -153,6 +271,7 @@ priv fn put_measure_fields(mut json: JsonWriter, measure: bloodpbi.model.Measure
     put_text(mut json, "data_type", measure.data_type.as_str())
     put_text(mut json, "lineage_tag", measure.lineage_tag)
     put_flag(mut json, "is_hidden", measure.is_hidden)
+    put_annotations(mut json, measure.annotations)
 }
 
 priv fn put_report_fields(mut json: JsonWriter, report: bloodpbi.model.Report) {
@@ -226,17 +345,25 @@ priv fn put_storage_fields(mut json: JsonWriter, storage: bloodpbi.model.Storage
     put_objects(mut json, "tables", storage.tables) { mut json, table =>
         put_text(mut json, "table", table.table)
         put_count(mut json, "row_count", table.row_count)
+        put_count(mut json, "partition_count", table.partition_count)
         put_count(mut json, "relationship_bytes", table.relationship_bytes)
         put_count(mut json, "user_hierarchy_bytes", table.user_hierarchy_bytes)
         put_count(mut json, "total_bytes", table.total_bytes())
         put_objects(mut json, "columns", table.columns) { mut json, column =>
             put_text(mut json, "column", column.column)
             put_text(mut json, "encoding_hint", column.encoding_hint)
+            put_text(mut json, "physical_encoding", column.physical_encoding)
             put_count(mut json, "distinct_count", column.distinct_count)
             put_count(mut json, "data_bytes", column.data_bytes)
             put_count(mut json, "dictionary_bytes", column.dictionary_bytes)
             put_count(mut json, "hierarchy_bytes", column.hierarchy_bytes)
             put_count(mut json, "total_bytes", column.total_bytes())
+            put_count(mut json, "segment_count", column.segment_count)
+            put_count(mut json, "partition_count", column.partition_count)
+            put_count(mut json, "max_bit_width", column.max_bit_width)
+            put_count(mut json, "packed_row_count", column.packed_row_count)
+            put_count(mut json, "rle_row_count", column.rle_row_count)
+            put_flag(mut json, "has_nulls", column.has_nulls)
         }
     }
 }

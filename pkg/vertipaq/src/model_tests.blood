@@ -148,7 +148,7 @@ test "roles hold their members and row filters" {
             description: "Regional readers"
             model_permission: "read"
             table_permissions: [bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Region] = \"West\"" }]
-            members: ["ana@example.com", "bo@example.com"]
+            members: [bloodpbi.model.RoleMember { name: "ana@example.com" }, bloodpbi.model.RoleMember { name: "bo@example.com" }]
         },
         bloodpbi.model.Role { name: "Admins", model_permission: "administrator" },
     ]
@@ -222,5 +222,150 @@ test "roles read column-level security permissions from ColumnPermission" {
             bloodpbi.model.ColumnPermission { table: "Cost", column: "Overhead", metadata_permission: "read" },
             bloodpbi.model.ColumnPermission { table: "Sales", column: "Amount", metadata_permission: "default" },
         ]
+    }]
+}
+
+/// A SQLite metadata database with calculation groups, selection expressions, field parameters,
+/// data sources, refresh policies, policyRange partitions, perspectives, cultures, functions and
+/// annotations. Its ObjectType values follow the TOM ObjectType enumeration.
+priv const LOSSLESS_TOM_DATABASE: str = """
+    ed5b5b6c1c57193effec7d6d67e324dbc9c6713c1e274d96ae2f6bb712891a1ac75e271676e2ee6e12075455939d6367
+    9ad919677636b50941ac6d1c1012e291cb0be20df19417c403126f5541e20178a0209000512aa48a5229ad2a900affcc
+    d9f5ceecc5b91429cd7a3e9f3d33e73f67e6fc3367fecbf9cf71eee539c5a4c2926e14255398201c01206704811022e2
+    ef28a9e310fefc8e329007432423dfbd17c09308fcd62a0fc27fe043781fde8577e0aff027788b913dfc7fd11fc72cb1
+    0fb3780cb3fddd98f57661b6278a59348c59c81a9580afc71a48788760f2d0b9e021881f45989fd34b2595964ad3b454
+    a0daf0a59c35fe3ef83d81fbf0361e3c740aa2dd0112e1c30b9221157bbaf0bc3f9c578a744a520bd1a85d9593f04b60
+    e3ff0681f7501bbfe1bdb6a713f1a5108163100977cf53d3500a330a55e512b79722390111a892b9f198cc28e1e86451
+    2f6b66d41e7f7281c06df0e361e693f15199f085f84402d6274de99a4aa774b55cd458ee9fca6626f319213f79762e23
+    7c91115f114ecc4e0bb317f2997399acb0909d9d9fcc5e153e9fb99a12f2d60dea952921b3baa22a05c5bc2015a990cf
+    2ce6eba469c994f26b2bb4ded85dca525532a9ccfa9ca6a6a4a8a5faad93652ec4f33c54666da6f3db99cfcdb24ddb81
+    e3795da6aa936307a7b9b592498b33aab45cdaeeb6c201ebb760f76b5f6e679cab5f9bd4be574727965237941553d1b5
+    6dca9254564deb1675b6a6905236d845496bfc39f807810f30f3d0b98854667d24218e8d8c1d13c395f33ec28b43a931
+    d11e7ff24d02af63b6f14439ac2881103f3c0c1b01a63cd05295516ef16b3e67e8e595c672d825258db58fa058160c5a
+    a032d50a0e196916a579941a6545a5178d4c71c55ccb519516ac6ad441063a5478e6127d7dc706c94ad01fe24f9e84ca
+    71fb5967ece9570e75b4b68c32ab688a75656b6ad0f5dcaddbb47ffa3a3775f907f83bc1e4a173ddff8dbd68f76190e3
+    ba129617282c5b3202291866faffd704fe8c9987a71fddebc301128b736317748d925ff4afa7026494e77299b9cc543e
+    333d9f99cc5dca664e246d7d46de64fedf610273e4077838e052c8100ef12fbc009563b6926ae545b5a275bb1454ab16
+    edd5136be65494c950887fee39588f341a855974a81a8a5ded4c8255b943a70db6a38d0fd7a03a53c24543563449adf3
+    9a0e86f889891aaf2d2c400b52c4c5738b060fadcb5b59add6e6c1f17e99feff0bc1e4a1137178e3509070fb47c3f0ed
+    abf9e92635c0c6ffdf0493875d05ffb88f0065e3ff11c1e4611721f8a21fc77d7ca907be8cf3bfe709791bb314fe3dcc
+    446d246a4fd4d663b69dcbac9a5493a9bc60e82bd430d71acb3197856bac6d6fde2e5e7b0d6da1d31833ca4e911e87b9
+    be2ca9e56a90a3722012e28f1f87cab2cdb06de4cfae315fc355e871b1eaaa6acfe7ced1a514bb0ddadf26df065fe5e6
+    93fe0e98ffff5302bfc2ccc35383fde7ac095d249ea0fef38a66e654a5408df48c4584d193d4cfd9817f6a52631ebf48
+    5932a5dbe22d6a58cea2786a2225de5034593c357e87e9ff1f114c1e3ecdb8b41026bd037023199fbe724532e875bd5c
+    a2dc6d71c5d04dbda0abe229d1944b624a9464d99a1588a76e8b256ae098634de9a63a9616efdc51a929ac0aa785b4a0
+    68c2aa5c1a4eb3f13f43e00c7cd67bc98f11b43cdd15e20707613d639b166b2522a7978d82e36cafcba8d4e98f19d377
+    1bbc295dd3d88cb136b766ad906ed255b3698a38a768545aa67969d919fffb0dc1e4a12390fa42178130da06806432ea
+    0bf8fe6b497db126f545ab54aa95ecf55f20f708a6a7c302accf75dbbedce6956a506a093ff0eb0b3a1ac03557615f43
+    18ca51f5288b03f6050dcb89baaaa23f77054da8fefa3943d2caaa6428e8cab66eb1400d45974bf5da59ad60d022d54c
+    496d79b5a37ea76bab751797964a38a44e8eadbe9b249f299dd6f1ffb708260f1d84675f8d580bfd61344dd1f1b1f1e7
+    5f4e07adc3f0581a133bb30a1c8bff9e20709afc120f425b3b3710b3e77c959bb6d8e1b7575ab1ecce2db654de58e65d
+    c2d758db5efe1c2d9d52d8249628066a59a6936a3dfa7a734f881f1a824ab29141c7e933edd87a2c5b9cac9ce909f103
+    03b07e91f52919a61d5fdd3e39e0eeaf467e04fde3e8dead84dc6bfa59495ba639133ba836b609194d76165b289baafc
+    bf4b3079e870f46e987e121fc8acd282f52b5b1f3e1bff0f08260fbb05e18daf0408874ee2fd281bff0f09260fbb06a1
+    cdb01f3f00f85866f6ffeb041488e3e1ab4f6c1e1ddd17e2d369a8bc649b529ca62e979592a9146ae1ab664a9fcbb836
+    d7efb0e0cb76c039edac3d5fd698f54c667b837c5f1fdc614bceac71f570c8bdc45cdd4af760ef215939b037c48f8e42
+    e54aa37fc2e2c24d8483ed7c9507c5a31bbd2df76336c4a03dfdbf1bf5ffe6a28ff04bc6f04c968dffdf08260f1d8ac4
+    e635d4f613dce26df1726d09404c8f8c8d8c8976fcdf0f3f46ff1f7e073fc7130f9f5af77d530f118e8308cf2dfa7e18
+    cde9c5228d6f6a8c36c02dc2fdfe69c560c1e07d9bc59065e0237ddca2ec9f47e3266966efa6ca88096e31eabb8ce6ae
+    faff1f38ed8733e41e1e0e36d9e53d713bbe5d5d3a9dd434ddb4774ad5cf065c86aa4effa42bbb6dd672bb0f84f8fe7e
+    a8dc603b67cb9afdc0b5e311f79efd1af995879ae03fc486aac6f879e5f47edbacafb3b043f53970a25d621bca9a0887
+    5d0c36553f92d3f270ef717ba57d9be2789d4cffff9160f2d06118fcda8b419248ee8f4fca725e5a3db19a144e7f4e58
+    153e23a447d24858d2d8fa5f14fa08fc13fe006fc24fe0fbf0255882733081c4dd8df8563288ea72b0975beca90a1f2a
+    b7a94bbd5b272c7a5f0cbe376a6d2c45e2ece1ade3162dc9fbbe955c383bfb6a9696f00a4b0e6d17bc77eb5976896f53
+    cceab61acd1ed93a66d1267ae1e3238d2e3bd62fe40f6e1db5ef1943c5ee6860d5c5b686ac2a3ec6fdeca5194b15cfc4
+    b6c4200a722226fbd1c7b7f8ecdd1ab428fdb1a8af76cf7c6c4b089248a43f66ff531152e699fcff8b60f2b00bd073d7
+    1f207d3d90a5928cdf14d7033af1937e423e22df20fdb04ae28ec6af1db4c3db9521dbb69d57a8211985eb6bdb27432e
+    5bb64d7e9cf076b2c8333fe358754f59cd12d7cfc4867d640fde20dddeb427cbcf84f8781c2af36c1551673fc1bd66a8
+    ab8fbb486fcb170a6d51617d3ab67c45985f1548b07ffe5358bc83dea2aa9d1d7547352c527b1eb65fb9cb07706f4b77
+    71da66feefc5ff77c504e2ee1e3f49f4e5d8ae20b627888dfffb049387dd80eebb07fd04faaaffffcdf67fc07b049387
+    cec79ebbe82672611e7cdfc9e3345d95ff07
+    """
+priv const LOSSLESS_TOM_DATABASE_BYTES: u64 = 18_432
+
+test "SQLite metadata reads lossless TOM tables for calculation groups, field parameters, refresh policies and annotations" {
+    let model = read_semantic_model(unpack(LOSSLESS_TOM_DATABASE, LOSSLESS_TOM_DATABASE_BYTES)?)?
+    assert model.annotations == [bloodpbi.model.Annotation { name: "ModelAnn", value: "M" }]
+    assert model.tables[0].annotations == [bloodpbi.model.Annotation { name: "TableAnn", value: "T" }]
+    assert model.tables[0].columns[0].annotations == [bloodpbi.model.Annotation { name: "ColAnn", value: "C" }]
+    assert model.tables[0].refresh_policy == .Some(bloodpbi.model.RefreshPolicy {
+        policy_type: "basic"
+        rolling_window_granularity: "year"
+        rolling_window_periods: 5
+        incremental_granularity: "month"
+        incremental_periods: 3
+        incremental_periods_offset: -1
+        polling_expression: "let m = 1 in m"
+        source_expression: "let s = 1 in s"
+    })
+    assert model.tables[0].partitions == [bloodpbi.model.Partition {
+        name: "2024Q1"
+        kind: .PolicyRange
+        mode: .Import
+        policy_start: "2024-01-01"
+        policy_end: "2024-04-01"
+        policy_granularity: "quarter"
+    }]
+    assert model.tables[1].calculation_group == .Some(bloodpbi.model.CalculationGroup {
+        precedence: 25
+        description: "Time group"
+        multiple_or_empty_selection_expression: "SELECTEDMEASURE()"
+        multiple_or_empty_selection_format_string_expression: "\"#,0\""
+        multiple_or_empty_selection_description: "Multi"
+        no_selection_expression: "0"
+        no_selection_format_string_expression: "\"0.0%\""
+        no_selection_description: "None"
+    })
+    assert model.tables[2].columns[0].group_by_columns == ["MetricFields"]
+    assert model.tables[2].columns[0].extended_properties == [
+        bloodpbi.model.ExtendedProperty { kind: "json", name: "ParameterMetadata", value: "{\"version\":3,\"kind\":2}" },
+        bloodpbi.model.ExtendedProperty { kind: "string", name: "Hint", value: "Slicer" },
+    ]
+    assert model.data_sources == [bloodpbi.model.DataSource {
+        name: "DW"
+        kind: "structured"
+        description: "Warehouse"
+        lineage_tag: "ds-1"
+        protocol: "tds"
+        address_json: "{\"server\":\"sql01\"}"
+        context_expression: "let x = 1 in x"
+    }]
+    assert model.perspectives == [bloodpbi.model.Perspective {
+        name: "Exec"
+        description: "Executive"
+        tables: [bloodpbi.model.PerspectiveTable {
+            table: "Sales"
+            columns: ["Amount"]
+            annotations: [bloodpbi.model.Annotation { name: "PerspectiveTableAnn", value: "PT" }]
+        }]
+        annotations: [bloodpbi.model.Annotation { name: "PerspectiveAnn", value: "P" }]
+    }]
+    assert model.cultures == [bloodpbi.model.Culture {
+        name: "fr-FR"
+        linguistic_metadata: "{\"Version\":\"1.0.0\"}"
+        translations: [
+            bloodpbi.model.ObjectTranslation { object_kind: "table", table: "Sales", property: "caption", value: "Ventes" },
+            bloodpbi.model.ObjectTranslation { object_kind: "column", table: "Sales", name: "Amount", property: "caption", value: "Montant" },
+            bloodpbi.model.ObjectTranslation { object_kind: "perspective", name: "Exec", property: "caption", value: "Direction" },
+            bloodpbi.model.ObjectTranslation {
+                object_kind: "level"
+                table: "Sales"
+                name: "Total"
+                parent: "Amounts"
+                property: "caption"
+                value: "Somme"
+            },
+        ]
+        annotations: [bloodpbi.model.Annotation { name: "CultureAnn", value: "CU" }]
+    }]
+    assert model.roles[0].annotations == [bloodpbi.model.Annotation { name: "RoleAnn", value: "R" }]
+    assert model.expressions[0].annotations == [bloodpbi.model.Annotation { name: "PBI_ResultType", value: "Table" }]
+    assert model.tables[1].calculation_items[0].annotations == [bloodpbi.model.Annotation { name: "ItemAnn", value: "I" }]
+    assert model.functions == [bloodpbi.model.DaxFunction {
+        name: "AddTax"
+        expression: "(x) => x * 1.1"
+        description: "Tax"
+        lineage_tag: "fn-1"
+        annotations: [bloodpbi.model.Annotation { name: "FnAnn", value: "F" }]
     }]
 }

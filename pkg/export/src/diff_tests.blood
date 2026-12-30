@@ -221,3 +221,19 @@ test "role column permissions compare without order or ASCII case" {
     assert inspected_col_perm.field("column")?.as_str()? == "Amount"
     assert inspected_col_perm.field("metadata_permission")?.as_str()? == "none"
 }
+
+test "diff detects calculation group, refresh policy, policyRange partition and field parameter changes" {
+    let after = edited { mut model =>
+        model.tables[0].calculation_group = .Some(bloodpbi.model.CalculationGroup { precedence: 5 })
+        model.tables[0].refresh_policy = .Some(bloodpbi.model.RefreshPolicy { rolling_window_periods: 3 })
+        model.tables[0].partitions[0].policy_start = "2024-01-01"
+        model.tables[0].columns[1].group_by_columns = ["OrderKey"]
+        model.tables[0].columns[1].extended_properties = [
+            bloodpbi.model.ExtendedProperty { name: "ParameterMetadata", value: "{\"version\":3}" },
+        ]
+    }
+    assert change_labels(diff_artifacts(full_artifact(), after)) == [
+        "modified table Sales partitions,calculation_group,refresh_policy",
+        "modified column Sales[Amount] group_by_columns,extended_properties",
+    ]
+}

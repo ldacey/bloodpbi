@@ -2,7 +2,7 @@
 
 In addition to the `bloodpbi` CLI, `just release` (and every GitHub Release archive) ships two embeddable library targets:
 
-- **C11 shared library (`libbloodpbi.so` on Linux, `libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows, and `bloodpbi.h`)**: exports 23 `bloodpbi_*` functions for JSON inspection, 12-table catalog export, TMDL conversion, semantic model diffing, streaming table cursors, and zero-copy Apache Arrow C Streams (`struct ArrowArrayStream`).
+- **C11 shared library (`libbloodpbi.so` on Linux, `libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows, and `bloodpbi.h`)**: exports 25 `bloodpbi_*` functions for JSON inspection, 12-table catalog export, offline `.vpax` export, TMDL and TMSL `model.bim` conversion, semantic model diffing, streaming table cursors, and zero-copy Apache Arrow C Streams (`struct ArrowArrayStream`).
 - **WebAssembly module (`bloodpbi.wasm`)**: compiled for `wasm32-unknown-unknown` with zero host imports so browser apps, Web Workers, and Node.js services can decode Power BI files in memory and feed `duckdb-wasm` or Arrow JS.
 
 For standard CLI, Parquet, DuckDB, and Polars usage without FFI code, see [DuckDB and Polars](duckdb-and-polars.md).
@@ -479,7 +479,7 @@ Every `bloodpbi_*_into` function accepts an output buffer `(uint8_t *out_ptr, si
 | `-2` | `Decode` | Input bytes are truncated, corrupt, unsupported, or failed ZIP, XPress9, ABF, or VertiPaq decoding |
 | `-3` | `UnknownTable` | Requested catalog table name is not in `CATALOG_TABLE_NAMES`, or the semantic model contains no table with the requested name |
 | `-4` | `Export` | Table cannot be encoded in the requested format, such as exporting a zero-column table to Parquet or exceeding format size limits |
-| `-5` | `NoModel` | Input decoded cleanly, but holds no semantic model (for TMDL conversion) or no stored `DataModel` ABF (for table row streaming) |
+| `-5` | `NoModel` | Input decoded cleanly, but holds no semantic model (for TMDL or `model.bim` conversion) or no stored `DataModel` ABF (for table row streaming) |
 | `-6` | `UnknownColumn` | One or more column names in `columns_json` do not exist on the requested table |
 
 ### `kind_hint`
@@ -488,7 +488,7 @@ Every decoding entry point accepts `(const uint8_t *kind_hint_ptr, size_t kind_h
 
 - **`""` (empty slice)**: Auto-detects the artifact format from `name` and magic bytes.
 - **Explicit artifact kind** (ASCII case-insensitive): `"pbix"`, `"pbit"`, `"pbip"`, `"bim"`, `"tmdl"`, `"pbir"`, `"reportLayout"`, `"dataMashup"`, `"dataflow"`, `"abf"`, `"metadataSqlite"`, or `"vpax"`.
-- **`"files_json"`**: Interprets `input` as a UTF-8 JSON array representing a multi-file `.pbip` project, `*.Dataflow` folder, or `definition/*.tmdl` directory. Each JSON object provides `"path"` and exactly one of `"text"` (UTF-8 string) or `"base64"` (standard Base64-encoded bytes):
+- **`"files_json"`**: Interprets `input` as a UTF-8 JSON array representing a multi-file `.pbip` project, `*.Dataflow` folder, `definition/*.tmdl` directory, or Tabular Editor `SaveToFolder` (`database.json`) directory. Each JSON object provides `"path"` and exactly one of `"text"` (UTF-8 string) or `"base64"` (standard Base64-encoded bytes):
 
 ```json
 [
@@ -513,6 +513,8 @@ Every byte-slice parameter is passed as a `(pointer, length)` pair.
 | `int64_t bloodpbi_export_all_catalog_into(name, kind_hint, input, format, out)` | Decodes the artifact once and writes all 12 catalog tables in `CATALOG_TABLE_NAMES` order (`format` is `"ipc"` or `"parquet"`), each prefixed by its little-endian `uint64_t` byte length. |
 | `int64_t bloodpbi_catalog_arrow_stream_open(name, kind_hint, input, table_name, uint8_t *out_stream)` | Populates a caller-allocated `struct ArrowArrayStream` (`out_stream`) for one catalog table (`0` on success, `-1` to `-6` with `out_stream->release == NULL` on failure). |
 | `int64_t bloodpbi_convert_tmdl_json_into(name, kind_hint, input, out)` | Converts the semantic model to a JSON array of `{"path", "text"}` TMDL file entries, returning `-5` when no semantic model exists. |
+| `int64_t bloodpbi_convert_bim_into(name, kind_hint, input, out)` | Converts the semantic model to a canonical 2-space-indented TMSL `model.bim` JSON document, returning `-5` when no semantic model exists. |
+| `int64_t bloodpbi_export_vpax_into(name, kind_hint, input, out)` | Exports the semantic model and VertiPaq storage metrics as an offline `.vpax` ZIP archive (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`), returning `-5` when neither a semantic model nor storage exists. |
 | `int64_t bloodpbi_diff_bytes_into(before_name, before_kind, before_input, after_name, after_kind, after_input, out)` | Decodes two artifacts and writes structural and storage footprint differences as one JSON object. |
 | `int64_t bloodpbi_table_stream_open(name, kind_hint, input, table_name, columns_json, format, batch_rows, out_handle)` | Opens a streaming VertiPaq table cursor, writes a little-endian `uint64_t` handle into `out_handle`, and returns `8`. Empty `columns_json` selects every non-RowNumber column, and `batch_rows == 0` selects 65,536 rows. |
 | `int64_t bloodpbi_table_stream_row_count(uint64_t handle)` | Returns the total row count of the open table stream, or `-1` for an invalid handle. |

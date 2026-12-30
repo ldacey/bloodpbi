@@ -471,3 +471,69 @@ test "file stems leave non-reserved prefixes and multi-byte names unchanged" {
     assert pool.unique_stem("CON") == "%43ON-2"
     assert pool.unique_stem("con") == "%63on"
 }
+
+test "lossless TOM authoring types have sensible defaults" {
+    let group = CalculationGroup {}
+    assert group.precedence == 0
+    assert group.multiple_or_empty_selection_expression == ""
+    assert group.no_selection_expression == ""
+
+    let prop = ExtendedProperty { name: "ParameterMetadata" }
+    assert prop.kind == "json"
+    assert prop.value == ""
+
+    let source = DataSource { name: "Warehouse" }
+    assert source.kind == "provider"
+    assert source.annotations.is_empty()
+
+    let policy = RefreshPolicy {}
+    assert policy.policy_type == "basic"
+    assert policy.rolling_window_periods == 0
+
+    let perspective = Perspective {
+        name: "Exec"
+        tables: [PerspectiveTable { table: "Sales", include_all: true }]
+    }
+    assert perspective.tables[0].include_all
+
+    let culture = Culture {
+        name: "fr-FR"
+        translations: [ObjectTranslation {
+            object_kind: "table"
+            table: "Sales"
+            property: "caption"
+            value: "Ventes"
+        }]
+    }
+    assert culture.translations.len() == 1
+
+    let function = DaxFunction { name: "AddTax", expression: "(x) => x * 1.1" }
+    assert function.annotations.is_empty()
+
+    assert PartitionKind.from_tmschema_code(6) == .Some(.PolicyRange)
+    assert PartitionKind.PolicyRange.as_str() == "policyRange"
+}
+
+test "translations group by object in the order of their first entry" {
+    let entries = [
+        ObjectTranslation { object_kind: "level", table: "Sales", parent: "Calendar", name: "Year", property: "caption", value: "Année" },
+        ObjectTranslation { object_kind: "column", table: "Sales", name: "Net", property: "caption", value: "Net" },
+        ObjectTranslation { object_kind: "model", property: "caption", value: "Entreprise" },
+        ObjectTranslation { object_kind: "column", table: "Sales", name: "Net", property: "description", value: "Montant" },
+        ObjectTranslation { object_kind: "measure", table: "Sales", name: "Net", property: "caption", value: "Mesure" },
+        ObjectTranslation { object_kind: "perspective", name: "Sales", property: "caption", value: "Ventes" },
+        ObjectTranslation { object_kind: "unknown", name: "x", property: "caption", value: "x" },
+    ]
+    let tree = group_translations(entries)
+    assert tree.nodes == [
+        TranslationNode { object_kind: "model", entries: [2], children: [1, 6] },
+        TranslationNode { object_kind: "table", name: "Sales", children: [2, 4, 5] },
+        TranslationNode { object_kind: "hierarchy", name: "Calendar", children: [3] },
+        TranslationNode { object_kind: "level", name: "Year", entries: [0] },
+        TranslationNode { object_kind: "column", name: "Net", entries: [1, 3] },
+        TranslationNode { object_kind: "measure", name: "Net", entries: [4] },
+        TranslationNode { object_kind: "perspective", name: "Sales", entries: [5] },
+    ]
+    assert tree.children_of(1, "column") == [4]
+    assert tree.children_of(0, "perspective") == [6]
+}

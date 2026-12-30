@@ -16,6 +16,15 @@ pub enum Error {
     SchemaMismatch
     /// The table has no columns, which a Parquet file cannot hold.
     EmptySchema
+    /// The artifact holds neither a semantic model nor VertiPaq storage.
+    NoModel
+    /// The ZIP archive writer refused an entry.
+    Archive { cause: zip.Error }
+}
+
+/// Encodes one semantic model as a canonical 2-space-indented TMSL model.bim JSON document.
+pub fn to_bim_json(model: bloodpbi.model.SemanticModel) -> str {
+    bloodpbi.tmsl.emit(model)
 }
 
 /// Builds one catalog table as an Arrow record batch with non-nullable fields.

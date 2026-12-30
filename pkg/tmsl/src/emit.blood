@@ -1,0 +1,582 @@
+/// Writes canonical 2-space-indented TMSL model.bim JSON documents.
+namespace bloodpbi.tmsl
+
+/// How many times longer than its compact form the indented document may be.
+priv const MAX_LAYOUT_GROWTH: u64 = 8
+
+/// Emits a semantic model as a deterministic, 2-space-indented TMSL model.bim JSON document. A document
+/// whose embedded JSON nests too deep to indent stays compact.
+pub fn emit(model: bloodpbi.model.SemanticModel) -> str {
+    let writer = std.json.Writer.new()
+    writer.object() { mut writer =>
+        put_optional_str(mut writer, "name", model.name)
+        if model.compatibility_level != 0 { writer.field_u64("compatibilityLevel", model.compatibility_level) }
+        put_optional_str(mut writer, "description", model.description)
+        writer.field_object("model") { mut writer => write_model_fields(mut writer, model) }
+    }
+    let compact = writer.finish()
+
+    let options = std.json.PrettyOptions { indent: 2, max_output: compact.len() * MAX_LAYOUT_GROWTH + 65_536 }
+    let text = std.json.format_pretty_with(compact, options) catch { std.json.Bad { .. } => compact }
+    text.push("\n")
+    text
+}
+
+priv fn write_model_fields(mut writer: std.json.Writer, model: bloodpbi.model.SemanticModel) {
+    put_optional_str(mut writer, "description", model.description)
+    put_optional_str(mut writer, "culture", model.culture)
+    put_optional_str(mut writer, "defaultPowerBIDataSourceVersion", model.default_data_source_version)
+    if !(model.default_mode is .Import) {
+        writer.field_str("defaultMode", model.default_mode.as_str())
+    }
+    if !model.query_groups.is_empty() {
+        put_object_array(mut writer, "queryGroups", model.query_groups) { mut writer, group =>
+            writer.field_str("folder", group.folder)
+            put_optional_str(mut writer, "description", group.description)
+            write_annotations(mut writer, group.annotations)
+        }
+    }
+    if !model.data_sources.is_empty() {
+        put_object_array(mut writer, "dataSources", model.data_sources) { mut writer, source =>
+            write_data_source_fields(mut writer, source)
+        }
+    }
+    put_object_array(mut writer, "tables", model.tables) { mut writer, table => write_table_fields(mut writer, table) }
+    if !model.relationships.is_empty() {
+        put_object_array(mut writer, "relationships", model.relationships) { mut writer, relationship =>
+            write_relationship_fields(mut writer, relationship)
+        }
+    }
+    if !model.roles.is_empty() {
+        put_object_array(mut writer, "roles", model.roles) { mut writer, role => write_role_fields(mut writer, role) }
+    }
+    if !model.expressions.is_empty() {
+        put_object_array(mut writer, "expressions", model.expressions) { mut writer, expression =>
+            write_expression_fields(mut writer, expression)
+        }
+    }
+    if !model.perspectives.is_empty() {
+        put_object_array(mut writer, "perspectives", model.perspectives) { mut writer, perspective =>
+            write_perspective_fields(mut writer, perspective)
+        }
+    }
+    if !model.cultures.is_empty() {
+        put_object_array(mut writer, "cultures", model.cultures) { mut writer, culture =>
+            write_culture_fields(mut writer, culture)
+        }
+    }
+    if !model.functions.is_empty() {
+        put_object_array(mut writer, "functions", model.functions) { mut writer, func =>
+            write_dax_function_fields(mut writer, func)
+        }
+    }
+    write_annotations(mut writer, model.annotations)
+}
+
+priv fn write_table_fields(mut writer: std.json.Writer, table: bloodpbi.model.Table) {
+    writer.field_str("name", table.name)
+    put_optional_str(mut writer, "description", table.description)
+    put_optional_str(mut writer, "dataCategory", table.data_category)
+    put_optional_str(mut writer, "lineageTag", table.lineage_tag)
+    if table.is_hidden { writer.field_bool("isHidden", true) }
+    if table.is_private { writer.field_bool("isPrivate", true) }
+    if table.calculation_group.is_some() || !table.calculation_items.is_empty() {
+        writer.field_object("calculationGroup") { mut writer =>
+            if table.calculation_group is .Some(group) {
+                if group.precedence != 0 { writer.field_i64("precedence", group.precedence) }
+                put_optional_str(mut writer, "description", group.description)
+                write_selection_expression(
+                    mut writer,
+                    "multipleOrEmptySelectionExpression",
+                    EmittedSelection {
+                        expression: group.multiple_or_empty_selection_expression.clone()
+                        format_string_expression: group.multiple_or_empty_selection_format_string_expression.clone()
+                        description: group.multiple_or_empty_selection_description.clone()
+                    },
+                )
+                write_selection_expression(
+                    mut writer,
+                    "noSelectionExpression",
+                    EmittedSelection {
+                        expression: group.no_selection_expression.clone()
+                        format_string_expression: group.no_selection_format_string_expression.clone()
+                        description: group.no_selection_description.clone()
+                    },
+                )
+            }
+            if !table.calculation_items.is_empty() {
+                put_object_array(mut writer, "calculationItems", table.calculation_items) { mut writer, item =>
+                    write_calculation_item_fields(mut writer, item)
+                }
+            }
+        }
+    }
+    if table.refresh_policy is .Some(policy) {
+        writer.field_object("refreshPolicy") { mut writer =>
+            writer.field_str("policyType", if policy.policy_type.is_empty() { "basic" } else { policy.policy_type })
+            put_optional_str(mut writer, "rollingWindowGranularity", policy.rolling_window_granularity)
+            if policy.rolling_window_periods != 0 {
+                writer.field_i64("rollingWindowPeriods", policy.rolling_window_periods)
+            }
+            put_optional_str(mut writer, "incrementalGranularity", policy.incremental_granularity)
+            if policy.incremental_periods != 0 {
+                writer.field_i64("incrementalPeriods", policy.incremental_periods)
+            }
+            if policy.incremental_periods_offset != 0 {
+                writer.field_i64("incrementalPeriodsOffset", policy.incremental_periods_offset)
+            }
+            put_expression(mut writer, "pollingExpression", policy.polling_expression)
+            put_expression(mut writer, "sourceExpression", policy.source_expression)
+        }
+    }
+
+    let visible_columns = [column.clone() for column in table.columns if column.kind != .RowNumber]
+    if !visible_columns.is_empty() {
+        put_object_array(mut writer, "columns", visible_columns) { mut writer, column =>
+            write_column_fields(mut writer, column)
+        }
+    }
+    if !table.partitions.is_empty() {
+        put_object_array(mut writer, "partitions", table.partitions) { mut writer, partition =>
+            write_partition_fields(mut writer, partition)
+        }
+    }
+    if !table.measures.is_empty() {
+        put_object_array(mut writer, "measures", table.measures) { mut writer, measure =>
+            write_measure_fields(mut writer, measure)
+        }
+    }
+    if !table.hierarchies.is_empty() {
+        put_object_array(mut writer, "hierarchies", table.hierarchies) { mut writer, hierarchy =>
+            write_hierarchy_fields(mut writer, hierarchy)
+        }
+    }
+    write_annotations(mut writer, table.annotations)
+}
+
+priv fn write_column_fields(mut writer: std.json.Writer, column: bloodpbi.model.Column) {
+    if column.kind != .Data || !column.expression.is_empty() {
+        writer.field_str("type", column.kind.as_str())
+    }
+    writer.field_str("name", column.name)
+    if column.data_type != .Unknown {
+        writer.field_str("dataType", column.data_type.as_str())
+    }
+    put_optional_str(mut writer, "sourceColumn", column.source_column)
+    put_expression(mut writer, "expression", column.expression)
+    put_optional_str(mut writer, "description", column.description)
+    put_optional_str(mut writer, "formatString", column.format_string)
+    put_optional_str(mut writer, "displayFolder", column.display_folder)
+    put_optional_str(mut writer, "dataCategory", column.data_category)
+    put_optional_str(mut writer, "summarizeBy", column.summarize_by)
+    put_optional_str(mut writer, "sortByColumn", column.sort_by_column)
+    put_optional_str(mut writer, "lineageTag", column.lineage_tag)
+    if column.is_hidden { writer.field_bool("isHidden", true) }
+    if column.is_key { writer.field_bool("isKey", true) }
+    if !column.is_nullable { writer.field_bool("isNullable", false) }
+    if !column.group_by_columns.is_empty() {
+        writer.field_object("relatedColumnDetails") { mut writer =>
+            put_object_array(mut writer, "groupByColumns", column.group_by_columns) { mut writer, grouping =>
+                writer.field_str("groupingColumn", grouping)
+            }
+        }
+    }
+    if !column.extended_properties.is_empty() {
+        put_object_array(mut writer, "extendedProperties", column.extended_properties) { mut writer, prop =>
+            let prop_kind = if prop.kind.is_empty() { "json" } else { prop.kind }
+            writer.field_str("type", prop_kind)
+            writer.field_str("name", prop.name)
+            if prop_kind == "json" {
+                let _ = put_json_or_str(mut writer, "value", prop.value)
+            } else if prop.value.is_empty() {
+                writer.field_str("value", "")
+            } else {
+                put_expression(mut writer, "value", prop.value)
+            }
+        }
+    }
+    write_annotations(mut writer, column.annotations)
+}
+
+priv fn write_partition_fields(mut writer: std.json.Writer, partition: bloodpbi.model.Partition) {
+    writer.field_str("name", partition.name)
+    if partition.mode != .Default {
+        writer.field_str("mode", partition.mode.as_str())
+    }
+    put_optional_str(mut writer, "queryGroup", partition.query_group)
+
+    let is_policy_range = partition.kind is .PolicyRange
+    let has_source = partition.kind != .None
+        || !partition.expression.is_empty()
+        || !partition.data_source.is_empty()
+        || !partition.entity_name.is_empty()
+        || !partition.schema_name.is_empty()
+        || !partition.expression_source.is_empty()
+    if has_source {
+        writer.field_object("source") { mut writer =>
+            writer.field_str("type", partition.kind.as_str())
+            let expression_key = if partition.kind is .Query { "query" } else { "expression" }
+            put_expression(mut writer, expression_key, partition.expression)
+            put_optional_str(mut writer, "dataSource", partition.data_source)
+            put_optional_str(mut writer, "entityName", partition.entity_name)
+            put_optional_str(mut writer, "schemaName", partition.schema_name)
+            put_optional_str(mut writer, "expressionSource", partition.expression_source)
+            if is_policy_range {
+                put_optional_str(mut writer, "start", partition.policy_start)
+                put_optional_str(mut writer, "end", partition.policy_end)
+                put_optional_str(mut writer, "granularity", partition.policy_granularity)
+            }
+        }
+    }
+    write_annotations(mut writer, partition.annotations)
+}
+
+priv fn write_measure_fields(mut writer: std.json.Writer, measure: bloodpbi.model.Measure) {
+    writer.field_str("name", measure.name)
+    put_expression(mut writer, "expression", measure.expression)
+    put_optional_str(mut writer, "description", measure.description)
+    put_optional_str(mut writer, "formatString", measure.format_string)
+    if !measure.format_string_expression.is_empty() {
+        writer.field_object("formatStringDefinition") { mut writer =>
+            put_expression(mut writer, "expression", measure.format_string_expression)
+        }
+    }
+    put_optional_str(mut writer, "displayFolder", measure.display_folder)
+    if measure.data_type != .Unknown {
+        writer.field_str("dataType", measure.data_type.as_str())
+    }
+    put_optional_str(mut writer, "lineageTag", measure.lineage_tag)
+    if measure.is_hidden { writer.field_bool("isHidden", true) }
+    write_annotations(mut writer, measure.annotations)
+}
+
+priv fn write_hierarchy_fields(mut writer: std.json.Writer, hierarchy: bloodpbi.model.Hierarchy) {
+    writer.field_str("name", hierarchy.name)
+    put_optional_str(mut writer, "description", hierarchy.description)
+    put_optional_str(mut writer, "displayFolder", hierarchy.display_folder)
+    put_optional_str(mut writer, "lineageTag", hierarchy.lineage_tag)
+    if hierarchy.is_hidden { writer.field_bool("isHidden", true) }
+    if !hierarchy.levels.is_empty() {
+        put_object_array(mut writer, "levels", hierarchy.levels) { mut writer, level =>
+            writer.field_str("name", level.name)
+            writer.field_u64("ordinal", level.ordinal)
+            writer.field_str("column", level.column)
+        }
+    }
+    write_annotations(mut writer, hierarchy.annotations)
+}
+
+priv fn write_calculation_item_fields(mut writer: std.json.Writer, item: bloodpbi.model.CalculationItem) {
+    writer.field_str("name", item.name)
+    put_expression(mut writer, "expression", item.expression)
+    if item.ordinal != 0 { writer.field_i64("ordinal", item.ordinal) }
+    put_optional_str(mut writer, "description", item.description)
+    if !item.format_string_expression.is_empty() {
+        writer.field_object("formatStringDefinition") { mut writer =>
+            put_expression(mut writer, "expression", item.format_string_expression)
+        }
+    }
+    write_annotations(mut writer, item.annotations)
+}
+
+priv fn write_relationship_fields(mut writer: std.json.Writer, relationship: bloodpbi.model.Relationship) {
+    put_optional_str(mut writer, "name", relationship.name)
+    writer.field_str("fromTable", relationship.from_table)
+    writer.field_str("fromColumn", relationship.from_column)
+    writer.field_str("toTable", relationship.to_table)
+    writer.field_str("toColumn", relationship.to_column)
+    if relationship.from_cardinality != .Many {
+        writer.field_str("fromCardinality", relationship.from_cardinality.as_str())
+    }
+    if relationship.to_cardinality != .One {
+        writer.field_str("toCardinality", relationship.to_cardinality.as_str())
+    }
+    if relationship.cross_filter != .OneDirection {
+        writer.field_str("crossFilteringBehavior", relationship.cross_filter.as_str())
+    }
+    if !relationship.is_active { writer.field_bool("isActive", false) }
+    if relationship.relies_on_referential_integrity {
+        writer.field_bool("relyOnReferentialIntegrity", true)
+    }
+    write_annotations(mut writer, relationship.annotations)
+}
+
+priv fn write_role_fields(mut writer: std.json.Writer, role: bloodpbi.model.Role) {
+    writer.field_str("name", role.name)
+    put_optional_str(mut writer, "description", role.description)
+    put_optional_str(mut writer, "modelPermission", role.model_permission)
+
+    let merged = merge_role_permissions(role)
+    if !merged.is_empty() {
+        put_object_array(mut writer, "tablePermissions", merged) { mut writer, entry =>
+            writer.field_str("name", entry.permission.table)
+            put_expression(mut writer, "filterExpression", entry.permission.filter_expression)
+            put_optional_str(mut writer, "metadataPermission", entry.permission.metadata_permission)
+            if !entry.column_permissions.is_empty() {
+                put_object_array(mut writer, "columnPermissions", entry.column_permissions) { mut writer, column =>
+                    writer.field_str("name", column.column)
+                    put_optional_str(mut writer, "metadataPermission", column.metadata_permission)
+                }
+            }
+        }
+    }
+    if !role.members.is_empty() {
+        put_object_array(mut writer, "members", role.members) { mut writer, member =>
+            put_optional_str(mut writer, "memberName", member.name)
+            put_optional_str(mut writer, "memberId", member.member_id)
+            put_optional_str(mut writer, "identityProvider", member.identity_provider)
+            put_optional_str(mut writer, "memberType", member.member_type)
+        }
+    }
+    write_annotations(mut writer, role.annotations)
+}
+
+priv fn merge_role_permissions(role: bloodpbi.model.Role) -> Vec<RoleTableEntry> {
+    let merged: Vec<RoleTableEntry> = []
+    let emitted = Vec.filled(role.column_permissions.len(), false)
+    for permission in role.table_permissions {
+        let attached: Vec<bloodpbi.model.ColumnPermission> = []
+        if has_own_permission(permission) {
+            collect_table_column_permissions(role.column_permissions, permission.table, mut emitted, mut attached)
+        }
+        merged.push(RoleTableEntry { permission: permission.clone(), column_permissions: attached })
+    }
+    for index in 0..role.column_permissions.len() {
+        if emitted[index] { continue }
+        let table = role.column_permissions[index].table.clone()
+        let attached: Vec<bloodpbi.model.ColumnPermission> = []
+        collect_table_column_permissions(role.column_permissions, table, mut emitted, mut attached)
+        merged.push(RoleTableEntry {
+            permission: bloodpbi.model.TablePermission { table }
+            column_permissions: attached
+        })
+    }
+    merged
+}
+
+priv fn collect_table_column_permissions(
+    permissions: [bloodpbi.model.ColumnPermission],
+    table: str,
+    mut emitted: Vec<bool>,
+    mut out: Vec<bloodpbi.model.ColumnPermission>,
+) {
+    for index in 0..permissions.len() {
+        if emitted[index] || !bloodpbi.model.eq_ignore_ascii_case(permissions[index].table, table) { continue }
+        out.push(permissions[index].clone())
+        emitted[index] = true
+    }
+}
+
+priv fn write_expression_fields(mut writer: std.json.Writer, expression: bloodpbi.model.SharedExpression) {
+    writer.field_str("name", expression.name)
+    put_optional_str(mut writer, "kind", expression.kind)
+    put_expression(mut writer, "expression", expression.expression)
+    put_optional_str(mut writer, "description", expression.description)
+    put_optional_str(mut writer, "queryGroup", expression.query_group)
+    put_optional_str(mut writer, "lineageTag", expression.lineage_tag)
+    write_annotations(mut writer, expression.annotations)
+}
+
+/// One calculation group selection expression block to emit into TMSL JSON.
+priv struct EmittedSelection {
+    expression: str
+    format_string_expression: str
+    description: str
+}
+
+priv fn write_selection_expression(mut writer: std.json.Writer, key: str, selection: EmittedSelection) {
+    if selection.expression.is_empty()
+        && selection.format_string_expression.is_empty()
+        && selection.description.is_empty() {
+        return
+    }
+    writer.field_object(key) { mut writer =>
+        put_expression(mut writer, "expression", selection.expression)
+        if !selection.format_string_expression.is_empty() {
+            writer.field_object("formatStringDefinition") { mut writer =>
+                put_expression(mut writer, "expression", selection.format_string_expression)
+            }
+        }
+        put_optional_str(mut writer, "description", selection.description)
+    }
+}
+
+priv fn write_annotations(mut writer: std.json.Writer, annotations: [bloodpbi.model.Annotation]) {
+    if annotations.is_empty() { return }
+    put_object_array(mut writer, "annotations", annotations) { mut writer, annotation =>
+        writer.field_str("name", annotation.name)
+        if annotation.value.is_empty() {
+            writer.field_str("value", "")
+        } else {
+            put_expression(mut writer, "value", annotation.value)
+        }
+    }
+}
+
+/// Writes a property that is set as the JSON it holds, or as text when it is not JSON. The result says
+/// whether it was JSON.
+priv fn put_json_or_str(mut writer: std.json.Writer, key: str, value: str) -> bool {
+    if value.is_empty() { return false }
+    if (try writer.field_raw(key, value)).is_ok() { return true }
+    writer.field_str(key, value)
+    false
+}
+
+priv fn write_data_source_fields(mut writer: std.json.Writer, source: bloodpbi.model.DataSource) {
+    writer.field_str("type", if source.kind.is_empty() { "provider" } else { source.kind })
+    writer.field_str("name", source.name)
+    put_optional_str(mut writer, "description", source.description)
+    put_optional_str(mut writer, "lineageTag", source.lineage_tag)
+    put_optional_str(mut writer, "connectionString", source.connection_string)
+    put_optional_str(mut writer, "provider", source.provider)
+    put_optional_str(mut writer, "impersonationMode", source.impersonation_mode)
+    if !source.protocol.is_empty() || !source.address_json.is_empty() {
+        writer.field_object("connectionDetails") { mut writer =>
+            put_optional_str(mut writer, "protocol", source.protocol)
+            let _ = put_json_or_str(mut writer, "address", source.address_json)
+        }
+    }
+    let _ = put_json_or_str(mut writer, "credential", source.credential_json)
+    let _ = put_json_or_str(mut writer, "options", source.options_json)
+    put_expression(mut writer, "contextExpression", source.context_expression)
+    write_annotations(mut writer, source.annotations)
+}
+
+priv fn write_perspective_fields(mut writer: std.json.Writer, perspective: bloodpbi.model.Perspective) {
+    writer.field_str("name", perspective.name)
+    put_optional_str(mut writer, "description", perspective.description)
+    if !perspective.tables.is_empty() {
+        put_object_array(mut writer, "tables", perspective.tables) { mut writer, table =>
+            writer.field_str("name", table.table)
+            if table.include_all { writer.field_bool("includeAll", true) }
+            if !table.columns.is_empty() {
+                put_object_array(mut writer, "columns", table.columns) { mut writer, name =>
+                    writer.field_str("name", name)
+                }
+            }
+            if !table.measures.is_empty() {
+                put_object_array(mut writer, "measures", table.measures) { mut writer, name =>
+                    writer.field_str("name", name)
+                }
+            }
+            if !table.hierarchies.is_empty() {
+                put_object_array(mut writer, "hierarchies", table.hierarchies) { mut writer, name =>
+                    writer.field_str("name", name)
+                }
+            }
+            write_annotations(mut writer, table.annotations)
+        }
+    }
+    write_annotations(mut writer, perspective.annotations)
+}
+
+priv fn write_dax_function_fields(mut writer: std.json.Writer, func: bloodpbi.model.DaxFunction) {
+    writer.field_str("name", func.name)
+    put_optional_str(mut writer, "description", func.description)
+    put_expression(mut writer, "expression", func.expression)
+    put_optional_str(mut writer, "lineageTag", func.lineage_tag)
+    write_annotations(mut writer, func.annotations)
+}
+
+priv fn write_culture_fields(mut writer: std.json.Writer, culture: bloodpbi.model.Culture) {
+    writer.field_str("name", culture.name)
+    if !culture.linguistic_metadata.is_empty() {
+        writer.field_object("linguisticMetadata") { mut writer =>
+            let is_json = put_json_or_str(mut writer, "content", culture.linguistic_metadata)
+            if is_json { writer.field_str("contentType", "json") }
+        }
+    }
+    if !culture.translations.is_empty() {
+        let tree = bloodpbi.model.group_translations(culture.translations)
+        writer.field_object("translations") { mut writer =>
+            writer.field_object("model") { mut writer =>
+                writer.field_str("name", "Model")
+                write_translated_properties(mut writer, culture.translations, tree.nodes[0].entries)
+                write_translated_children(mut writer, culture.translations, tree, 0)
+            }
+        }
+    }
+    write_annotations(mut writer, culture.annotations)
+}
+
+/// Writes one array for each kind of translated child object.
+priv fn write_translated_children(
+    mut writer: std.json.Writer,
+    translations: [bloodpbi.model.ObjectTranslation],
+    tree: bloodpbi.model.TranslationTree,
+    parent: u64,
+) {
+    let collections: [(str, str); 6] = [
+        ("table", "tables"),
+        ("column", "columns"),
+        ("measure", "measures"),
+        ("hierarchy", "hierarchies"),
+        ("level", "levels"),
+        ("perspective", "perspectives"),
+    ]
+    for (object_kind, key) in collections {
+        let children = tree.children_of(parent, object_kind)
+        if children.is_empty() { continue }
+        writer.key(key)
+        writer.begin_array()
+        for child in children {
+            writer.begin_object()
+            writer.field_str("name", tree.nodes[child].name)
+            write_translated_properties(mut writer, translations, tree.nodes[child].entries)
+            write_translated_children(mut writer, translations, tree, child)
+            writer.end_object()
+        }
+        writer.end_array()
+    }
+}
+
+/// Writes the first text of each translated property of one object.
+priv fn write_translated_properties(
+    mut writer: std.json.Writer,
+    translations: [bloodpbi.model.ObjectTranslation],
+    entries: [u64],
+) {
+    let pairs: [(str, str); 3] = [
+        ("caption", "translatedCaption"),
+        ("description", "translatedDescription"),
+        ("displayFolder", "translatedDisplayFolder"),
+    ]
+    for (property, key) in pairs {
+        for entry in entries {
+            if translations[entry].property == property && !translations[entry].value.is_empty() {
+                writer.field_str(key, translations[entry].value)
+                break
+            }
+        }
+    }
+}
+
+priv fn put_optional_str(mut writer: std.json.Writer, key: str, value: str) {
+    if !value.is_empty() { writer.field_str(key, value) }
+}
+
+/// Writes a text property that is set. A value with line breaks becomes an array of lines.
+priv fn put_expression(mut writer: std.json.Writer, key: str, value: str) {
+    if !value.contains("\n") {
+        put_optional_str(mut writer, key, value)
+        return
+    }
+    writer.field_array(key) { mut writer =>
+        for line in value.split("\n") {
+            writer.str(line)
+        }
+    }
+}
+
+priv fn put_object_array<T>(
+    mut writer: std.json.Writer,
+    key: str,
+    items: [T],
+    body: (mut std.json.Writer, T) -> (),
+) {
+    writer.field_array(key) { mut writer =>
+        for item in items {
+            writer.object() { mut writer => body(mut writer, item) }
+        }
+    }
+}

@@ -223,6 +223,13 @@ Row grain: for each table in `storage.tables`, one table-summary row with `colum
 | 9 | `relationship_bytes` | `Int64` | Table relationship index bytes (`0` on column rows) |
 | 10 | `user_hierarchy_bytes` | `Int64` | Table user hierarchy bytes (`0` on column rows) |
 | 11 | `total_bytes` | `Int64` | Saturating sum of `data_bytes + dictionary_bytes + hierarchy_bytes + relationship_bytes + user_hierarchy_bytes` |
+| 12 | `physical_encoding` | `Utf8` | Actual VertiPaq physical encoding (`VALUE` or `HASH`, or `""` on table-summary rows or unstored columns) |
+| 13 | `segment_count` | `Int64` | Total `.idfmeta` column segments across partitions (`0` on table-summary rows) |
+| 14 | `partition_count` | `Int64` | Table partition count on table-summary rows, or `.idfmeta` partition count on column rows |
+| 15 | `max_bit_width` | `Int64` | Maximum packed data-ID bit width across segments (`0` on table-summary rows) |
+| 16 | `packed_row_count` | `Int64` | Total bit-packed rows across segments (`0` on table-summary rows) |
+| 17 | `rle_row_count` | `Int64` | Total run-length-encoded rows across segments (`0` on table-summary rows) |
+| 18 | `has_nulls` | `Boolean` | Whether any segment records NULL values (`false` on table-summary rows) |
 
 ### 11. `audit_findings`
 
@@ -250,9 +257,9 @@ Row grain: one row per non-blank extracted expression from `audit.extract_expres
 | 1 | `id` | `Utf8` | Deterministic BLAKE3 identifier (`<kind>-<32-hex>`, suffixed `-2`, `-3` on collisions) |
 | 2 | `source_lang` | `Utf8` | `m_query`, `dax`, or `tsql` |
 | 3 | `mode` | `Utf8` | `expr` (M and DAX) or `stmt` (native T-SQL) |
-| 4 | `kind` | `Utf8` | One of the 10 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
-| 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions, mashup queries, and visual calculations) |
-| 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, role, shared expression, mashup query, or visual calculation) |
+| 4 | `kind` | `Utf8` | One of the 13 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
+| 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions, DAX functions, mashup queries, and visual calculations) |
+| 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, calculation group selection property, refresh policy property, DAX function, role, shared expression, mashup query, or visual calculation) |
 | 7 | `path` | `Utf8` | Canonical artifact path to the expression owner |
 | 8 | `expression` | `Utf8` | Raw expression text |
 
@@ -304,9 +311,9 @@ Unlike the non-null catalog tables, VertiPaq table-row exports (`bloodpbi export
 | 4 | `bidirectional-relationship` | `warning` | `relationship` | A relationship has `cross_filter == bothDirections` | `0` |
 | 5 | `many-to-many-relationship` | `warning` | `relationship` | A relationship has both `from_cardinality == many` and `to_cardinality == many` | `0` |
 | 6 | `inactive-relationship` | `info` | `relationship` | A relationship has `is_active == false` | `0` |
-| 7 | `rls-empty-role` | `warning` | `security` | A security role has zero table permissions or every table permission filter expression is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) | `0` |
-| 8 | `rls-unfiltered-table` | `warning` | `security` | A role names a table permission whose `filter_expression` is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) | `0` |
-| 9 | `unused-column` | `warning` (`info` without a report) | `storage` | A column is unreachable from report field references, measures, calculation items, calculated table expressions, hierarchies, date table key columns (`data_category == "Time"` and `is_key == true`), relationships, RLS filters, and transitive dependencies of used columns (calculated expressions and `sort_by_column`). Excludes `rowNumber` columns, auto-date tables, and calculation group tables. Downgraded to `info` when no report is audited alongside the model | Stored column `total_bytes` (`data_bytes + dictionary_bytes + hierarchy_bytes`, or `0` without storage) |
+| 7 | `rls-empty-role` | `warning` | `security` | A security role has zero table permissions or every table permission filter expression is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case), and no table or column permission sets `metadataPermission` to `none` | `0` |
+| 8 | `rls-unfiltered-table` | `warning` | `security` | A role names a table permission whose `filter_expression` is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) and whose `metadata_permission` is not `none` | `0` |
+| 9 | `unused-column` | `warning` (`info` without a report) | `storage` | A column is unreachable from report field references, measures, calculation items, calculation group selection expressions, table `refreshPolicy` expressions, calculated table expressions, DAX user-defined functions, hierarchies, date table key columns (`data_category == "Time"` and `is_key == true`), relationships, RLS filters, and transitive dependencies of used columns (calculated expressions, `sort_by_column`, and Field Parameter `group_by_columns`). Excludes `rowNumber` columns, auto-date tables, and calculation group tables. Downgraded to `info` when no report is audited alongside the model | Stored column `total_bytes` (`data_bytes + dictionary_bytes + hierarchy_bytes`, or `0` without storage) |
 | 10 | `high-cardinality-column` | `warning` | `storage` | A stored column meets BOTH `distinct_count >= 100,000` AND `dictionary_bytes >= 1,048,576` (`1 MiB`). Excludes auto-date tables and columns whose name starts with `RowNumber-` (ASCII case-insensitive). Both thresholds are configurable via `bloodpbi.audit.Options` | Column `dictionary_bytes` |
 | 11 | `auto-date-table-bloat` | `warning` | `storage` | Any table in the semantic model or VertiPaq storage whose name starts with `LocalDateTable_` or `DateTableTemplate_` (ASCII case-insensitive) | Whole table `total_bytes` from VertiPaq storage (`0` without storage) |
 
@@ -330,7 +337,7 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 
 ## Extracted Expressions
 
-`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, and native T-SQL expression in deterministic order: table partitions, calculated columns, measures, calculation items, shared model expressions, RLS table filter expressions, `DataMashup` queries, report extension measures, and visual calculations. Whitespace-only expressions are skipped.
+`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, and native T-SQL expression in deterministic order: table partitions, calculated columns, measures, calculation items, calculation group selection expressions, table refresh policy expressions, shared model expressions, DAX user-defined functions, RLS table filter expressions, `DataMashup` queries, report extension measures, and visual calculations. Whitespace-only expressions are skipped.
 
 ### Expression Kinds
 
@@ -344,6 +351,9 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 | `calculatedColumn` | `dax` | `expr` | `semantic_model.tables[].columns[]` with non-blank `expression` | `tables/<table>/columns/<column>` |
 | `calculatedTable` | `dax` | `expr` | Table partitions with `kind` of `calculated` | `tables/<table>/partitions/<partition>` |
 | `calculationItem` | `dax` | `expr` | `semantic_model.tables[].calculation_items[]` | `tables/<table>/calculationItems/<item>` |
+| `calculationGroupSelection` | `dax` | `expr` | `semantic_model.tables[].calculation_group` (`multipleOrEmptySelectionExpression` and `noSelectionExpression`) | `tables/<table>/calculationGroup/<property>` |
+| `refreshPolicy` | `m_query` | `expr` | `semantic_model.tables[].refresh_policy` (`sourceExpression` and `pollingExpression`) | `tables/<table>/refreshPolicy/<property>` |
+| `function` | `dax` | `expr` | `semantic_model.functions[]` (DAX user-defined functions) | `functions/<name>` |
 | `rlsFilter` | `dax` | `expr` | `semantic_model.roles[].table_permissions[]` with non-blank `filter_expression` | `roles/<role>/tables/<table>` |
 | `visualCalculation` | `dax` | `expr` | `report.pages[].visuals[].calculations[]` (`NativeVisualCalculation`) | `report/pages/<page_id>/visuals/<visual_id>/calculations/<name>` |
 
@@ -389,11 +399,11 @@ Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`
 
 | `object_type` | Pairing Key | `object_name` Format | Compared Properties (`changed_properties`) |
 |---|---|---|---|
-| `table` | `table.name` | `<table_name>` | `name`, `description`, `data_category`, `is_hidden`, `is_private`, `partitions`, `hierarchies`, `calculation_items` |
-| `column` | `<table.name>\n<column.name>` | `<table>[<column>]` | `name`, `kind`, `data_type`, `source_column`, `expression`, `description`, `format_string`, `display_folder`, `data_category`, `summarize_by`, `sort_by_column`, `is_hidden`, `is_key`, `is_nullable` |
+| `table` | `table.name` | `<table_name>` | `name`, `description`, `data_category`, `is_hidden`, `is_private`, `partitions`, `hierarchies`, `calculation_items`, `calculation_group`, `refresh_policy` |
+| `column` | `<table.name>\n<column.name>` | `<table>[<column>]` | `name`, `kind`, `data_type`, `source_column`, `expression`, `description`, `format_string`, `display_folder`, `data_category`, `summarize_by`, `sort_by_column`, `is_hidden`, `is_key`, `is_nullable`, `group_by_columns`, `extended_properties` |
 | `measure` | `measure.name` (matched across tables) | `<table>[<measure>]` | `name`, `table`, `expression`, `description`, `format_string`, `format_string_expression`, `display_folder`, `data_type`, `is_hidden` |
 | `relationship` | `from_table[from_column] -> to_table[to_column]` | `from_table[from_column] -> to_table[to_column]` | `from_cardinality`, `to_cardinality`, `cross_filter`, `is_active`, `relies_on_referential_integrity` |
-| `role` | `role.name` | `<role_name>` | `name`, `description`, `model_permission`, `table_permissions`, `members` |
+| `role` | `role.name` | `<role_name>` | `name`, `description`, `model_permission`, `table_permissions`, `column_permissions`, `members` |
 | `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `position`, `size`, `is_hidden`, `field_refs` |
 
 Because measures pair by `measure.name` across tables, moving a measure to a different display table reports one `modified` measure with `changed_properties: ["table"]` rather than a deletion and addition.

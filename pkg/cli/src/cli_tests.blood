@@ -67,7 +67,11 @@ test "every command parses" {
         == .ExportTable { table: "t", out: "o", column: [], batch_rows: 65_536, format: .None, path: "a" }
     assert cli.parse<Command>(["export-table", "a", "--table=t", "--out=o", "--column", "x", "--column", "y", "--batch-rows", "5", "--format", "ipc"])?
         == .ExportTable { table: "t", out: "o", column: ["x", "y"], batch_rows: 5, format: .Some(.Ipc), path: "a" }
+    assert cli.parse<Command>(["export-vpax", "--out", "o.vpax", "a"])? == .ExportVpax { out: "o.vpax", path: "a" }
+    assert cli.parse<Command>(["export-vpax", "a", "--out=-"])? == .ExportVpax { out: "-", path: "a" }
     assert cli.parse<Command>(["convert-tmdl", "--out-dir", "o", "a"])? == .ConvertTmdl { out_dir: "o", path: "a" }
+    assert cli.parse<Command>(["convert-bim", "--out", "m.bim", "a"])? == .ConvertBim { out: "m.bim", path: "a" }
+    assert cli.parse<Command>(["convert-bim", "--out", "-", "a"])? == .ConvertBim { out: "-", path: "a" }
     assert cli.parse<Command>(["diff", "a", "b"])? == .Diff { before_path: "a", after_path: "b" }
 }
 
@@ -165,6 +169,101 @@ test "a converted model reads back unchanged" {
         let existing = std.path.join_in(std.path.host_flavor(), "/out", "definition")
         assert run(["convert-tmdl", "--out-dir", "/out", "/sales.bim"]) == STATUS_REFUSED
         assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: $existing: already exists\n"
+    }
+}
+
+test "convert-bim writes a model.bim file or stdout and fails without a model" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_model("/src/Retail.SemanticModel", "Sales")?
+        put("/Layout", LAYOUT)?
+
+        assert run(["convert-bim", "--out", "/out/model.bim", "/src/Retail.SemanticModel"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "/out/model.bim\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["convert-bim", "--out", "-", "/src/Retail.SemanticModel"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == std.sys.Fs.read_text("/out/model.bim")?
+
+        let source = load_artifact("/src/Retail.SemanticModel")?
+        let converted = load_artifact("/out/model.bim")?
+        assert converted.kind is .Bim
+        assert bloodpbi.export.diff_artifacts(source, converted).changes.is_empty()
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["convert-bim", "--out", "/out/none.bim", "/Layout"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: /Layout: holds no semantic model\n"
+        assert !std.sys.Fs.exists("/out/none.bim")?
+    }
+}
+
+test "a Tabular Editor SaveToFolder directory runs through inspect, convert-bim, convert-tmdl and diff" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/te/database.json", r#"{"name":"Retail","compatibilityLevel":1567,"model":{"culture":"en-US"}}"#)?
+        put("/te/tables/Sales/Sales.json", r#"{"name":"Sales"}"#)?
+        put("/te/tables/Sales/columns/Amount.json", r#"{"name":"Amount","dataType":"int64"}"#)?
+        put("/te/tables/Sales/measures/Total.json", r#"{"name":"Total","expression":"SUM(Sales[Amount])"}"#)?
+        put("/te/roles/Reader.json", r#"{"name":"Reader","modelPermission":"read","tablePermissions":[{"name":"Sales","filterExpression":"[Amount] > 0"}]}"#)?
+
+        let artifact = load_artifact("/te")?
+        assert artifact.kind is .Bim
+        assert table_names(artifact) == ["Sales"]
+
+        assert run(["convert-bim", "--out", "/out/model.bim", "/te"]) == STATUS_OK
+        assert run(["convert-tmdl", "--out-dir", "/out/tmdl", "/te"]) == STATUS_OK
+        assert bloodpbi.export.diff_artifacts(artifact, load_artifact("/out/model.bim")?).changes.is_empty()
+        assert bloodpbi.export.diff_artifacts(artifact, load_artifact("/out/tmdl")?).changes.is_empty()
+    }
+}
+
+test "a SaveToFolder database.json given as a file reads the folders beside it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/te/database.json", r#"{"name":"Retail","compatibilityLevel":1567,"model":{"culture":"en-US"}}"#)?
+        put("/te/tables/Sales.json", r#"{"name":"Sales","columns":[{"name":"Amount","dataType":"int64"}]}"#)?
+        put("/te/roles/Reader.json", r#"{"name":"Reader","modelPermission":"read"}"#)?
+        put("/te/other/model.bim", SALES_MODEL)?
+
+        let artifact = load_artifact("/te/database.json")?
+        assert artifact.kind is .Bim
+        assert artifact.name == "te"
+        assert table_names(artifact) == ["Sales"]
+        let .Some(model) = artifact.semantic_model else { return assert false }
+        assert model.roles.len() == 1
+
+        put("/inline/database.json", r#"{"name":"Retail","model":{"tables":[{"name":"Sales"}]}}"#)?
+        put("/inline/roles/Reader.json", r#"{"name":"Reader","modelPermission":"read"}"#)?
+        let .Some(inline_model) = load_artifact("/inline/database.json")?.semantic_model else { return assert false }
+        assert inline_model.tables.len() == 1
+        assert inline_model.roles.len() == 1
+
+        put("/alone/database.json", r#"{"name":"Retail","model":{"culture":"en-US"}}"#)?
+        assert run(["convert-bim", "--out", "/out/model.bim", "/alone/database.json"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()?
+            == "bloodpbi: /alone/database.json: names no tables, and the Tabular Editor folders that hold them are not beside it\n"
+        assert !std.sys.Fs.exists("/out/model.bim")?
+    }
+}
+
+test "export-vpax writes a file or streams to stdout and refuses inputs without a model" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/sales.bim", SALES_MODEL)?
+        put("/Layout", LAYOUT)?
+
+        assert run(["export-vpax", "--out", "/out/sales.vpax", "/sales.bim"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "/out/sales.vpax\n"
+        let written = std.sys.Fs.read("/out/sales.vpax")?
+        let decoded = bloodpbi.frontend.decode("sales.vpax", written)?
+        assert decoded.kind is .Vpax
+        assert table_names(decoded) == ["Sales"]
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["export-vpax", "--out", "-", "/sales.bim"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_bytes() == written
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["export-vpax", "--out", "-", "/Layout"]) == STATUS_REFUSED
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodpbi: /Layout: holds no semantic model\n"
     }
 }
 

@@ -30,6 +30,12 @@ priv fn load_artifact(
     if stat.kind is .Dir { return decode_folder(path)? }
     if bloodpbi.model.to_ascii_lower(path).ends_with(".pbip") { return decode_project(path)? }
 
+    if bloodpbi.frontend.is_split_model_path(path) {
+        let loaded = LoadedFiles {}
+        read_split_model(path, mut loaded)?
+        if loaded.files.len() > 1 { return decode_loaded(path, split_model_name(path)?, move loaded)? }
+    }
+
     let file = open_input(path)?
     defer std.sys.Fs.close_quiet(move file)
     let size = std.sys.Fs.size(file)?
@@ -60,6 +66,23 @@ priv fn decode_folder(
     let loaded = LoadedFiles {}
     read_folder(path, mut loaded)?
     decode_loaded(path, folder_name(path)?, move loaded)?
+}
+
+/// Adds a database.json and the files of the Tabular Editor folders beside it.
+priv fn read_split_model(path: str, mut loaded: LoadedFiles) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let flavor = std.path.host_flavor()
+    let folder = host_parent_or(flavor, path, ".")
+    read_file(path, "database.json", mut loaded)?
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind is .Dir && bloodpbi.frontend.is_split_model_folder(entry.name) {
+            read_folder(std.path.join_in(flavor, folder, entry.name), mut loaded)?
+        }
+    }
+}
+
+/// The name of the folder that holds a database.json.
+priv fn split_model_name(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    folder_name(host_parent_or(std.path.host_flavor(), path, "."))?
 }
 
 /// The parent directory of a host path under flavor, or fallback when empty or at a root.

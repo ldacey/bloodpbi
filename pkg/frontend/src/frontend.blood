@@ -6,7 +6,6 @@ priv const MAX_WHOLE_FILE_BYTES: u64 = 1_073_741_824
 
 /// Decodes one file. The content and the file name decide the format.
 pub fn decode(path: str, bytes: [u8]) -> bloodpbi.model.Artifact fails { Error } {
-    if is_ole2_container(bytes) { fail .Encrypted { path: path.clone() } }
     let .Some(kind) = detect_kind(path, bytes) else { fail .UnknownFormat { path: path.clone() } }
     decode_as(path, kind, bytes)?
 }
@@ -20,8 +19,8 @@ pub fn decode_at(
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> bloodpbi.model.Artifact fails { Error, E } {
     let head = read_file_bytes(path, 0, std.num.min(total_bytes, bloodpbi.xpress9.BANNER_BYTES), read_at)?
-    if is_ole2_container(head) { fail .Encrypted { path: path.clone() } }
     if archive_kind(path, head) is .Some(kind) {
+        refuse_encrypted(path, kind, head)?
         let archive = open_archive_at(total_bytes, read_at)?
         return decode_parts(path, kind, move archive, read_at)?
     }
@@ -66,7 +65,7 @@ priv fn decode_as(
     kind: bloodpbi.model.ArtifactKind,
     bytes: [u8],
 ) -> bloodpbi.model.Artifact fails { Error } {
-    if is_ole2_container(bytes) { fail .Encrypted { path: path.clone() } }
+    refuse_encrypted(path, kind, bytes)?
     let artifact = bloodpbi.model.Artifact { kind, name: artifact_name(path) }
     match kind {
         .Pbix | .Pbit => {
@@ -85,7 +84,11 @@ priv fn decode_as(
             let files = [bloodpbi.model.VirtualFile { path: path.clone(), bytes: bytes.to_vec() }].to_vec()
             return decode_files(path, move files)?
         }
-        .Bim => artifact.semantic_model = .Some(read_tmsl(bytes)?),
+        .Bim => {
+            let model = read_tmsl(bytes)?
+            if model.tables.is_empty() && is_split_model_path(path) { fail .SplitModel { path: path.clone() } }
+            artifact.semantic_model = .Some(model)
+        }
         .Tmdl => {
             let file_path = if has_extension(path, ".tmdl") { path.clone() } else { "$path.tmdl" }
             let files = [bloodpbi.model.VirtualFile { path: file_path, bytes: bytes.to_vec() }]
@@ -102,9 +105,20 @@ priv fn decode_as(
     artifact
 }
 
+/// Refuses a .pbix or .pbit file that a sensitivity label or password wraps in an OLE2 container.
+priv fn refuse_encrypted(path: str, kind: bloodpbi.model.ArtifactKind, head: [u8]) fails { Error } {
+    let is_report_file = kind is .Pbix || kind is .Pbit
+    if is_report_file && is_ole2_container(head) { fail .Encrypted { path: path.clone() } }
+}
+
 /// The last segment of a path.
 priv fn artifact_name(path: str) -> str {
     bloodpbi.model.path_basename(bloodpbi.model.normalize_slash_path(path))
+}
+
+/// Whether a path names the root file of a Tabular Editor SaveToFolder definition.
+pub fn is_split_model_path(path: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(artifact_name(path), "database.json")
 }
 
 /// Whether a path ends with this lowercase extension.
@@ -114,6 +128,13 @@ priv fn has_extension(path: str, extension: str) -> bool {
 
 priv fn read_tmsl(bytes: [u8]) -> bloodpbi.model.SemanticModel fails { Error } {
     bloodpbi.tmsl.parse_bytes(bytes) catch { cause => fail .Tmsl { cause } }
+}
+
+priv fn read_tmsl_folder(
+    root: str,
+    files: [bloodpbi.model.VirtualFile],
+) -> bloodpbi.model.SemanticModel fails { Error } {
+    bloodpbi.tmsl.parse_folder(root, files) catch { cause => fail .Tmsl { cause } }
 }
 
 priv fn read_tmdl(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticModel fails { Error } {

@@ -38,6 +38,8 @@ pub enum Error.Kind {
     BadDataId
     /// A column does not have as many rows as the first one, and at is its position in the plan.
     UnevenColumns
+    /// The connection details of a data source are not a JSON object, and at is its row position.
+    BadConnectionDetails
     /// Arrow refused the decoded columns.
     BadBatch
 }

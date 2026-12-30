@@ -164,6 +164,27 @@ bloodpbi expressions fixtures/mit-samples/rls_sample_report.pbix
 bloodpbi expressions fixtures/mit-samples/Sales_and_Returns_201912.pbix | bloodglot batch --to duckdb > /tmp/bloodpbi-quickstart/compiled.jsonl
 ```
 
+### `export-vpax`
+
+`export-vpax` writes an offline, row-free VertiPaq Analyzer (`.vpax`) OPC ZIP archive containing `[Content_Types].xml`, `DaxModel.json`, `DaxVpaView.json`, and (when a semantic model is present) `Model.bim`, plus `CompatabilityMode.txt` for `.pbix`, `.pbit`, and `.pbip` inputs, to `--out <FILE>` (printing the written path) or streams raw archive bytes to standard output with `--out -`:
+
+```bash
+bloodpbi export-vpax --out /tmp/bloodpbi-quickstart/aw.vpax fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+bloodpbi inspect /tmp/bloodpbi-quickstart/aw.vpax
+```
+
+The archive omits stored table rows (`Adventure_Works_DW_2020.pbix` shrinks from 8.1 MB to 27 KB) and keeps column dictionary and data byte sizes, actual physical `VALUE` versus `HASH` encoding, and `.idfmeta` segment metrics (`segment_count`, `partition_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, `has_nulls`).
+
+The sizes in `DaxModel.json` are measured at these levels:
+
+- `ColumnSegments` holds one entry for each column and partition, not one for each segment. The entry gives the total bytes, rows, and segment count of that partition and its largest bit width.
+- `ColumnHierarchies` holds one entry for each column with the total bytes of its attribute hierarchy.
+- `UserHierarchies` and `Relationships` hold the bytes of each hierarchy and relationship. All bytes of a relationship count towards its from side.
+
+The member names and JSON keys follow the `Dax.Vpax` library that DAX Studio, VertiPaq Analyzer, Bravo, and Tabular Editor use. The differential test suite verifies exported archives both with Python `zipfile` and `json` checks and by importing them directly with upstream `Dax.Vpax` (`VpaxTools.ImportVpax`, `Dax.Metadata`, `Dax.ViewVpaExport`, and `Microsoft.AnalysisServices.Tabular.JsonSerializer`). It does not automate desktop GUI tools such as DAX Studio or Bravo.
+
+`export-vpax` exits with status `2` (and writes zero bytes to standard output for `--out -`) when the input holds neither a semantic model nor VertiPaq storage (such as `live_connection_pbiservice.pbix`).
+
 ### `convert-tmdl`
 
 `convert-tmdl` writes a `definition/*.tmdl` folder tree under `--out-dir` and prints each written path:
@@ -174,14 +195,40 @@ bloodpbi convert-tmdl --out-dir /tmp/bloodpbi-quickstart/aw-tmdl fixtures/mit-sa
 
 `convert-tmdl` exits with status `2` when `<out-dir>/definition` already exists (preventing mixed TMDL files) or when the input has no semantic model (such as `live_connection_pbiservice.pbix`).
 
+### `convert-bim`
+
+`convert-bim` writes the semantic model as a canonical 2-space-indented TMSL `model.bim` JSON file (or to standard output with `--out -`) and prints the written path when writing to disk:
+
+```bash
+bloodpbi convert-bim --out /tmp/bloodpbi-quickstart/model.bim fixtures/mit-samples/Adventure_Works_DW_2020.pbix
+bloodpbi convert-bim --out - fixtures/mit-samples/Adventure_Works_DW_2020.pbix | head -n 20
+```
+
+`convert-bim` exits with status `2` when the input has no semantic model (such as `live_connection_pbiservice.pbix`).
+
 ### `diff`
 
-`diff` compares semantic models, report visuals, and storage sizes across any pair of supported input formats. Comparing a `.pbix` file against its converted TMDL `definition/` folder confirms that the semantic model round-tripped cleanly:
+`diff` compares semantic models, report visuals, and storage sizes across any pair of supported input formats. When comparing a report-bearing `.pbix` file against a model-only `definition/` folder or `model.bim`, `summary.table`, `column`, `measure`, `relationship`, and `role` are all `0` (only `summary.visual.removed` reflects report visuals absent from model-only formats), and comparing two model-only formats directly returns `changes: []`:
 
 ```bash
 bloodpbi diff fixtures/mit-samples/Adventure_Works_DW_2020.pbix /tmp/bloodpbi-quickstart/aw-tmdl/definition
+bloodpbi convert-bim --out /tmp/bloodpbi-quickstart/from-tmdl.bim /tmp/bloodpbi-quickstart/aw-tmdl/definition
+bloodpbi diff /tmp/bloodpbi-quickstart/model.bim /tmp/bloodpbi-quickstart/from-tmdl.bim
 rm -rf /tmp/bloodpbi-quickstart
 ```
+
+## Tabular Editor and DAX Studio Workflows
+
+### Tabular Editor (`model.bim`, `SaveToFolder`, and TMDL)
+
+1. **Open `.pbix` models offline in Tabular Editor**: Run `bloodpbi convert-bim --out model.bim Report.pbix` (or `bloodpbi convert-tmdl --out-dir Report.SemanticModel Report.pbix`) to extract the semantic model without opening Power BI Desktop on Windows.
+2. **Audit and compile Tabular Editor `Save to Folder` projects**: Point any `bloodpbi` command (`inspect`, `audit --fail-on-error`, `expressions`, `export-catalog`, `convert-bim`, `convert-tmdl`, or `diff`) directly at a Tabular Editor `database.json` directory (or a `.pbip` project whose `*.SemanticModel` folder uses `database.json`). `bloodpbi` automatically assembles flat (`tables/<Table>.json`) and deeply split (`tables/<Table>/<Table>.json` plus `columns/`, `measures/`, `partitions/`, `hierarchies/`, and `calculationItems/`, alongside top-level `relationships/`, `roles/`, `expressions/`, `dataSources/`, `perspectives/`, `cultures/`, and `functions/`) JSON trees.
+3. **Preserve TOM authoring metadata**: Round-trips across `model.bim`, Tabular Editor `SaveToFolder`, and `definition/*.tmdl` preserve calculation group `precedence` and selection expressions (`multipleOrEmptySelectionExpression` and `noSelectionExpression`), Field Parameter `relatedColumnDetails` (`groupByColumns`) and `ParameterMetadata` `extendedProperties`, legacy provider and structured M `dataSources`, table `refreshPolicy` and `policyRange` partitions, `perspectives`, `cultures` translations, `annotations`, and DAX user-defined `functions`.
+
+### DAX Studio, VertiPaq Analyzer, and Bravo (`.vpax`)
+
+1. **Export row-free `.vpax` snapshots in CI or on Linux/macOS**: Run `bloodpbi export-vpax --out Model.vpax Report.pbix` on a `.pbix` or `.abf` backup to write the `.vpax` layout that DAX Studio (`Advanced -> Import Metrics`) and Bravo (`Analyze Model`) import, or archive `.vpax` snapshots per build and compare storage growth with `bloodpbi diff Before.vpax After.vpax`.
+2. **Inspect physical VertiPaq encoding and segment compression**: Both `bloodpbi inspect` (`storage.tables[].columns[]`) and `bloodpbi export-catalog` (`storage_footprints`) report actual physical `VALUE` versus `HASH` encoding (`physical_encoding` alongside the metadata `encoding_hint`) and `.idfmeta` segment metrics (`segment_count`, `partition_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, and `has_nulls`). On `Adventure_Works_DW_2020.pbix`, for example, `Product[Standard Cost]` and `Product[List Price]` carry `encoding_hint: "Default"` in model metadata while `physical_encoding` reveals `"VALUE"`, and `packed_row_count + rle_row_count` equals the exact table `row_count`.
 
 ## CLI Reference
 
@@ -197,7 +244,9 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text. Sub
 | `export-catalog` | `<PATH>` | `--out-dir <DIR>` (required), `--format <parquet\|ipc>` (default `parquet`), `-h`, `--help` | Writes all twelve catalog tables into `<DIR>` and prints each written path |
 | `export-table` | `<PATH>` | `--table <TABLE>` (required), `--out <FILE\|->` (required), `--column <COLUMN>` (repeatable, or omit for all non-`rowNumber` columns), `--batch-rows <ROWS>` (default `65536`, minimum `1`), `--format <parquet\|ipc>` (default `ipc` for `-`, `.ipc`, and `.arrow`, else `parquet`), `-h`, `--help` | Writes table rows to `<FILE>` and prints the path, or streams Arrow IPC / Parquet bytes to standard output when `--out -` is given |
 | `export-tables` | `<PATH>` | `--out-dir <DIR>` (required), `--table <TABLE>` (repeatable, or omit for all visible data-bearing tables), `--batch-rows <ROWS>` (default `65536`, minimum `1`), `--format <parquet\|ipc>` (default `parquet`), `-h`, `--help` | Opens the `DataModel` once, validates requested tables before writing, writes `<DIR>/<unique_stem>.<parquet\|ipc>`, and prints each written path |
+| `export-vpax` | `<PATH>` | `--out <FILE\|->` (required), `-h`, `--help` | Writes an offline, row-free `.vpax` OPC ZIP archive (`[Content_Types].xml`, `DaxModel.json`, `DaxVpaView.json`, plus `Model.bim` when a semantic model is present and `CompatabilityMode.txt` for Power BI files) to `<FILE>` and prints the path, or streams raw archive bytes to standard output when `--out -` is given |
 | `convert-tmdl` | `<PATH>` | `--out-dir <DIR>` (required), `-h`, `--help` | Writes `definition/*.tmdl` under `<DIR>` if `<DIR>/definition` does not already exist, and prints each written path |
+| `convert-bim` | `<PATH>` | `--out <FILE\|->` (required), `-h`, `--help` | Writes a canonical 2-space-indented TMSL `model.bim` JSON file to `<FILE>` and prints the path, or writes the JSON directly to standard output when `--out -` is given |
 | `diff` | `<BEFORE_PATH>` `<AFTER_PATH>` | `-h`, `--help` | Prints one semantic and storage diff JSON object to standard output |
 
 ### Exit Codes
@@ -206,7 +255,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text. Sub
 |---|---|---|
 | `0` | Success | Command completed normally, `--help` was printed, `audit --fail-on-error` found zero `error`-severity findings (even with warnings or info findings), or standard output was closed early by a downstream reader such as `head` |
 | `1` | Audit error gate triggered | `audit --fail-on-error` completed with `counts.errors > 0` |
-| `2` | Invalid invocation, input, or output | Unknown flag or subcommand, missing or unreadable file, file exceeding size limits, unrecognized or ambiguous Power BI input, damaged archive, missing semantic model on `convert-tmdl`, missing row storage on `export-table`, unknown table or column name, `--batch-rows 0`, existing `<out-dir>/definition` directory, or Parquet export on a 0-column measure-only table |
+| `2` | Invalid invocation, input, or output | Unknown flag or subcommand, missing or unreadable file, file exceeding size limits, unrecognized or ambiguous Power BI input, damaged archive, missing semantic model on `convert-tmdl` or `convert-bim`, missing row storage on `export-table`, unknown table or column name, `--batch-rows 0`, existing `<out-dir>/definition` directory, or Parquet export on a 0-column measure-only table |
 
 ## Supported Input Formats
 
@@ -216,9 +265,9 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text. Sub
 |---|---|---|
 | Power BI Desktop report (`.pbix`, including ZIP64 up to 64 GiB) | `pbix` | Semantic model, VertiPaq storage sizes and table rows, legacy `Report/Layout` or PBIR visuals, and Power Query M |
 | Power BI Desktop template (`.pbit`) | `pbit` | Semantic model (`DataModelSchema`), report visuals, and Power Query M |
-| Power BI Project file or folder (`.pbip`, `*.SemanticModel`, `*.Dataset`, `*.Report`) | `pbip` | Semantic model (`definition/*.tmdl` or `model.bim`), PBIR `visual.json` or legacy `report.json`, and Power Query M |
+| Power BI Project file or folder (`.pbip`, `*.SemanticModel`, `*.Dataset`, `*.Report`) | `pbip` | Semantic model (`definition/*.tmdl`, `model.bim`, or Tabular Editor `SaveToFolder` `database.json`), PBIR `visual.json` or legacy `report.json`, and Power Query M |
 | Power BI or Fabric Dataflow (`model.json`, `*.Dataflow`, `*.pq`) | `dataflow` | Common Data Model entities, attributes, partitions, and relationships (`model.json`) plus `pbi:mashup` or `mashup.pq` queries, query groups, and load flags |
-| Standalone TMSL model (`model.bim`, `DataModelSchema`) | `bim` | Semantic model |
+| Standalone TMSL model (`model.bim`, `DataModelSchema`, or Tabular Editor `SaveToFolder` `database.json` directory) | `bim` | Semantic model |
 | TMDL folder or standalone `.tmdl` file (`definition/*.tmdl`) | `tmdl` | Semantic model |
 | Standalone PBIR report folder (`definition/report.json`) | `pbir` | Report pages, visuals, filters, and field references |
 | Legacy report layout (`Report/Layout` or standalone `report.json`) | `reportLayout` | Report pages, visuals, filters, and field references |

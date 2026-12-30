@@ -193,6 +193,7 @@ test "reads database and model properties and orders tables by ref" {
     assert model.description == "Retail model"
     assert model.tables[0].name == "Net Sales"
     assert model.tables[1].name == "Calendar"
+    assert model.annotations == [bloodpbi.model.Annotation { name: "PBI_QueryOrder", value: "[\"Sales\"]" }]
 }
 
 test "reads measures with multi-line, fenced and quoted parts" {
@@ -209,6 +210,7 @@ test "reads measures with multi-line, fenced and quoted parts" {
             format_string_expression: "SELECTEDMEASURE()"
             display_folder: " My \"Amazing\" Measures"
             is_hidden: true
+            annotations: [bloodpbi.model.Annotation { name: "Note", value: "skipped\nnot indented" }]
         },
         bloodpbi.model.Measure { name: "Fenced", expression: "  1 +\n2\n", lineage_tag: "m-2" },
     ]
@@ -259,6 +261,7 @@ test "reads calculation groups and calculated tables" {
     assert table.columns[0].kind == .CalculatedTableColumn
     assert table.columns[0].source_column == "[Date]"
     assert table.partitions[0].expression == "CALENDARAUTO()"
+    assert table.calculation_group == .Some(bloodpbi.model.CalculationGroup { precedence: 1 })
     assert table.calculation_items == [bloodpbi.model.CalculationItem {
         name: "YTD"
         expression: "CALCULATE(\n\tSELECTEDMEASURE()\n)"
@@ -289,7 +292,7 @@ test "reads relationships, roles and shared expressions" {
             bloodpbi.model.TablePermission { table: "Calendar", filter_expression: "[Date]\n> TODAY()" },
             bloodpbi.model.TablePermission { table: "Net Sales" },
         ]
-        members: ["a@example.com"]
+        members: [bloodpbi.model.RoleMember { name: "a@example.com", identity_provider: "AzureAD" }]
     }]
     assert model.expressions == [bloodpbi.model.SharedExpression {
         name: "Server"
@@ -297,6 +300,7 @@ test "reads relationships, roles and shared expressions" {
         description: "Host name"
         query_group: "Query Parameters"
         lineage_tag: "e-1"
+        annotations: [bloodpbi.model.Annotation { name: "PBI_ResultType", value: "Text" }]
     }]
 }
 
@@ -576,7 +580,15 @@ priv const TEXT_PIECES: [str; 17] = [
 
 priv const NAME_PIECES: [str; 12] = [" ", "\t", "\r", "\"", "'", "`", "=", ":", ".", "x", "Y_2", "\u{1F600}"]
 
+priv fn random_annotation(mut state: u64) -> bloodpbi.model.Annotation {
+    bloodpbi.model.Annotation {
+        name: random_text(mut state, NAME_PIECES)
+        value: random_text(mut state, TEXT_PIECES)
+    }
+}
+
 priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
+    let ext_kind = if next_random(mut state, 2) == 0 { "json" } else { "string" }
     let column = bloodpbi.model.Column {
         name: random_text(mut state, NAME_PIECES)
         kind: bloodpbi.model.ColumnKind.ALL[next_random(mut state, 4)]
@@ -593,6 +605,13 @@ priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
         is_hidden: next_random(mut state, 2) == 0
         is_key: next_random(mut state, 2) == 0
         is_nullable: next_random(mut state, 2) == 0
+        group_by_columns: [random_text(mut state, NAME_PIECES)]
+        extended_properties: [bloodpbi.model.ExtendedProperty {
+            kind: ext_kind
+            name: random_text(mut state, NAME_PIECES)
+            value: random_text(mut state, TEXT_PIECES)
+        }]
+        annotations: [random_annotation(mut state)]
     }
     let measure = bloodpbi.model.Measure {
         name: random_text(mut state, NAME_PIECES)
@@ -604,16 +623,24 @@ priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
         data_type: bloodpbi.model.DataType.ALL[next_random(mut state, 10)]
         lineage_tag: random_text(mut state, TEXT_PIECES)
         is_hidden: next_random(mut state, 2) == 0
+        annotations: [random_annotation(mut state)]
     }
+    let partition_kind = bloodpbi.model.PartitionKind.ALL[next_random(mut state, 8)]
+    let is_policy_range = partition_kind is .PolicyRange
     let partition = bloodpbi.model.Partition {
         name: random_text(mut state, NAME_PIECES)
-        kind: bloodpbi.model.PartitionKind.ALL[next_random(mut state, 8)]
+        kind: partition_kind
         mode: bloodpbi.model.StorageMode.ALL[next_random(mut state, 6)]
         expression: random_text(mut state, TEXT_PIECES)
         data_source: random_text(mut state, NAME_PIECES)
         entity_name: random_text(mut state, TEXT_PIECES)
         schema_name: random_text(mut state, TEXT_PIECES)
         expression_source: random_text(mut state, NAME_PIECES)
+        policy_start: if is_policy_range { random_text(mut state, TEXT_PIECES) } else { "" }
+        policy_end: if is_policy_range { random_text(mut state, TEXT_PIECES) } else { "" }
+        policy_granularity: if is_policy_range { random_text(mut state, TEXT_PIECES) } else { "" }
+        query_group: random_text(mut state, NAME_PIECES)
+        annotations: [random_annotation(mut state)]
     }
     let level = bloodpbi.model.HierarchyLevel {
         name: random_text(mut state, NAME_PIECES)
@@ -627,6 +654,7 @@ priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
         display_folder: random_text(mut state, TEXT_PIECES)
         lineage_tag: random_text(mut state, TEXT_PIECES)
         is_hidden: next_random(mut state, 2) == 0
+        annotations: [random_annotation(mut state)]
     }
     let item = bloodpbi.model.CalculationItem {
         name: random_text(mut state, NAME_PIECES)
@@ -634,6 +662,36 @@ priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
         format_string_expression: random_text(mut state, TEXT_PIECES)
         description: random_text(mut state, TEXT_PIECES)
         ordinal: next_random(mut state, 5).to_i64() - 2
+        annotations: [random_annotation(mut state)]
+    }
+    let has_group = next_random(mut state, 2) == 0
+    let calculation_group: Option<bloodpbi.model.CalculationGroup> = if has_group {
+        .Some(bloodpbi.model.CalculationGroup {
+            precedence: next_random(mut state, 5).to_i64() - 2
+            description: random_text(mut state, TEXT_PIECES)
+            multiple_or_empty_selection_expression: random_text(mut state, TEXT_PIECES)
+            multiple_or_empty_selection_format_string_expression: random_text(mut state, TEXT_PIECES)
+            multiple_or_empty_selection_description: random_text(mut state, TEXT_PIECES)
+            no_selection_expression: random_text(mut state, TEXT_PIECES)
+            no_selection_format_string_expression: random_text(mut state, TEXT_PIECES)
+            no_selection_description: random_text(mut state, TEXT_PIECES)
+        })
+    } else {
+        .None
+    }
+    let refresh_policy: Option<bloodpbi.model.RefreshPolicy> = if next_random(mut state, 2) == 0 {
+        .Some(bloodpbi.model.RefreshPolicy {
+            policy_type: "basic"
+            rolling_window_granularity: random_text(mut state, TEXT_PIECES)
+            rolling_window_periods: next_random(mut state, 5).to_i64() - 2
+            incremental_granularity: random_text(mut state, TEXT_PIECES)
+            incremental_periods: next_random(mut state, 5).to_i64() - 2
+            incremental_periods_offset: next_random(mut state, 5).to_i64() - 2
+            polling_expression: random_text(mut state, TEXT_PIECES)
+            source_expression: random_text(mut state, TEXT_PIECES)
+        })
+    } else {
+        .None
     }
     bloodpbi.model.Table {
         name: "$index${random_text(mut state, NAME_PIECES)}"
@@ -641,12 +699,15 @@ priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
         measures: [measure]
         partitions: [partition]
         hierarchies: [hierarchy]
-        calculation_items: [item]
+        calculation_items: if has_group { [item] } else { [] }
+        calculation_group
+        refresh_policy
         description: random_text(mut state, TEXT_PIECES)
         data_category: random_text(mut state, TEXT_PIECES)
         lineage_tag: random_text(mut state, TEXT_PIECES)
         is_hidden: next_random(mut state, 2) == 0
         is_private: next_random(mut state, 2) == 0
+        annotations: [random_annotation(mut state)]
     }
 }
 
@@ -662,10 +723,12 @@ priv fn random_model(mut state: u64) -> bloodpbi.model.SemanticModel {
         cross_filter: bloodpbi.model.CrossFilter.ALL[next_random(mut state, 3)]
         is_active: next_random(mut state, 2) == 0
         relies_on_referential_integrity: next_random(mut state, 2) == 0
+        annotations: [random_annotation(mut state)]
     }
     let permission = bloodpbi.model.TablePermission {
         table: random_text(mut state, NAME_PIECES)
         filter_expression: random_text(mut state, TEXT_PIECES)
+        metadata_permission: random_text(mut state, TEXT_PIECES)
     }
     let column_permission = bloodpbi.model.ColumnPermission {
         table: random_text(mut state, NAME_PIECES)
@@ -678,7 +741,13 @@ priv fn random_model(mut state: u64) -> bloodpbi.model.SemanticModel {
         model_permission: random_text(mut state, TEXT_PIECES)
         table_permissions: [permission.clone()]
         column_permissions: [column_permission.clone()]
-        members: [random_text(mut state, NAME_PIECES)]
+        members: [bloodpbi.model.RoleMember {
+            name: "n${random_text(mut state, NAME_PIECES)}"
+            member_id: random_text(mut state, TEXT_PIECES)
+            identity_provider: random_text(mut state, TEXT_PIECES)
+            member_type: random_text(mut state, TEXT_PIECES)
+        }]
+        annotations: [random_annotation(mut state)]
     } for index in 0..next_random(mut state, 4)]
     let expression = bloodpbi.model.SharedExpression {
         name: random_text(mut state, NAME_PIECES)
@@ -686,17 +755,85 @@ priv fn random_model(mut state: u64) -> bloodpbi.model.SemanticModel {
         description: random_text(mut state, TEXT_PIECES)
         query_group: random_text(mut state, NAME_PIECES)
         lineage_tag: random_text(mut state, TEXT_PIECES)
+        annotations: [random_annotation(mut state)]
+    }
+    let data_source_kind = if next_random(mut state, 2) == 0 { "provider" } else { "structured" }
+    let data_source = bloodpbi.model.DataSource {
+        name: "ds_${random_text(mut state, NAME_PIECES)}"
+        kind: data_source_kind
+        description: random_text(mut state, TEXT_PIECES)
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+        connection_string: random_text(mut state, TEXT_PIECES)
+        provider: random_text(mut state, TEXT_PIECES)
+        impersonation_mode: random_text(mut state, TEXT_PIECES)
+        protocol: random_text(mut state, TEXT_PIECES)
+        address_json: random_text(mut state, TEXT_PIECES)
+        credential_json: random_text(mut state, TEXT_PIECES)
+        options_json: random_text(mut state, TEXT_PIECES)
+        context_expression: random_text(mut state, TEXT_PIECES)
+        annotations: [random_annotation(mut state)]
+    }
+    let perspectives = [bloodpbi.model.Perspective {
+        name: "p$index${random_text(mut state, NAME_PIECES)}"
+        description: random_text(mut state, TEXT_PIECES)
+        tables: [bloodpbi.model.PerspectiveTable {
+            table: random_text(mut state, NAME_PIECES)
+            include_all: next_random(mut state, 2) == 0
+            columns: [random_text(mut state, NAME_PIECES)]
+            measures: [random_text(mut state, NAME_PIECES)]
+            hierarchies: [random_text(mut state, NAME_PIECES)]
+            annotations: [random_annotation(mut state)]
+        }]
+        annotations: [random_annotation(mut state)]
+    } for index in 0..next_random(mut state, 3)]
+    let translation_value = random_text(mut state, TEXT_PIECES)
+    let cultures = [bloodpbi.model.Culture {
+        name: "c$index${random_text(mut state, NAME_PIECES)}"
+        linguistic_metadata: if next_random(mut state, 2) == 0 {
+            random_text(mut state, TEXT_PIECES)
+        } else {
+            "{\n  \"Version\": \"1.0.0\",\n  \"Entities\": {}\n}"
+        }
+        translations: if translation_value.is_empty() {
+            []
+        } else {
+            [bloodpbi.model.ObjectTranslation {
+                object_kind: "table"
+                table: random_text(mut state, NAME_PIECES)
+                property: "caption"
+                value: translation_value.clone()
+            }]
+        }
+        annotations: [random_annotation(mut state)]
+    } for index in 0..next_random(mut state, 3)]
+    let function = bloodpbi.model.DaxFunction {
+        name: "fn_${random_text(mut state, NAME_PIECES)}"
+        expression: random_text(mut state, TEXT_PIECES)
+        description: random_text(mut state, TEXT_PIECES)
+        lineage_tag: random_text(mut state, TEXT_PIECES)
+        annotations: [random_annotation(mut state)]
     }
     bloodpbi.model.SemanticModel {
         name: random_text(mut state, NAME_PIECES)
         description: random_text(mut state, TEXT_PIECES)
         culture: random_text(mut state, TEXT_PIECES)
         compatibility_level: next_random(mut state, 1700)
+        default_data_source_version: random_text(mut state, TEXT_PIECES)
         default_mode: bloodpbi.model.StorageMode.ALL[next_random(mut state, 6)]
         tables: [random_table(mut state, index) for index in 0..next_random(mut state, 4)]
         relationships: [relationship]
         roles
         expressions: [expression]
+        data_sources: [data_source]
+        perspectives
+        cultures
+        functions: [function]
+        query_groups: [bloodpbi.model.QueryGroup {
+            folder: "g$index${random_text(mut state, NAME_PIECES)}"
+            description: random_text(mut state, TEXT_PIECES)
+            annotations: [random_annotation(mut state)]
+        } for index in 0..next_random(mut state, 3)]
+        annotations: [random_annotation(mut state)]
     }
 }
 
@@ -730,6 +867,76 @@ test "arbitrary text parses or fails with a typed error" (seed: u64) {
     assert refused > 0
 }
 
+test "policy range bounds keep their time zone" {
+    let cases: [(str, str); 6] = [
+        ("2024-01-01T00:00:00", "2024-01-01"),
+        ("2024-01-01T00:00:00Z", "2024-01-01 00:00:00Z"),
+        ("2024-01-01T06:30:00", "2024-01-01 06:30:00"),
+        ("2024-01-01T06:30:00Z", "2024-01-01 06:30:00Z"),
+        ("2024-01-0é", "2024-01-0é"),
+        ("RangeStart of 2024", "RangeStart of 2024"),
+    ]
+    for (stored, written) in cases {
+        assert format_tmdl_policy_date(stored) == written
+        assert parse_tmdl_policy_date(written) == stored
+    }
+}
+
+test "query groups keep their folder, order annotation and references" {
+    let text = """
+        model Model
+        \tdefaultPowerBIDataSourceVersion: powerBI_V3
+
+        queryGroup 'Parameters and Functions'
+
+        \tannotation PBI_QueryGroupOrder = 0
+
+        queryGroup 'Parameters and Functions\\Dates'
+
+        table Calendar
+        \tpartition Calendar = m
+        \t\tmode: import
+        \t\tqueryGroup: 'Parameters and Functions\\Dates'
+        \t\tsource = 1
+        """
+    let model = parse_text(text)?
+    assert model.default_data_source_version == "powerBI_V3"
+    assert model.query_groups == [
+        bloodpbi.model.QueryGroup {
+            folder: "Parameters and Functions"
+            annotations: [bloodpbi.model.Annotation { name: "PBI_QueryGroupOrder", value: "0" }]
+        },
+        bloodpbi.model.QueryGroup { folder: "Parameters and Functions\\Dates" },
+    ]
+    assert model.tables[0].partitions[0].query_group == "Parameters and Functions\\Dates"
+    assert parse(emit(model))? == model
+}
+
+test "multi-line linguistic metadata ends before its content type" {
+    let metadata = "{\n  \"Version\": \"1.0.0\",\n  \"Language\": \"en-US\"\n}"
+    let text = """
+        model Model
+
+        cultureInfo en-US
+
+        \tlinguisticMetadata =
+        \t\t\t{
+        \t\t\t  "Version": "1.0.0",
+        \t\t\t  "Language": "en-US"
+        \t\t\t}
+        \t\tcontentType: json
+
+        \tannotation Locale = US
+        """
+    let model = parse_text(text)?
+    assert model.cultures == [bloodpbi.model.Culture {
+        name: "en-US"
+        linguistic_metadata: metadata
+        annotations: [bloodpbi.model.Annotation { name: "Locale", value: "US" }]
+    }]
+    assert parse(emit(model))? == model
+}
+
 test "missing models are refused" {
     assert (try parse([])).err() == .Some(Error { kind: .MissingModel })
     assert failure_of("") == .Some(Error { kind: .MissingModel })
@@ -748,6 +955,9 @@ test "malformed syntax is refused at its line" {
     assert failure_of("table T\n\tcolumn C\n\t\tsortByColumn: 'a'b'\n") == failure_at(.InvalidSyntax, 3)
     assert failure_of("relationship r\n\tfromColumn: Sales\n") == failure_at(.InvalidSyntax, 2)
     assert failure_of("ref\n") == failure_at(.InvalidSyntax, 1)
+    for details in [r#"{"protocol":"tds","address":{"server":"sql01""#, "[]", "tds"] {
+        assert failure_of("dataSource S\n\tconnectionDetails = $details\n") == failure_at(.InvalidSyntax, 2)
+    }
 }
 
 test "malformed indentation is refused at its line" {
@@ -816,6 +1026,186 @@ test "column permissions parse inline and property forms and round trip" {
     let role_tmdl = text_of(emitted, "definition/roles/Analyst.tmdl")?
     assert role_tmdl.contains("\ttablePermission Sales = [Region] = \"North\"\n\t\tcolumnPermission Margin = none\n\t\tcolumnPermission 'Net Cost' = read\n")
     assert role_tmdl.contains("\ttablePermission Cost\n\t\tcolumnPermission UnitCost = none\n")
+    assert parse(emitted)? == model
+    assert emit(parse(emitted)?) == emitted
+}
+
+test "lossless TOM authoring blocks parse and round trip across TMDL files" {
+    let model_tmdl = """
+        model Model
+        \tculture: en-US
+
+        annotation PBI_ProTooling = ["DevMode"]
+
+        ref perspective Executive
+        ref perspective Finance
+
+        ref cultureInfo fr-FR
+        ref cultureInfo de-DE
+        """
+    let sources_tmdl = """
+        /// Legacy DW
+        dataSource LegacySql
+        \tconnectionString: Provider=SQLNCLI11;Server=sql01
+        \tprovider: System.Data.SqlClient
+        \timpersonationMode: impersonateServiceAccount
+        \tlineageTag: ds-1
+        \tannotation Env = Prod
+
+        dataSource 'SQL/sql01;DW' = structured
+        \tconnectionDetails = {"protocol":"tds","address":{"server":"sql01","database":"DW"}}
+        \tcredential = {"AuthenticationKind":"OAuth2"}
+        \toptions = {"commandTimeout":"00:10:00"}
+        \tcontextExpression = let src = 1 in src
+        """
+    let table_tmdl = """
+        table Sales
+        \tannotation TableTag = Fact
+
+        \trefreshPolicy
+        \t\tpolicyType: basic
+        \t\trollingWindowGranularity: year
+        \t\trollingWindowPeriods: 5
+        \t\tincrementalGranularity: month
+        \t\tincrementalPeriods: 3
+        \t\tincrementalPeriodsOffset: -1
+        \t\tpollingExpression = let MaxDate = 1 in MaxDate
+        \t\tsourceExpression =
+        \t\t\t\tlet
+        \t\t\t\t\tSource = 1
+        \t\t\t\tin
+        \t\t\t\t\tSource
+
+        \tcolumn Metric
+        \t\tdataType: string
+        \t\tsourceColumn: [Value1]
+
+        \t\trelatedColumnDetails
+        \t\t\tgroupByColumn: 'Metric Fields'
+
+        \t\textendedProperty ParameterMetadata =
+        \t\t\t\t{
+        \t\t\t\t  "version": 3,
+        \t\t\t\t  "kind": 2
+        \t\t\t\t}
+
+        \t\textendedProperty DisplayHint: Slicer
+
+        \tpartition 2024Q1 = policyRange
+        \t\tmode: import
+        \t\tsource
+        \t\t\tstart: 2024-01-01
+        \t\t\tend: 2024-04-01
+        \t\t\tgranularity: quarter
+        \t\tannotation PartTag = Q1
+        """
+    let calc_tmdl = """
+        table 'Time Calc'
+
+        \t/// Time intelligence group
+        \tcalculationGroup
+        \t\tprecedence: 20
+
+        \t\t/// Multi-select fallback
+        \t\tmultipleOrEmptySelectionExpression = SELECTEDMEASURE()
+        \t\t\tformatStringDefinition = "#,0"
+
+        \t\t/// Nothing selected
+        \t\tnoSelectionExpression =
+        \t\t\t\tCALCULATE(
+        \t\t\t\t\tSELECTEDMEASURE()
+        \t\t\t\t)
+        \t\t\tformatStringDefinition = "0.0%"
+
+        \t\tcalculationItem YTD = SELECTEDMEASURE()
+        \t\t\tordinal: 0
+        \t\t\tannotation CalcTag = Time
+
+        \tpartition CG = calculationGroup
+        """
+    let functions_tmdl = """
+        /// Adds tax
+        function AddTax =
+        \t\t( amount : NUMERIC VAL, rate : DOUBLE VAL ) =>
+        \t\t    amount * ( 1 + rate )
+        \tlineageTag: fn-1
+        \tannotation Group = Math
+        """
+    let persp_exec = """
+        /// Exec view
+        perspective Executive
+
+        \tperspectiveTable Sales
+        \t\tperspectiveColumn Metric
+        \t\tannotation PTableTag = 1
+        \tannotation PerspTag = Exec
+        """
+    let persp_fin = "perspective Finance\n\tperspectiveTable Sales\n\t\tincludeAll\n"
+    let culture_fr = """
+        cultureInfo fr-FR
+        \tlinguisticMetadata = {"Version":"1.0.0"}
+        \t\tcontentType: json
+
+        \ttranslations
+        \t\tmodel Model
+        \t\t\tcaption: Entreprise
+
+        \t\t\ttable Sales
+        \t\t\t\tcaption: Ventes
+
+        \t\t\t\tcolumn Metric
+        \t\t\t\t\tcaption: Mesure
+        \t\t\t\t\tdisplayFolder: Indicateurs
+
+        \t\t\tperspective Executive
+        \t\t\t\tcaption: Direction
+        \tannotation Locale = FR
+        """
+    let culture_de = "cultureInfo de-DE\n\ttranslations\n\t\tmodel Model\n\t\t\ttable Sales\n\t\t\t\tcaption: Umsatz\n"
+
+    let files = [
+        tmdl_file("definition/model.tmdl", model_tmdl),
+        tmdl_file("definition/dataSources.tmdl", sources_tmdl),
+        tmdl_file("definition/tables/Sales.tmdl", table_tmdl),
+        tmdl_file("definition/tables/Time Calc.tmdl", calc_tmdl),
+        tmdl_file("definition/functions.tmdl", functions_tmdl),
+        tmdl_file("definition/perspectives/Finance.tmdl", persp_fin),
+        tmdl_file("definition/perspectives/Executive.tmdl", persp_exec),
+        tmdl_file("definition/cultures/de-DE.tmdl", culture_de),
+        tmdl_file("definition/cultures/fr-FR.tmdl", culture_fr),
+    ].to_vec()
+    let model = parse(files)?
+    assert [source.name.clone() for source in model.data_sources] == ["LegacySql", "SQL/sql01;DW"]
+    assert [p.name.clone() for p in model.perspectives] == ["Executive", "Finance"]
+    assert [c.name.clone() for c in model.cultures] == ["fr-FR", "de-DE"]
+    assert model.functions.len() == 1
+    assert model.tables[0].columns[0].group_by_columns == ["Metric Fields"]
+    assert model.tables[0].columns[0].extended_properties[1] == bloodpbi.model.ExtendedProperty {
+        kind: "string"
+        name: "DisplayHint"
+        value: "Slicer"
+    }
+    assert model.tables[1].calculation_group == .Some(bloodpbi.model.CalculationGroup {
+        precedence: 20
+        description: "Time intelligence group"
+        multiple_or_empty_selection_expression: "SELECTEDMEASURE()"
+        multiple_or_empty_selection_format_string_expression: "\"#,0\""
+        multiple_or_empty_selection_description: "Multi-select fallback"
+        no_selection_expression: "CALCULATE(\n\tSELECTEDMEASURE()\n)"
+        no_selection_format_string_expression: "\"0.0%\""
+        no_selection_description: "Nothing selected"
+    })
+
+    let emitted = emit(model)
+    let emitted_sources = text_of(emitted, "definition/dataSources.tmdl")?
+    assert emitted_sources.contains("dataSource LegacySql = provider\n")
+    assert emitted_sources.contains("dataSource 'SQL/sql01;DW' = structured\n")
+    assert model.tables[0].partitions[0].policy_start == "2024-01-01T00:00:00"
+    assert model.tables[0].partitions[0].policy_end == "2024-04-01T00:00:00"
+    assert text_of(emitted, "definition/tables/Sales.tmdl")?.contains("\t\t\tstart: 2024-01-01\n\t\t\tend: 2024-04-01\n")
+    assert !text_of(emitted, "definition/functions.tmdl")?.is_empty()
+    assert !text_of(emitted, "definition/perspectives/Executive.tmdl")?.is_empty()
+    assert !text_of(emitted, "definition/cultures/fr-FR.tmdl")?.is_empty()
     assert parse(emitted)? == model
     assert emit(parse(emitted)?) == emitted
 }

@@ -26,6 +26,9 @@ priv enum ExpressionKind {
     CalculatedColumn
     CalculatedTable
     CalculationItem
+    CalculationGroupSelection
+    RefreshPolicy
+    Function
     RlsFilter
     VisualCalculation
 }
@@ -40,6 +43,9 @@ priv fn expression_kind_name(kind: ExpressionKind) -> str {
         .CalculatedColumn => "calculatedColumn",
         .CalculatedTable => "calculatedTable",
         .CalculationItem => "calculationItem",
+        .CalculationGroupSelection => "calculationGroupSelection",
+        .RefreshPolicy => "refreshPolicy",
+        .Function => "function",
         .RlsFilter => "rlsFilter",
         .VisualCalculation => "visualCalculation",
     }
@@ -47,9 +53,10 @@ priv fn expression_kind_name(kind: ExpressionKind) -> str {
 
 priv fn expression_language(kind: ExpressionKind) -> str {
     match kind {
-        .Partition | .SharedExpression | .MashupQuery => "m_query",
+        .Partition | .SharedExpression | .MashupQuery | .RefreshPolicy => "m_query",
         .NativeQuery => "tsql",
-        .Measure | .CalculatedColumn | .CalculatedTable | .CalculationItem | .RlsFilter | .VisualCalculation => "dax",
+        .Measure | .CalculatedColumn | .CalculatedTable | .CalculationItem | .CalculationGroupSelection | .Function
+            | .RlsFilter | .VisualCalculation => "dax",
     }
 }
 
@@ -74,6 +81,10 @@ pub fn extract_expressions(artifact: bloodpbi.model.Artifact) -> Vec<ExtractedEx
         for shared in model.expressions {
             let owner = ExpressionOwner { name: shared.name.clone(), path: "expressions/${shared.name}" }
             push_expression(mut extracted, .SharedExpression, owner, shared.expression)
+        }
+        for function in model.functions {
+            let owner = ExpressionOwner { name: function.name.clone(), path: "functions/${function.name}" }
+            push_expression(mut extracted, .Function, owner, function.expression)
         }
         for role in model.roles {
             for permission in role.table_permissions {
@@ -143,6 +154,34 @@ priv fn extract_table(mut extracted: Vec<ExtractedExpression>, table: bloodpbi.m
     }
     for item in table.calculation_items {
         push_expression(mut extracted, .CalculationItem, table_owner(table, "calculationItems", item.name), item.expression)
+    }
+    if table.calculation_group is .Some(group) {
+        push_expression(
+            mut extracted,
+            .CalculationGroupSelection,
+            table_owner(table, "calculationGroup", "multipleOrEmptySelectionExpression"),
+            group.multiple_or_empty_selection_expression,
+        )
+        push_expression(
+            mut extracted,
+            .CalculationGroupSelection,
+            table_owner(table, "calculationGroup", "noSelectionExpression"),
+            group.no_selection_expression,
+        )
+    }
+    if table.refresh_policy is .Some(policy) {
+        push_expression(
+            mut extracted,
+            .RefreshPolicy,
+            table_owner(table, "refreshPolicy", "sourceExpression"),
+            policy.source_expression,
+        )
+        push_expression(
+            mut extracted,
+            .RefreshPolicy,
+            table_owner(table, "refreshPolicy", "pollingExpression"),
+            policy.polling_expression,
+        )
     }
 }
 

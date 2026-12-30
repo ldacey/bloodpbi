@@ -12,7 +12,7 @@ const RUN_LENGTH_FIELD_BYTES: u64 = 25
 @derive(Eq, Show)
 pub struct Segment {
     pub row_count: u64
-    /// The rows that are bit-packed. The other rows are stored as runs of one data ID.
+    /// The rows that a hybrid segment bit-packs. Its other rows are stored as runs of one data ID.
     pub packed_row_count: u64 = 0
     /// The bits of one packed data ID, or 0 when the segment packs none or uses an unknown class.
     pub bit_width: u64 = 0
@@ -27,13 +27,17 @@ pub struct Segment {
 }
 
 /// The segments of one column partition taken together.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct SegmentSummary {
     pub segment_count: u64
     pub row_count: u64
     pub distinct_count: u64
     pub min_data_id: u64
     pub max_data_id: u64
+    pub packed_row_count: u64 = 0
+    pub rle_row_count: u64 = 0
+    pub max_bit_width: u64 = 0
+    pub has_nulls: bool = false
 }
 
 /// Reads the header and every segment of an .idfmeta file. The distinct count is that of the
@@ -43,12 +47,26 @@ pub fn read_segments(bytes: [u8]) -> SegmentSummary fails { Error } {
     let summary = SegmentSummary { segment_count: segments.len(), row_count: 0, distinct_count: 0, min_data_id: std.u64.MAX, max_data_id: 0 }
     for segment in segments {
         summary.row_count = summary.row_count.checked_add(segment.row_count) catch { _ => fail Error { kind: .BadSegments, at: 0 } }
+        let (packed_rows, run_rows) = count_stored_rows(segment)
+        summary.packed_row_count = summary.packed_row_count.saturating_add(packed_rows)
+        summary.rle_row_count = summary.rle_row_count.saturating_add(run_rows)
+        summary.max_bit_width = std.num.max(summary.max_bit_width, segment.bit_width)
+        summary.has_nulls = summary.has_nulls || segment.has_nulls
         summary.distinct_count = std.num.max(summary.distinct_count, segment.distinct_count)
         summary.min_data_id = std.num.min(summary.min_data_id, segment.min_data_id)
         summary.max_data_id = std.num.max(summary.max_data_id, segment.max_data_id)
     }
     if segments.is_empty() { summary.min_data_id = 0 }
     summary
+}
+
+/// The bit-packed rows and the run-length rows of a segment. A bit-packing class packs every row,
+/// and a class that is not known counts neither.
+priv fn count_stored_rows(segment: Segment) -> (u64, u64) {
+    if segment.compression_class == HYBRID_RUN_LENGTH_CLASS {
+        return (segment.packed_row_count, segment.row_count.saturating_sub(segment.packed_row_count))
+    }
+    if segment.bit_width > 0 { (segment.row_count, 0) } else { (0, 0) }
 }
 
 /// Reads every segment of an .idfmeta file in row order.

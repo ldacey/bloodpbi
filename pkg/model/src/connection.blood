@@ -1,0 +1,26 @@
+/// Reads the connection details that TMDL and metadata.sqlitedb store as JSON text.
+namespace bloodpbi.model
+
+/// The protocol and the address of a structured data source. The address keeps its JSON text.
+@derive(Eq, Show)
+pub struct ConnectionDetails {
+    pub protocol: str = ""
+    pub address_json: str = ""
+}
+
+/// Parses connection details, or None when the text is not a JSON object with a text protocol.
+pub fn parse_connection_details(text: str) -> Option<ConnectionDetails> {
+    let .Ok(document) = (try std.json.Doc.parse(text)) else { return .None }
+    let root = document.root()
+    if !root.is_object() { return .None }
+
+    let details = ConnectionDetails {}
+    if root.get("protocol") is .Some(node) && !node.is_null() {
+        let .Some(protocol) = node.as_str() else { return .None }
+        details.protocol = protocol
+    }
+    if root.get("address") is .Some(node) && !node.is_null() {
+        details.address_json = node.as_str() ?? node.encode()
+    }
+    .Some(details)
+}

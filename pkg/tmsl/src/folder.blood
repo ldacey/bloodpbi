@@ -1,0 +1,400 @@
+/// Reads Tabular Editor SaveToFolder (database.json + split TMSL JSON) directories.
+namespace bloodpbi.tmsl
+
+/// One virtual file under the SaveToFolder root paired with its normalized relative path.
+priv struct FolderEntry {
+    relative_path: str
+    file_index: u64
+}
+
+/// Whether files under root form a Tabular Editor SaveToFolder directory: a database.json that holds
+/// a model, or an unreadable one beside split object files.
+pub fn is_save_to_folder(root: str, files: [bloodpbi.model.VirtualFile]) -> bool {
+    let entries = folder_entries(folder_prefix(root), files)
+    let .Some(database_entry) = find_database_entry(entries) else { return false }
+    match try parse_json_object(files[database_entry.file_index].bytes, database_entry.relative_path) {
+        .Ok(document) => has_model_object(document.root()),
+        .Err(Error { kind: .WrongType, .. }) => false,
+        .Err(_) => entries.any { entry => is_split_tmsl_file(entry.relative_path) },
+    }
+}
+
+/// Parses a Tabular Editor SaveToFolder directory (database.json and split TMSL JSON files).
+pub fn parse_folder(root: str, files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.SemanticModel fails { Error } {
+    let prefix = folder_prefix(root)
+    let entries = folder_entries(prefix, files)
+    entries.sort_by { left, right => left.relative_path.cmp(right.relative_path) }
+
+    let .Some(database_entry) = find_database_entry(entries) else {
+        fail Error { kind: .MissingModel, path: "${prefix}database.json" }
+    }
+    let model = parse_database_file(files[database_entry.file_index].bytes, database_entry.relative_path)?
+
+    let table_folders = std.BTreeMap.new<str, u64>()
+    for index in 0..model.tables.len() {
+        table_folders.insert(bloodpbi.model.to_ascii_lower(model.tables[index].name), index)
+    }
+
+    for entry in entries {
+        if !has_json_extension(entry.relative_path) { continue }
+        let segments = entry.relative_path.split("/")
+        if segments.len() == 2 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "tables") {
+            let table = parse_table_file(files[entry.file_index].bytes, entry.relative_path)?
+            let index = merge_table(mut model, move table)
+            table_folders.insert(bloodpbi.model.to_ascii_lower(model.tables[index].name), index)
+        } else if segments.len() == 3 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "tables") {
+            let table = parse_table_file(files[entry.file_index].bytes, entry.relative_path)?
+            let index = merge_table(mut model, move table)
+            table_folders.insert(bloodpbi.model.to_ascii_lower(segments[1]), index)
+            table_folders.insert(bloodpbi.model.to_ascii_lower(model.tables[index].name), index)
+        }
+    }
+
+    for entry in entries {
+        if !has_json_extension(entry.relative_path) { continue }
+        let segments = entry.relative_path.split("/")
+        if segments.len() == 4 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "tables") {
+            apply_table_child_file(
+                mut model,
+                mut table_folders,
+                segments[1],
+                segments[2],
+                files[entry.file_index].bytes,
+                entry.relative_path,
+            )?
+        } else if segments.len() == 2 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "relationships") {
+            let relationship = parse_relationship_file(files[entry.file_index].bytes, entry.relative_path)?
+            merge_relationship(mut model, move relationship)
+        } else if segments.len() == 2 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "roles") {
+            let role = parse_role_file(files[entry.file_index].bytes, entry.relative_path)?
+            merge_role(mut model, move role)
+        } else if segments.len() == 2 && is_expressions_folder(segments[0]) {
+            let expression = parse_expression_file(files[entry.file_index].bytes, entry.relative_path)?
+            merge_expression(mut model, move expression)
+        } else if segments.len() == 2 && is_data_sources_folder(segments[0]) {
+            let document = parse_json_object(files[entry.file_index].bytes, entry.relative_path)?
+            let source = read_data_source(document.root(), entry.relative_path, 0)?
+            if !model.data_sources.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, source.name) }) {
+                model.data_sources.push(move source)
+            }
+        } else if segments.len() == 2 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "perspectives") {
+            let document = parse_json_object(files[entry.file_index].bytes, entry.relative_path)?
+            let perspective = read_perspective(document.root(), entry.relative_path, 0)?
+            if !model.perspectives.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, perspective.name) }) {
+                model.perspectives.push(move perspective)
+            }
+        } else if segments.len() == 2 && is_cultures_folder(segments[0]) {
+            let document = parse_json_object(files[entry.file_index].bytes, entry.relative_path)?
+            let culture = read_culture(document.root(), entry.relative_path, 0)?
+            if !model.cultures.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, culture.name) }) {
+                model.cultures.push(move culture)
+            }
+        } else if segments.len() == 2 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "functions") {
+            let document = parse_json_object(files[entry.file_index].bytes, entry.relative_path)?
+            let func = read_dax_function(document.root(), entry.relative_path, 0)?
+            if !model.functions.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, func.name) }) {
+                model.functions.push(move func)
+            }
+        }
+    }
+
+    model
+}
+
+/// The files under a folder prefix with their paths relative to it.
+priv fn folder_entries(prefix: str, files: [bloodpbi.model.VirtualFile]) -> Vec<FolderEntry> {
+    let entries: Vec<FolderEntry> = []
+    for index in 0..files.len() {
+        if relative_under(prefix, files[index].path) is .Some(relative_path) {
+            entries.push(FolderEntry { relative_path, file_index: index })
+        }
+    }
+    entries
+}
+
+/// Whether a database object holds a model object.
+priv fn has_model_object(root: std.json.DocNode) -> bool {
+    let .Some(model_node) = root.get("model") else { return false }
+    model_node.is_object()
+}
+
+priv fn folder_prefix(root: str) -> str {
+    let normalized = strip_leading_slash(bloodpbi.model.normalize_slash_path(root))
+    if normalized.is_empty() || normalized == "." { return "" }
+    "$normalized/"
+}
+
+priv fn strip_leading_slash(path: str) -> str {
+    if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+}
+
+priv fn relative_under(prefix: str, path: str) -> Option<str> {
+    let normalized = strip_leading_slash(bloodpbi.model.normalize_slash_path(path))
+    if prefix.is_empty() { return if normalized.is_empty() { .None } else { .Some(normalized) } }
+    if normalized.len() <= prefix.len() { return .None }
+    if !std.bytes.eq_ignore_ascii_case(normalized, 0, prefix.len(), prefix) { return .None }
+    .Some(normalized[prefix.len()..].clone())
+}
+
+priv fn has_json_extension(path: str) -> bool {
+    bloodpbi.model.to_ascii_lower(path).ends_with(".json")
+}
+
+priv fn find_database_entry(entries: [FolderEntry]) -> Option<FolderEntry> {
+    for entry in entries {
+        if bloodpbi.model.eq_ignore_ascii_case(entry.relative_path, "database.json") {
+            return .Some(FolderEntry { relative_path: entry.relative_path.clone(), file_index: entry.file_index })
+        }
+    }
+    .None
+}
+
+priv fn is_expressions_folder(folder: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(folder, "expressions")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "sharedExpressions")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "Shared Expressions")
+}
+
+priv fn is_data_sources_folder(folder: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(folder, "dataSources")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "Data Sources")
+}
+
+priv fn is_cultures_folder(folder: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(folder, "cultures")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "translations")
+}
+
+priv fn is_calculation_items_folder(folder: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(folder, "calculationItems")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "Calculation Items")
+}
+
+priv fn is_split_tmsl_file(relative_path: str) -> bool {
+    if !has_json_extension(relative_path) { return false }
+    let segments = relative_path.split("/")
+    if segments.len() == 2 {
+        return bloodpbi.model.eq_ignore_ascii_case(segments[0], "tables")
+            || bloodpbi.model.eq_ignore_ascii_case(segments[0], "relationships")
+            || bloodpbi.model.eq_ignore_ascii_case(segments[0], "roles")
+            || is_expressions_folder(segments[0])
+            || is_data_sources_folder(segments[0])
+            || bloodpbi.model.eq_ignore_ascii_case(segments[0], "perspectives")
+            || is_cultures_folder(segments[0])
+            || bloodpbi.model.eq_ignore_ascii_case(segments[0], "functions")
+    }
+    if segments.len() == 3 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "tables") { return true }
+    if segments.len() == 4 && bloodpbi.model.eq_ignore_ascii_case(segments[0], "tables") {
+        return is_table_child_folder(segments[2])
+    }
+    false
+}
+
+priv fn is_table_child_folder(folder: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(folder, "columns")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "measures")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "partitions")
+        || bloodpbi.model.eq_ignore_ascii_case(folder, "hierarchies")
+        || is_calculation_items_folder(folder)
+}
+
+priv fn parse_json_object(bytes: [u8], path: str) -> std.json.Doc fails { Error } {
+    let text = bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail Error { kind: .InvalidText, path: path.clone(), at }
+    }
+    let raw: [u8] = text
+    let start: u64 = if raw.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let document = std.json.Doc.new()
+    document.parse_into(text[start..].clone()) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: path.clone(), at: start + at }
+    }
+    if !document.root().is_object() { fail Error { kind: .WrongType, path: path.clone() } }
+    document
+}
+
+priv fn parse_database_file(bytes: [u8], path: str) -> bloodpbi.model.SemanticModel fails { Error } {
+    let document = parse_json_object(bytes, path)?
+    let root = document.root()
+    let database_name = text_of(root, "name", path)?
+    let database_description = text_of(root, "description", path)?
+    let compatibility_level = u64_or(root, "compatibilityLevel", 0, path)?
+    let .Some(node) = object_of(root, "model", path)? else {
+        fail Error { kind: .MissingModel, path: path.clone() }
+    }
+
+    let model = read_model(node, join_path(path, "model"))?
+    if !database_name.is_empty() { model.name = database_name }
+    if compatibility_level != 0 { model.compatibility_level = compatibility_level }
+    if model.description.is_empty() && !database_description.is_empty() {
+        model.description = database_description
+    }
+    model
+}
+
+priv fn parse_table_file(bytes: [u8], path: str) -> bloodpbi.model.Table fails { Error } {
+    let document = parse_json_object(bytes, path)?
+    read_table(document.root(), path, 0)?
+}
+
+priv fn parse_relationship_file(bytes: [u8], path: str) -> bloodpbi.model.Relationship fails { Error } {
+    let document = parse_json_object(bytes, path)?
+    read_relationship(document.root(), path, 0)?
+}
+
+priv fn parse_role_file(bytes: [u8], path: str) -> bloodpbi.model.Role fails { Error } {
+    let document = parse_json_object(bytes, path)?
+    read_role(document.root(), path, 0)?
+}
+
+priv fn parse_expression_file(bytes: [u8], path: str) -> bloodpbi.model.SharedExpression fails { Error } {
+    let document = parse_json_object(bytes, path)?
+    read_shared_expression(document.root(), path, 0)?
+}
+
+priv fn apply_table_child_file(
+    mut model: bloodpbi.model.SemanticModel,
+    mut table_folders: std.BTreeMap<str, u64>,
+    table_folder: str,
+    child_folder: str,
+    bytes: [u8],
+    path: str,
+) fails { Error } {
+    if !is_table_child_folder(child_folder) { return }
+    let document = parse_json_object(bytes, path)?
+    let root = document.root()
+    let table_index = resolve_table_index(mut model, mut table_folders, table_folder)
+
+    if bloodpbi.model.eq_ignore_ascii_case(child_folder, "columns") {
+        let column = read_column(root, path, 0)?
+        push_unique_column(mut model.tables[table_index], move column)
+    } else if bloodpbi.model.eq_ignore_ascii_case(child_folder, "measures") {
+        let measure = read_measure(root, path, 0)?
+        push_unique_measure(mut model.tables[table_index], move measure)
+    } else if bloodpbi.model.eq_ignore_ascii_case(child_folder, "partitions") {
+        let partition = read_partition(root, path, 0)?
+        push_unique_partition(mut model.tables[table_index], move partition)
+    } else if bloodpbi.model.eq_ignore_ascii_case(child_folder, "hierarchies") {
+        let hierarchy = read_hierarchy(root, path, 0)?
+        push_unique_hierarchy(mut model.tables[table_index], move hierarchy)
+    } else if is_calculation_items_folder(child_folder) {
+        let item = read_calculation_item(root, path, 0)?
+        push_unique_calculation_item(mut model.tables[table_index], move item)
+        if model.tables[table_index].calculation_group.is_none() {
+            model.tables[table_index].calculation_group = .Some(bloodpbi.model.CalculationGroup {})
+        }
+    }
+}
+
+priv fn resolve_table_index(
+    mut model: bloodpbi.model.SemanticModel,
+    mut table_folders: std.BTreeMap<str, u64>,
+    table_folder: str,
+) -> u64 {
+    let key = bloodpbi.model.to_ascii_lower(table_folder)
+    if table_folders.get_cloned(key) is .Some(index) { return index }
+    if model.find_table_index(table_folder) is .Some(index) {
+        table_folders.insert(key, index)
+        return index
+    }
+    let index = model.tables.len()
+    model.tables.push(bloodpbi.model.Table { name: table_folder.clone() })
+    table_folders.insert(key, index)
+    index
+}
+
+priv fn merge_table(mut model: bloodpbi.model.SemanticModel, move incoming: bloodpbi.model.Table) -> u64 {
+    let .Some(existing_index) = model.find_table_index(incoming.name) else {
+        let index = model.tables.len()
+        model.tables.push(move incoming)
+        return index
+    }
+    if model.tables[existing_index].description.is_empty() && !incoming.description.is_empty() {
+        model.tables[existing_index].description = incoming.description
+    }
+    if model.tables[existing_index].data_category.is_empty() && !incoming.data_category.is_empty() {
+        model.tables[existing_index].data_category = incoming.data_category
+    }
+    if model.tables[existing_index].lineage_tag.is_empty() && !incoming.lineage_tag.is_empty() {
+        model.tables[existing_index].lineage_tag = incoming.lineage_tag
+    }
+    if incoming.is_hidden { model.tables[existing_index].is_hidden = true }
+    if incoming.is_private { model.tables[existing_index].is_private = true }
+    if model.tables[existing_index].calculation_group.is_none() && incoming.calculation_group.is_some() {
+        model.tables[existing_index].calculation_group = incoming.calculation_group
+    }
+    if model.tables[existing_index].refresh_policy.is_none() && incoming.refresh_policy.is_some() {
+        model.tables[existing_index].refresh_policy = incoming.refresh_policy
+    }
+    for annotation in incoming.annotations {
+        if !model.tables[existing_index].annotations.any({ existing =>
+            bloodpbi.model.eq_ignore_ascii_case(existing.name, annotation.name)
+        }) {
+            model.tables[existing_index].annotations.push(annotation.clone())
+        }
+    }
+    for column in incoming.columns {
+        push_unique_column(mut model.tables[existing_index], column.clone())
+    }
+    for measure in incoming.measures {
+        push_unique_measure(mut model.tables[existing_index], measure.clone())
+    }
+    for partition in incoming.partitions {
+        push_unique_partition(mut model.tables[existing_index], partition.clone())
+    }
+    for hierarchy in incoming.hierarchies {
+        push_unique_hierarchy(mut model.tables[existing_index], hierarchy.clone())
+    }
+    for item in incoming.calculation_items {
+        push_unique_calculation_item(mut model.tables[existing_index], item.clone())
+    }
+    existing_index
+}
+
+priv fn push_unique_column(mut table: bloodpbi.model.Table, move column: bloodpbi.model.Column) {
+    if table.columns.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, column.name) }) { return }
+    table.columns.push(move column)
+}
+
+priv fn push_unique_measure(mut table: bloodpbi.model.Table, move measure: bloodpbi.model.Measure) {
+    if table.measures.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, measure.name) }) { return }
+    table.measures.push(move measure)
+}
+
+priv fn push_unique_partition(mut table: bloodpbi.model.Table, move partition: bloodpbi.model.Partition) {
+    if table.partitions.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, partition.name) }) { return }
+    table.partitions.push(move partition)
+}
+
+priv fn push_unique_hierarchy(mut table: bloodpbi.model.Table, move hierarchy: bloodpbi.model.Hierarchy) {
+    if table.hierarchies.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, hierarchy.name) }) { return }
+    table.hierarchies.push(move hierarchy)
+}
+
+priv fn push_unique_calculation_item(mut table: bloodpbi.model.Table, move item: bloodpbi.model.CalculationItem) {
+    if table.calculation_items.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, item.name) }) { return }
+    table.calculation_items.push(move item)
+}
+
+priv fn merge_relationship(mut model: bloodpbi.model.SemanticModel, move relationship: bloodpbi.model.Relationship) {
+    let exists = model.relationships.any { existing =>
+        if !relationship.name.is_empty() && !existing.name.is_empty() {
+            bloodpbi.model.eq_ignore_ascii_case(existing.name, relationship.name)
+        } else {
+            bloodpbi.model.eq_ignore_ascii_case(existing.from_table, relationship.from_table)
+                && bloodpbi.model.eq_ignore_ascii_case(existing.from_column, relationship.from_column)
+                && bloodpbi.model.eq_ignore_ascii_case(existing.to_table, relationship.to_table)
+                && bloodpbi.model.eq_ignore_ascii_case(existing.to_column, relationship.to_column)
+        }
+    }
+    if !exists { model.relationships.push(move relationship) }
+}
+
+priv fn merge_role(mut model: bloodpbi.model.SemanticModel, move role: bloodpbi.model.Role) {
+    if model.roles.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, role.name) }) { return }
+    model.roles.push(move role)
+}
+
+priv fn merge_expression(mut model: bloodpbi.model.SemanticModel, move expression: bloodpbi.model.SharedExpression) {
+    if model.expressions.any({ existing => bloodpbi.model.eq_ignore_ascii_case(existing.name, expression.name) }) { return }
+    model.expressions.push(move expression)
+}

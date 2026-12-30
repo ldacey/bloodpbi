@@ -18,12 +18,15 @@ from cabi_harness import (
     BloodPbiError,
     BloodPbiLibrary,
     audit_artifact,
+    convert_to_bim,
     convert_to_tmdl,
     diff_artifacts,
     export_catalog,
     export_catalog_table,
+    export_vpax,
     extract_expressions,
     inspect_artifact,
+    load_artifact,
 )
 from fixture_builders import (
     BROKEN_MEASURE_NAME,
@@ -36,6 +39,7 @@ from table_readers import assert_same_rows, read_ipc
 
 CONTAINER_KINDS = ("pbix", "pbit", "pbip")
 COMPRESSIONS = ("none", "xpress9", "xpress9-multithreaded")
+TMSL_DEFAULTS = (("defaultMode", "import"), ("ordinal", 0))
 WEBASSEMBLY_MAGIC = b"\0asm\x01\0\0\0"
 WEBASSEMBLY_SECTION_ORDER = (1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11)
 IMPORT_SECTION = 2
@@ -52,6 +56,8 @@ ABI_SYMBOLS = {
     "bloodpbi_export_parquet_into",
     "bloodpbi_export_all_catalog_into",
     "bloodpbi_convert_tmdl_json_into",
+    "bloodpbi_convert_bim_into",
+    "bloodpbi_export_vpax_into",
     "bloodpbi_diff_bytes_into",
     "bloodpbi_table_stream_open",
     "bloodpbi_table_stream_row_count",
@@ -1494,7 +1500,9 @@ def test_ols_column_permissions_round_trip_through_tmdl_and_diff(
 
     inspected = read_program_json(command_line_path, "inspect", bim_path)
     role = inspected["semantic_model"]["roles"][0]
-    assert role["table_permissions"] == [{"table": "Sales", "filter_expression": '[Region] = "North"'}]
+    assert role["table_permissions"] == [
+        {"table": "Sales", "filter_expression": '[Region] = "North"', "metadata_permission": ""}
+    ]
     assert role["column_permissions"] == [
         {"table": "Sales", "column": "Margin", "metadata_permission": "none"},
         {"table": "Cost", "column": "UnitCost", "metadata_permission": "none"},
@@ -1544,6 +1552,13 @@ def test_encrypted_ole2_pbix_is_reported_clearly(
     with pytest.raises(BloodPbiError) as refused:
         library.inspect_bytes("Protected.pbix", "", encrypted_bytes)
     assert refused.value.return_code == -2
+
+    workbook_path = tmp_path / "Budget.xls"
+    workbook_path.write_bytes(encrypted_bytes)
+    for arguments in (("inspect",), ("export-table", "--table", "Sales", "--out", tmp_path / "out.parquet")):
+        workbook_result = run_program(command_line_path, *arguments, workbook_path)
+        assert workbook_result.returncode == 2
+        assert b"not a Power BI file or project" in workbook_result.stderr
 
 
 def test_dataflow_service_export_omitted_load_enabled_and_root_query_groups(
@@ -1623,3 +1638,801 @@ def test_dataflow_service_export_omitted_load_enabled_and_root_query_groups(
         ("HelperFn", "Ingestion", False),
         ("Orders", "Ingestion\\Curated", True),
     ]
+
+
+def test_adventure_works_physical_encoding_and_segment_metrics(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """Adventure_Works_DW_2020 reports VALUE vs HASH physical encoding and .idfmeta segment metrics.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    sample_path = Path(__file__).resolve().parents[1] / "fixtures" / "mit-samples" / "Adventure_Works_DW_2020.pbix"
+    inspected = inspect_artifact(library, sample_path)
+    storage = inspected["storage"]
+    assert storage is not None
+
+    tables_by_name = {table["table"]: table for table in storage["tables"]}
+    assert all(table["partition_count"] >= 1 for table in storage["tables"])
+
+    product_columns = {column["column"]: column for column in tables_by_name["Product"]["columns"]}
+    standard_cost = product_columns["Standard Cost"]
+    assert standard_cost["encoding_hint"] == "Default"
+    assert standard_cost["physical_encoding"] == "VALUE"
+    assert standard_cost["dictionary_bytes"] == 0
+    assert standard_cost["segment_count"] >= 1
+    assert standard_cost["partition_count"] >= 1
+    assert standard_cost["packed_row_count"] + standard_cost["rle_row_count"] == tables_by_name["Product"]["row_count"]
+
+    list_price = product_columns["List Price"]
+    assert list_price["encoding_hint"] == "Default"
+    assert list_price["physical_encoding"] == "VALUE"
+    assert list_price["segment_count"] >= 1
+
+    product_name = product_columns["Product"]
+    assert product_name["encoding_hint"] == "Default"
+    assert product_name["physical_encoding"] == "HASH"
+    assert product_name["dictionary_bytes"] > 0
+    assert product_name["segment_count"] >= 1
+    assert product_name["partition_count"] >= 1
+
+    catalog_dir = tmp_path / "aw-catalog"
+    result = run_program(
+        command_line_path, "export-catalog", "--out-dir", catalog_dir, "--format", "parquet", sample_path
+    )
+    assert result.returncode == 0, result.stderr
+    with duckdb.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT column_name, physical_encoding, segment_count, partition_count,
+                   max_bit_width, packed_row_count, rle_row_count, has_nulls
+            FROM read_parquet(?)
+            WHERE table_name = 'Product' AND column_name IN ('', 'Standard Cost', 'Product')
+            ORDER BY column_name
+            """,
+            [str(catalog_dir / "storage_footprints.parquet")],
+        ).fetchall()
+
+    assert rows == [
+        ("", "", 0, tables_by_name["Product"]["partition_count"], 0, 0, 0, False),
+        (
+            "Product",
+            "HASH",
+            product_name["segment_count"],
+            product_name["partition_count"],
+            product_name["max_bit_width"],
+            product_name["packed_row_count"],
+            product_name["rle_row_count"],
+            product_name["has_nulls"],
+        ),
+        (
+            "Standard Cost",
+            "VALUE",
+            standard_cost["segment_count"],
+            standard_cost["partition_count"],
+            standard_cost["max_bit_width"],
+            standard_cost["packed_row_count"],
+            standard_cost["rle_row_count"],
+            standard_cost["has_nulls"],
+        ),
+    ]
+
+
+def test_convert_bim_round_trips_pbix_tmdl_and_wasm(
+    artifact_paths: dict[str, Path],
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """convert-bim emits identical TMSL across CLI, C ABI and freestanding WebAssembly with zero model diff.
+
+    Args:
+        artifact_paths: The artifact of each format.
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The freestanding WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    pbix_path = artifact_paths["pbix"]
+    bim_path = tmp_path / "out" / "model.bim"
+
+    file_result = run_program(command_line_path, "convert-bim", "--out", bim_path, pbix_path)
+    assert file_result.returncode == 0, file_result.stderr
+    assert file_result.stdout.decode("utf-8").strip() == str(bim_path)
+
+    stdout_result = run_program(command_line_path, "convert-bim", "--out", "-", pbix_path)
+    assert stdout_result.returncode == 0, stdout_result.stderr
+    bim_text = bim_path.read_text(encoding="utf-8")
+    assert stdout_result.stdout.decode("utf-8") == bim_text
+    assert convert_to_bim(library, pbix_path) == bim_text
+
+    wasm_result = run_webassembly_host(webassembly_path, pbix_path, "--convert-bim")
+    assert wasm_result.returncode == 0, wasm_result.stderr
+    assert wasm_result.stdout.decode("utf-8") == bim_text
+
+    parsed_json = json.loads(bim_text)
+    assert parsed_json["model"]["defaultPowerBIDataSourceVersion"] == "powerBI_V3"
+
+    inspected_bim = read_program_json(command_line_path, "inspect", bim_path)
+    assert inspected_bim["kind"] == "bim"
+    assert describe_model(inspected_bim["semantic_model"]) == describe_definition()
+
+    pbix_diff = read_program_json(command_line_path, "diff", pbix_path, bim_path)
+    assert {change["object_type"] for change in pbix_diff["changes"]} == {"visual"}
+
+    tmdl_dir = tmp_path / "tmdl"
+    tmdl_result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_dir, pbix_path)
+    assert tmdl_result.returncode == 0, tmdl_result.stderr
+
+    from_tmdl_bim = tmp_path / "from-tmdl.bim"
+    bim_from_tmdl = run_program(command_line_path, "convert-bim", "--out", from_tmdl_bim, tmdl_dir)
+    assert bim_from_tmdl.returncode == 0, bim_from_tmdl.stderr
+
+    round_trip_tmdl = tmp_path / "round-trip-tmdl"
+    tmdl_from_bim = run_program(command_line_path, "convert-tmdl", "--out-dir", round_trip_tmdl, from_tmdl_bim)
+    assert tmdl_from_bim.returncode == 0, tmdl_from_bim.stderr
+
+    assert read_program_json(command_line_path, "diff", tmdl_dir, from_tmdl_bim)["changes"] == []
+    assert read_program_json(command_line_path, "diff", tmdl_dir, round_trip_tmdl)["changes"] == []
+
+    mashup_path = tmp_path / "only.mashup"
+    mashup_path.write_bytes(fixture_builders.build_data_mashup())
+    refused = run_program(command_line_path, "convert-bim", "--out", tmp_path / "missing.bim", mashup_path)
+    assert refused.returncode == 2
+    assert b"holds no semantic model" in refused.stderr
+    with pytest.raises(BloodPbiError) as missing_model:
+        convert_to_bim(library, mashup_path)
+    assert missing_model.value.return_code == -5
+
+
+def test_tabular_editor_save_to_folder_end_to_end(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Tabular Editor SaveToFolder directories decode and convert cleanly across CLI, C ABI and WebAssembly.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The freestanding WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    folder = tmp_path / "SalesModel"
+    folder_files = {
+        "database.json": json.dumps(
+            {
+                "name": "RetailFolder",
+                "compatibilityLevel": 1600,
+                "model": {
+                    "culture": "en-US",
+                    "defaultPowerBIDataSourceVersion": "powerBI_V3",
+                    "queryGroups": [{"folder": "Parameters"}],
+                },
+            }
+        ),
+        "tables/Sales/Sales.json": json.dumps({"name": "Sales", "description": "Fact table", "lineageTag": "t-sales"}),
+        "tables/Sales/columns/OrderKey.json": json.dumps(
+            {"name": "OrderKey", "dataType": "int64", "sourceColumn": "OrderKey", "isKey": True, "isNullable": False}
+        ),
+        "tables/Sales/columns/Margin.json": json.dumps(
+            {"type": "calculated", "name": "Margin", "dataType": "decimal", "expression": "[Amount] * 0.2"}
+        ),
+        "tables/Sales/columns/Amount.json": json.dumps(
+            {"name": "Amount", "dataType": "decimal", "sourceColumn": "Amount"}
+        ),
+        "tables/Sales/measures/Total Sales.json": json.dumps(
+            {"name": "Total Sales", "expression": ["VAR x = SUM(Sales[Amount])", "RETURN x"], "formatString": "#,0.00"}
+        ),
+        "tables/Sales/partitions/Sales.json": json.dumps(
+            {"name": "Sales", "mode": "import", "source": {"type": "m", "expression": ["let", "  x = 1", "in", "  x"]}}
+        ),
+        "tables/Sales/hierarchies/OrderHierarchy.json": json.dumps(
+            {"name": "OrderHierarchy", "levels": [{"name": "Order", "column": "OrderKey", "ordinal": 0}]}
+        ),
+        "tables/Region.json": json.dumps(
+            {
+                "name": "Region",
+                "columns": [{"name": "RegionKey", "dataType": "int64", "sourceColumn": "RegionKey"}],
+                "partitions": [{"name": "Region", "mode": "import", "source": {"type": "m", "expression": "1"}}],
+            }
+        ),
+        "tables/Time Intelligence/Time Intelligence.json": json.dumps({"name": "Time Intelligence"}),
+        "tables/Time Intelligence/calculationItems/YTD.json": json.dumps(
+            {"name": "YTD", "expression": "CALCULATE(SELECTEDMEASURE())", "ordinal": 1}
+        ),
+        "tables/Time Intelligence/partitions/Time Intelligence.json": json.dumps(
+            {"name": "Time Intelligence", "source": {"type": "calculationGroup"}}
+        ),
+        "relationships/Sales_Region.json": json.dumps(
+            {
+                "name": "Sales_Region",
+                "fromTable": "Sales",
+                "fromColumn": "OrderKey",
+                "toTable": "Region",
+                "toColumn": "RegionKey",
+            }
+        ),
+        "roles/Restricted.json": json.dumps(
+            {
+                "name": "Restricted",
+                "modelPermission": "read",
+                "tablePermissions": [
+                    {
+                        "name": "Sales",
+                        "filterExpression": "[Amount] > 0",
+                        "columnPermissions": [{"name": "Margin", "metadataPermission": "none"}],
+                    }
+                ],
+                "members": [{"memberName": "analyst@example.com"}],
+            }
+        ),
+        "expressions/SourceFolder.json": json.dumps(
+            {"name": "SourceFolder", "kind": "m", "expression": '"C:\\\\Data"', "queryGroup": "Parameters"}
+        ),
+    }
+    for relative_path, text in folder_files.items():
+        target = folder / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    cli_inspected = read_program_json(command_line_path, "inspect", folder)
+    cabi_inspected = inspect_artifact(library, folder)
+    assert cli_inspected["kind"] == "bim"
+    assert cli_inspected["semantic_model"] == cabi_inspected["semantic_model"]
+    assert [table["name"] for table in cli_inspected["semantic_model"]["tables"]] == [
+        "Region",
+        "Sales",
+        "Time Intelligence",
+    ]
+    assert cli_inspected["semantic_model"]["roles"][0]["column_permissions"] == [
+        {"table": "Sales", "column": "Margin", "metadata_permission": "none"}
+    ]
+
+    packed_folder = load_artifact(folder)
+    files_json_path = tmp_path / "folder_files.json"
+    files_json_path.write_bytes(packed_folder.data)
+    wasm_inspect = run_webassembly_host(webassembly_path, files_json_path, "--inspect", "files_json")
+    assert wasm_inspect.returncode == 0, wasm_inspect.stderr
+    assert json.loads(wasm_inspect.stdout)["semantic_model"] == cli_inspected["semantic_model"]
+
+    bim_out = tmp_path / "converted.bim"
+    tmdl_out = tmp_path / "converted-tmdl"
+    assert run_program(command_line_path, "convert-bim", "--out", bim_out, folder).returncode == 0
+    assert run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_out, folder).returncode == 0
+
+    bim_text = bim_out.read_text(encoding="utf-8")
+    assert convert_to_bim(library, folder) == bim_text
+    wasm_bim = run_webassembly_host(webassembly_path, files_json_path, "--convert-bim", "files_json")
+    assert wasm_bim.returncode == 0, wasm_bim.stderr
+    assert wasm_bim.stdout.decode("utf-8") == bim_text
+
+    from_root_file = run_program(command_line_path, "convert-bim", "--out", "-", folder / "database.json")
+    assert from_root_file.returncode == 0, from_root_file.stderr
+    assert from_root_file.stdout.decode("utf-8") == bim_text
+    with pytest.raises(BloodPbiError) as split_error:
+        inspect_artifact(library, folder / "database.json")
+    assert split_error.value.return_code == -2
+
+    assert read_program_json(command_line_path, "diff", folder, bim_out)["changes"] == []
+    assert read_program_json(command_line_path, "diff", folder, tmdl_out)["changes"] == []
+    assert diff_artifacts(library, folder, bim_out)["changes"] == []
+
+    pbip_root = tmp_path / "pbip"
+    pbip_model = pbip_root / "Retail.SemanticModel"
+    for relative_path, text in folder_files.items():
+        target = pbip_model / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    (pbip_root / "Retail.pbip").write_text(
+        json.dumps({"version": "1.0", "artifacts": [{"report": {"path": "Retail.Report"}}]}),
+        encoding="utf-8",
+    )
+    (pbip_root / "Retail.Report" / "definition.pbir").parent.mkdir(parents=True, exist_ok=True)
+    (pbip_root / "Retail.Report" / "definition.pbir").write_text(
+        json.dumps({"datasetReference": {"byPath": {"path": "../Retail.SemanticModel"}}}),
+        encoding="utf-8",
+    )
+    (pbip_root / "Retail.Report" / "definition").mkdir(parents=True, exist_ok=True)
+    (pbip_root / "Retail.Report" / "definition" / "report.json").write_text("{}", encoding="utf-8")
+
+    pbip_inspected = read_program_json(command_line_path, "inspect", pbip_root / "Retail.pbip")
+    assert pbip_inspected["kind"] == "pbip"
+    assert pbip_inspected["semantic_model"] == cli_inspected["semantic_model"]
+    assert inspect_artifact(library, pbip_root / "Retail.pbip")["semantic_model"] == cli_inspected["semantic_model"]
+
+    mixed_folder = tmp_path / "mixed"
+    mixed_folder.mkdir()
+    (mixed_folder / "database.json").write_text('{"name":"Mixed","model":{}}', encoding="utf-8")
+    (mixed_folder / "model.bim").write_text(bim_text, encoding="utf-8")
+    refused = run_program(command_line_path, "inspect", mixed_folder)
+    assert refused.returncode == 2
+    assert b"holds more than one project" in refused.stderr
+    with pytest.raises(BloodPbiError) as ambiguous_error:
+        inspect_artifact(library, mixed_folder)
+    assert ambiguous_error.value.return_code == -2
+
+
+def test_export_vpax_round_trip_across_cli_cabi_and_wasm(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Offline export-vpax matches across CLI, C ABI and freestanding Wasm and decodes back cleanly.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    samples_dir = Path(__file__).resolve().parents[1] / "fixtures" / "mit-samples"
+    sample_path = samples_dir / "Adventure_Works_DW_2020.pbix"
+    original = inspect_artifact(library, sample_path)
+
+    cabi_bytes = export_vpax(library, sample_path)
+
+    vpax_file = tmp_path / "aw.vpax"
+    cli_file = run_program(command_line_path, "export-vpax", "--out", vpax_file, sample_path)
+    assert cli_file.returncode == 0, cli_file.stderr
+    assert cli_file.stdout.decode("utf-8") == f"{vpax_file}\n"
+    assert vpax_file.read_bytes() == cabi_bytes
+
+    cli_stdout = run_program(command_line_path, "export-vpax", "--out", "-", sample_path)
+    assert cli_stdout.returncode == 0, cli_stdout.stderr
+    assert cli_stdout.stdout == cabi_bytes
+
+    wasm_result = run_webassembly_host(webassembly_path, sample_path, "--vpax")
+    assert wasm_result.returncode == 0, wasm_result.stderr
+    assert wasm_result.stdout == cabi_bytes
+
+    with zipfile.ZipFile(vpax_file, "r") as archive:
+        names = set(archive.namelist())
+        assert {
+            "DaxModel.json",
+            "DaxVpaView.json",
+            "Model.bim",
+            "CompatabilityMode.txt",
+            "[Content_Types].xml",
+        }.issubset(names)
+        dax_model = json.loads(archive.read("DaxModel.json").decode("utf-8"))
+        vpa_view = json.loads(archive.read("DaxVpaView.json").decode("utf-8"))
+
+    assert dax_model["$id"] == "1"
+    assert dax_model["TotalSize"] == original["storage"]["total_bytes"]
+    assert all("Columns" in table for table in dax_model["Tables"])
+    assert set(vpa_view) == {"Tables", "Columns", "Measures", "Relationships"}
+    assert len(vpa_view["Tables"]) == len(original["semantic_model"]["tables"])
+
+    redecoded = inspect_artifact(library, vpax_file)
+    assert redecoded["kind"] == "vpax"
+    assert redecoded["storage"]["compression"] == "vpax"
+    assert redecoded["storage"]["total_bytes"] == original["storage"]["total_bytes"]
+    assert [t["name"] for t in redecoded["semantic_model"]["tables"]] == [
+        t["name"] for t in original["semantic_model"]["tables"]
+    ]
+    assert len(redecoded["semantic_model"]["relationships"]) == len(original["semantic_model"]["relationships"])
+
+    orig_tables = {t["table"]: t for t in original["storage"]["tables"]}
+    redec_tables = {t["table"]: t for t in redecoded["storage"]["tables"]}
+    for table_name, orig_table in orig_tables.items():
+        redec_table = redec_tables[table_name]
+        assert redec_table["row_count"] == orig_table["row_count"]
+        assert redec_table["partition_count"] == orig_table["partition_count"]
+        assert redec_table["total_bytes"] == orig_table["total_bytes"]
+        orig_cols = {c["column"]: c for c in orig_table["columns"]}
+        redec_cols = {c["column"]: c for c in redec_table["columns"]}
+        for col_name, orig_col in orig_cols.items():
+            redec_col = redec_cols[col_name]
+            assert redec_col["physical_encoding"] == orig_col["physical_encoding"]
+            assert redec_col["segment_count"] == orig_col["segment_count"]
+            assert redec_col["partition_count"] == orig_col["partition_count"]
+            assert redec_col["data_bytes"] == orig_col["data_bytes"]
+            assert redec_col["dictionary_bytes"] == orig_col["dictionary_bytes"]
+            assert redec_col["hierarchy_bytes"] == orig_col["hierarchy_bytes"]
+            assert redec_col["total_bytes"] == orig_col["total_bytes"]
+
+    live_path = samples_dir / "live_connection_pbiservice.pbix"
+    live_cli = run_program(command_line_path, "export-vpax", "--out", "-", live_path)
+    assert live_cli.returncode == 2
+    assert live_cli.stdout == b""
+    assert b"holds no semantic model" in live_cli.stderr
+
+    with pytest.raises(BloodPbiError) as missing_model:
+        export_vpax(library, live_path)
+    assert missing_model.value.return_code == -5
+
+
+def normalize_tmsl(node: Any) -> Any:
+    """Returns a TMSL value with joined text lines and without the properties that repeat a TOM default.
+
+    Args:
+        node: The JSON value to normalize.
+    """
+    if isinstance(node, dict):
+        return {key: normalize_tmsl(value) for key, value in node.items() if (key, value) not in TMSL_DEFAULTS}
+    if isinstance(node, list):
+        if node and all(isinstance(item, str) for item in node):
+            return "\n".join(node)
+        return [normalize_tmsl(item) for item in node]
+    return node
+
+
+def test_lossless_tom_authoring_bim_to_tmdl_round_trip(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """An enterprise model.bim with all four lossless TOM groups round-trips identically through TMDL and BIM.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        webassembly_path: The freestanding WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    bim = {
+        "name": "EnterpriseLossless",
+        "compatibilityLevel": 1604,
+        "model": {
+            "culture": "en-US",
+            "defaultMode": "import",
+            "defaultPowerBIDataSourceVersion": "powerBI_V3",
+            "queryGroups": [
+                {
+                    "folder": "Parameters",
+                    "description": "Refresh bounds",
+                    "annotations": [{"name": "PBI_QueryGroupOrder", "value": "0"}],
+                }
+            ],
+            "annotations": [
+                {"name": "PBI_QueryOrder", "value": '["Sales","Metric Parameter"]'},
+                {"name": "BuildNotes", "value": ["Line one", "Line two"]},
+            ],
+            "dataSources": [
+                {
+                    "type": "provider",
+                    "name": "LegacyWarehouse",
+                    "connectionString": "Provider=SQLNCLI11;Data Source=sql01;Initial Catalog=DW",
+                    "provider": "System.Data.SqlClient",
+                    "impersonationMode": "impersonateServiceAccount",
+                    "description": "Legacy provider connection",
+                    "lineageTag": "ds-legacy",
+                    "annotations": [{"name": "Env", "value": "Prod"}],
+                },
+                {
+                    "type": "structured",
+                    "name": "SQL/sql01;DW",
+                    "connectionDetails": {
+                        "protocol": "tds",
+                        "address": {"server": "sql01", "database": "DW"},
+                    },
+                    "credential": {"AuthenticationKind": "OAuth2", "EncryptConnection": True},
+                    "options": {"commandTimeout": "00:10:00"},
+                    "contextExpression": ["let", '    #"0001" = Sql.Database("sql01", "DW")', "in", '    #"0001"'],
+                    "description": "Structured SQL connection",
+                    "lineageTag": "ds-structured",
+                    "annotations": [{"name": "Tier", "value": "Gold"}],
+                },
+            ],
+            "tables": [
+                {
+                    "name": "Sales",
+                    "description": "Fact table",
+                    "lineageTag": "table-sales",
+                    "annotations": [{"name": "PBI_ResultType", "value": "Table"}],
+                    "refreshPolicy": {
+                        "policyType": "basic",
+                        "rollingWindowGranularity": "year",
+                        "rollingWindowPeriods": 5,
+                        "incrementalGranularity": "month",
+                        "incrementalPeriods": 3,
+                        "incrementalPeriodsOffset": -1,
+                        "pollingExpression": "let MaxDate = List.Max(Sales[ModifiedDate]) in MaxDate",
+                        "sourceExpression": [
+                            "let",
+                            '    Source = Sql.Database("sql01", "DW"),',
+                            "    Filtered = Table.SelectRows(Source, each [OrderDate] >= RangeStart)",
+                            "in",
+                            "    Filtered",
+                        ],
+                    },
+                    "columns": [
+                        {
+                            "name": "OrderDate",
+                            "dataType": "dateTime",
+                            "sourceColumn": "OrderDate",
+                            "annotations": [{"name": "ColTag", "value": "DateKey"}],
+                        },
+                        {"name": "NetAmount", "dataType": "decimal", "sourceColumn": "NetAmount"},
+                        {"name": "MultiSelectFlag", "dataType": "int64", "sourceColumn": "MultiSelectFlag"},
+                        {"name": "NoSelectFlag", "dataType": "int64", "sourceColumn": "NoSelectFlag"},
+                        {"name": "FuncMetric", "dataType": "decimal", "sourceColumn": "FuncMetric"},
+                        {"name": "ModifiedDate", "dataType": "dateTime", "sourceColumn": "ModifiedDate"},
+                        {"name": "UnusedNotes", "dataType": "string", "sourceColumn": "UnusedNotes"},
+                    ],
+                    "measures": [
+                        {
+                            "name": "Total Sales",
+                            "expression": "SUM(Sales[NetAmount])",
+                            "formatString": "#,0.00",
+                            "annotations": [{"name": "MetricOwner", "value": "Finance"}],
+                        }
+                    ],
+                    "hierarchies": [
+                        {
+                            "name": "Calendar",
+                            "levels": [{"name": "OrderDate", "column": "OrderDate", "ordinal": 0}],
+                            "annotations": [{"name": "HierTag", "value": "Time"}],
+                        }
+                    ],
+                    "partitions": [
+                        {
+                            "name": "2024Q1",
+                            "mode": "import",
+                            "source": {
+                                "type": "policyRange",
+                                "start": "2024-01-01T00:00:00",
+                                "end": "2024-04-01T00:00:00",
+                                "granularity": "quarter",
+                            },
+                            "annotations": [{"name": "PartTag", "value": "Historical"}],
+                        }
+                    ],
+                },
+                {
+                    "name": "Time Intelligence",
+                    "calculationGroup": {
+                        "precedence": 20,
+                        "description": "Primary time calculation group",
+                        "multipleOrEmptySelectionExpression": {
+                            "expression": "CALCULATE(SELECTEDMEASURE(), Sales[MultiSelectFlag] = 1)",
+                            "formatStringDefinition": {"expression": '"#,0"'},
+                            "description": "Applied when multiple periods are selected",
+                        },
+                        "noSelectionExpression": {
+                            "expression": "CALCULATE(SELECTEDMEASURE(), Sales[NoSelectFlag] = 1)",
+                            "formatStringDefinition": {"expression": '"0.0%"'},
+                            "description": "Applied when no period is selected",
+                        },
+                        "calculationItems": [
+                            {
+                                "name": "YTD",
+                                "expression": "SELECTEDMEASURE()",
+                                "ordinal": 0,
+                                "annotations": [{"name": "ItemTag", "value": "YTD"}],
+                            }
+                        ],
+                    },
+                    "columns": [{"name": "Time Period", "dataType": "string", "sourceColumn": "Name"}],
+                    "partitions": [{"name": "Time Intelligence", "source": {"type": "calculationGroup"}}],
+                },
+                {
+                    "name": "Currency Conversion",
+                    "calculationGroup": {
+                        "precedence": 10,
+                        "description": "Secondary currency group",
+                        "multipleOrEmptySelectionExpression": {
+                            "expression": "SELECTEDMEASURE()",
+                            "description": "Keep native currency",
+                        },
+                        "calculationItems": [{"name": "USD", "expression": "SELECTEDMEASURE()", "ordinal": 0}],
+                    },
+                    "columns": [{"name": "Currency", "dataType": "string", "sourceColumn": "Name"}],
+                    "partitions": [{"name": "Currency Conversion", "source": {"type": "calculationGroup"}}],
+                },
+                {
+                    "name": "Metric Parameter",
+                    "columns": [
+                        {
+                            "name": "Metric Parameter",
+                            "dataType": "string",
+                            "sourceColumn": "[Value1]",
+                            "sortByColumn": "Metric Order",
+                            "relatedColumnDetails": {
+                                "groupByColumns": [{"groupingColumn": "Metric Fields"}],
+                            },
+                            "extendedProperties": [
+                                {"type": "json", "name": "ParameterMetadata", "value": {"version": 3, "kind": 2}},
+                                {"type": "string", "name": "DisplayHint", "value": "Slicer"},
+                            ],
+                        },
+                        {"name": "Metric Fields", "dataType": "string", "sourceColumn": "[Value2]", "isHidden": True},
+                        {"name": "Metric Order", "dataType": "int64", "sourceColumn": "[Value3]", "isHidden": True},
+                    ],
+                    "partitions": [
+                        {
+                            "name": "Metric Parameter",
+                            "mode": "import",
+                            "source": {
+                                "type": "calculated",
+                                "expression": '{("Total Sales", NAMEOF(Sales[NetAmount]), 0)}',
+                            },
+                        }
+                    ],
+                },
+            ],
+            "relationships": [
+                {
+                    "name": "rel-sales-param",
+                    "fromTable": "Sales",
+                    "fromColumn": "NetAmount",
+                    "toTable": "Metric Parameter",
+                    "toColumn": "Metric Parameter",
+                    "isActive": False,
+                    "annotations": [{"name": "RelTag", "value": "Inactive"}],
+                }
+            ],
+            "roles": [
+                {
+                    "name": "Analysts",
+                    "modelPermission": "read",
+                    "tablePermissions": [
+                        {
+                            "name": "Sales",
+                            "filterExpression": "Sales[NetAmount] > 0",
+                            "metadataPermission": "read",
+                            "columnPermissions": [{"name": "UnusedNotes", "metadataPermission": "none"}],
+                        }
+                    ],
+                    "members": [
+                        {"memberName": "analysts@example.com", "identityProvider": "AzureAD", "memberType": "group"}
+                    ],
+                    "annotations": [{"name": "RoleTag", "value": "Standard"}],
+                }
+            ],
+            "expressions": [
+                {
+                    "name": "RangeStart",
+                    "kind": "m",
+                    "expression": "#datetime(2024, 1, 1, 0, 0, 0)",
+                    "queryGroup": "Parameters",
+                    "annotations": [{"name": "ExprTag", "value": "Param"}],
+                }
+            ],
+            "perspectives": [
+                {
+                    "name": "Executive",
+                    "description": "Executive slice",
+                    "tables": [
+                        {
+                            "name": "Sales",
+                            "columns": [{"name": "OrderDate"}, {"name": "NetAmount"}],
+                            "measures": [{"name": "Total Sales"}],
+                            "hierarchies": [{"name": "Calendar"}],
+                            "annotations": [{"name": "PTableTag", "value": "Core"}],
+                        }
+                    ],
+                    "annotations": [{"name": "PerspTag", "value": "Exec"}],
+                },
+                {
+                    "name": "FullModel",
+                    "tables": [{"name": "Sales", "includeAll": True}],
+                },
+            ],
+            "cultures": [
+                {
+                    "name": "fr-FR",
+                    "linguisticMetadata": {
+                        "content": {"Version": "1.0.0", "Language": "fr-FR"},
+                        "contentType": "json",
+                    },
+                    "translations": {
+                        "model": {
+                            "name": "Model",
+                            "translatedCaption": "Entreprise",
+                            "translatedDescription": "Modele de ventes",
+                            "tables": [
+                                {
+                                    "name": "Sales",
+                                    "translatedCaption": "Ventes",
+                                    "columns": [
+                                        {
+                                            "name": "NetAmount",
+                                            "translatedCaption": "Montant net",
+                                            "translatedDisplayFolder": "Finances",
+                                        }
+                                    ],
+                                    "measures": [{"name": "Total Sales", "translatedCaption": "Total des ventes"}],
+                                    "hierarchies": [
+                                        {
+                                            "name": "Calendar",
+                                            "translatedCaption": "Calendrier",
+                                            "levels": [{"name": "OrderDate", "translatedCaption": "Date commande"}],
+                                        }
+                                    ],
+                                }
+                            ],
+                            "perspectives": [{"name": "Executive", "translatedCaption": "Direction"}],
+                        }
+                    },
+                    "annotations": [{"name": "Locale", "value": "FR"}],
+                },
+                {
+                    "name": "de-DE",
+                    "translations": {
+                        "model": {
+                            "name": "Model",
+                            "tables": [{"name": "Sales", "translatedCaption": "Umsatz"}],
+                        }
+                    },
+                },
+            ],
+            "functions": [
+                {
+                    "name": "WeightedSales",
+                    "description": "Applies a factor to FuncMetric",
+                    "expression": ["( factor : DOUBLE VAL ) =>", "    SUM(Sales[FuncMetric]) * factor"],
+                    "lineageTag": "fn-weighted",
+                    "annotations": [{"name": "FnGroup", "value": "KPI"}],
+                }
+            ],
+        },
+    }
+    bim_path = tmp_path / "model.bim"
+    bim_path.write_text(json.dumps(bim), encoding="utf-8")
+
+    inspected = read_program_json(command_line_path, "inspect", bim_path)
+    assert inspected == inspect_artifact(library, bim_path)
+
+    wasm_result = run_webassembly_host(webassembly_path, bim_path)
+    assert wasm_result.returncode == 0, wasm_result.stderr
+    assert json.loads(wasm_result.stdout) == inspected
+
+    tmdl_dir = tmp_path / "tmdl"
+    convert_result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_dir, bim_path)
+    assert convert_result.returncode == 0, convert_result.stderr
+    assert (tmdl_dir / "definition" / "dataSources.tmdl").is_file()
+    assert (tmdl_dir / "definition" / "functions.tmdl").is_file()
+    assert (tmdl_dir / "definition" / "perspectives" / "Executive.tmdl").is_file()
+    assert (tmdl_dir / "definition" / "perspectives" / "FullModel.tmdl").is_file()
+    assert (tmdl_dir / "definition" / "cultures" / "fr-FR.tmdl").is_file()
+    assert (tmdl_dir / "definition" / "cultures" / "de-DE.tmdl").is_file()
+
+    reloaded = read_program_json(command_line_path, "inspect", tmdl_dir)
+    assert reloaded["semantic_model"] == inspected["semantic_model"]
+
+    diff_report = read_program_json(command_line_path, "diff", bim_path, tmdl_dir)
+    assert diff_report["changes"] == []
+
+    re_emitted_bim = tmp_path / "re-emitted.bim"
+    bim_convert = run_program(command_line_path, "convert-bim", "--out", re_emitted_bim, tmdl_dir)
+    assert bim_convert.returncode == 0, bim_convert.stderr
+    assert read_program_json(command_line_path, "inspect", re_emitted_bim)["semantic_model"] == inspected["semantic_model"]
+    assert read_program_json(command_line_path, "diff", bim_path, re_emitted_bim)["changes"] == []
+
+    expected = normalize_tmsl(bim)
+    assert normalize_tmsl(json.loads(convert_to_bim(library, bim_path))) == expected
+    assert normalize_tmsl(json.loads(re_emitted_bim.read_text(encoding="utf-8"))) == expected
+
+    extracted = extract_expressions(library, bim_path)
+    extracted_kinds = {(entry["source_lang"], entry["kind"], entry["path"]) for entry in extracted}
+    assert ("dax", "calculationGroupSelection", "tables/Time Intelligence/calculationGroup/multipleOrEmptySelectionExpression") in extracted_kinds
+    assert ("dax", "calculationGroupSelection", "tables/Time Intelligence/calculationGroup/noSelectionExpression") in extracted_kinds
+    assert ("m_query", "refreshPolicy", "tables/Sales/refreshPolicy/sourceExpression") in extracted_kinds
+    assert ("m_query", "refreshPolicy", "tables/Sales/refreshPolicy/pollingExpression") in extracted_kinds
+    assert ("dax", "function", "functions/WeightedSales") in extracted_kinds
+
+    audit_report = audit_artifact(library, bim_path)
+    unused_columns = {
+        finding["object_name"] for finding in audit_report["findings"] if finding["rule_id"] == "unused-column"
+    }
+    assert "Sales[UnusedNotes]" in unused_columns
+    for used in (
+        "Sales[MultiSelectFlag]",
+        "Sales[NoSelectFlag]",
+        "Sales[FuncMetric]",
+        "Sales[ModifiedDate]",
+        "Metric Parameter[Metric Fields]",
+        "Metric Parameter[Metric Order]",
+    ):
+        assert used not in unused_columns

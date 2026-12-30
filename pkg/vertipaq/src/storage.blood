@@ -19,11 +19,20 @@ priv enum Bucket {
     UserHierarchy
 }
 
-/// What a file stores. The column is meaningful for the first three buckets only.
+/// What a file stores. The column is meaningful for the first three buckets only. The object is the
+/// ID of the partition, relationship or user hierarchy, or 0 when the file names none.
 @derive(Copy, Eq, Show)
 priv struct Owner {
     slot: ColumnSlot
     bucket: Bucket
+    object_id: i64 = 0
+}
+
+/// The bytes and segments that one file adds to a partition, relationship or user hierarchy.
+priv struct MeasuredPart {
+    owner: Owner
+    size: u64
+    segments: Option<SegmentSummary>
 }
 
 priv struct FileOwner {
@@ -63,13 +72,21 @@ priv fn measure_files(
     add_statistics(mut summary, indexed.index, bytes, database)?
     let ownership = read_ownership(indexed.index, bytes, database)?
     let column_segments: Vec<(ColumnSlot, SegmentSummary)> = []
+    let parts: Vec<MeasuredPart> = []
     for file in files {
         let .Some(owner) = find_owner(ownership, indexed.index, file.path) else { continue }
+        if owner.bucket is .Data && owner.object_id == 0 { owner.object_id = partition_id_of(file.path) }
 
-        if file.segments is .Some(segments) && owner.bucket is .Data { column_segments.push((owner.slot, segments)) }
-        if !has_extension(file.path, ".idfmeta") { add_bytes(mut summary, owner, file.size) }
+        if file.segments is .Some(segments) && owner.bucket is .Data { column_segments.push((owner.slot, segments.clone())) }
+        let size = if has_extension(file.path, ".idfmeta") { 0 } else { file.size }
+        add_bytes(mut summary, owner, size)
+        if owner.bucket is .Data || owner.object_id != 0 {
+            parts.push(MeasuredPart { owner, size, segments: file.segments.clone() })
+        }
     }
+    add_measured_parts(mut summary, move parts, bytes, database)?
     add_missing_counts(mut summary, column_segments)
+    fill_fallback_physical_encoding(mut summary)
     summary
 }
 
@@ -99,6 +116,86 @@ priv fn add_bytes(mut summary: bloodpbi.model.StorageSummary, owner: Owner, size
     }
 }
 
+/// Adds up the parts of each column partition, relationship and user hierarchy.
+priv fn add_measured_parts(
+    mut summary: bloodpbi.model.StorageSummary,
+    move parts: Vec<MeasuredPart>,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let partitions = read_optional(bytes, database, "Partition")?
+    let partition_index = index_rows(partitions)
+    let relationships = read_optional(bytes, database, "Relationship")?
+    let relationship_index = index_rows(relationships)
+    let hierarchies = read_optional(bytes, database, "Hierarchy")?
+    let hierarchy_index = index_rows(hierarchies)
+
+    parts.sort_by { left, right =>
+        left.owner.slot.table.cmp(right.owner.slot.table)
+            .then(left.owner.slot.column.cmp(right.owner.slot.column))
+            .then(left.owner.object_id.cmp(right.owner.object_id))
+    }
+    for position in 0..parts.len() {
+        let part = parts[position]
+        let slot = part.owner.slot
+        let is_new = position == 0 || parts[position - 1].owner != part.owner
+        match part.owner.bucket {
+            .Data => {
+                if is_new {
+                    let partition = object_name_of(partitions, partition_index, part.owner.object_id)
+                    summary.tables[slot.table].columns[slot.column].partitions.push(bloodpbi.model.PartitionFootprint { partition })
+                }
+                let last = summary.tables[slot.table].columns[slot.column].partitions.len() - 1
+                add_partition_part(mut summary.tables[slot.table].columns[slot.column].partitions[last], part)
+            }
+            .Relationship => {
+                let name = object_name_of(relationships, relationship_index, part.owner.object_id)
+                add_object_part(mut summary.tables[slot.table].relationships, name, part.size, is_new)
+            }
+            .UserHierarchy => {
+                let name = object_name_of(hierarchies, hierarchy_index, part.owner.object_id)
+                add_object_part(mut summary.tables[slot.table].user_hierarchies, name, part.size, is_new)
+            }
+            .Dictionary | .Hierarchy => {}
+        }
+    }
+}
+
+priv fn add_partition_part(mut footprint: bloodpbi.model.PartitionFootprint, part: MeasuredPart) {
+    footprint.data_bytes = footprint.data_bytes.saturating_add(part.size)
+    let .Some(segments) = part.segments else { return }
+    footprint.row_count = footprint.row_count.saturating_add(segments.row_count)
+    footprint.segment_count = footprint.segment_count.saturating_add(segments.segment_count)
+    footprint.max_bit_width = std.num.max(footprint.max_bit_width, segments.max_bit_width)
+    footprint.packed_row_count = footprint.packed_row_count.saturating_add(segments.packed_row_count)
+    footprint.rle_row_count = footprint.rle_row_count.saturating_add(segments.rle_row_count)
+}
+
+priv fn add_object_part(
+    mut objects: Vec<bloodpbi.model.ObjectFootprint>,
+    move name: str,
+    size: u64,
+    is_new: bool,
+) {
+    if is_new { objects.push(bloodpbi.model.ObjectFootprint { name }) }
+    let last = objects.len() - 1
+    objects[last].used_bytes = objects[last].used_bytes.saturating_add(size)
+}
+
+/// The name of the object with this ID, or an empty string when the table has no such row.
+priv fn object_name_of(table: TableRows, index: IdIndex<u64>, id: i64) -> str {
+    let .Some(position) = find_id(index, id) else { return "" }
+    text_of(table, table.rows[position], "Name")
+}
+
+/// The partition ID in a folder name such as 80.prt, or 0 for a file outside a partition folder.
+priv fn partition_id_of(path: str) -> i64 {
+    for segment in file_key(path).split("/") {
+        if segment.ends_with(".prt") { return std.num.parse_i64(segment.replace(".prt", "")) ?? 0 }
+    }
+    0
+}
+
 /// Fills the row counts, distinct counts and encoding hints that the metadata records.
 priv fn add_statistics(
     mut summary: bloodpbi.model.StorageSummary,
@@ -115,8 +212,30 @@ priv fn add_statistics(
 
     let partitions = read_optional(bytes, database, "Partition")?
     let partition_index = index_rows(partitions)
+    let partition_counts: Vec<u64> = Vec.filled(summary.tables.len(), 0)
+    for row in partitions.rows {
+        let .Some(owner) = find_id(index.tables, id_of(partitions, row, "TableID")) else { continue }
+        partition_counts[owner] = partition_counts[owner].saturating_add(1)
+    }
+
     let storages = read_optional(bytes, database, "PartitionStorage")?
     let storage_index = index_rows(storages)
+    let storage_partition_counts: Vec<u64> = Vec.filled(summary.tables.len(), 0)
+    for row in storages.rows {
+        let partition_id = id_of(storages, row, "PartitionID")
+        let .Some(partition) = find_id(partition_index, partition_id) else { continue }
+        let table_id = id_of(partitions, partitions.rows[partition], "TableID")
+        let .Some(owner) = find_id(index.tables, table_id) else { continue }
+        storage_partition_counts[owner] = storage_partition_counts[owner].saturating_add(1)
+    }
+    for owner in 0..summary.tables.len() {
+        summary.tables[owner].partition_count = if storage_partition_counts[owner] > 0 {
+            storage_partition_counts[owner]
+        } else {
+            partition_counts[owner]
+        }
+    }
+
     let maps = read_optional(bytes, database, "SegmentMapStorage")?
     for row in maps.rows {
         let .Some(storage) = find_id(storage_index, id_of(maps, row, "PartitionStorageID")) else { continue }
@@ -130,14 +249,91 @@ priv fn add_statistics(
 
     let statistics = read_optional(bytes, database, "ColumnStorage")?
     let largest: Vec<u64> = Vec.filled(summary.tables.len(), 0)
+    let column_storage_slots: Vec<IdItem<ColumnSlot>> = []
+    let dictionary_storage_slots: Vec<IdItem<ColumnSlot>> = []
     for row in statistics.rows {
         let .Some(slot) = find_id(index.columns, id_of(statistics, row, "ColumnID")) else { continue }
         let distinct_count = count_of(statistics, row, "Statistics_DistinctStates")
         summary.tables[slot.table].columns[slot.column].distinct_count = distinct_count
         largest[slot.table] = std.num.max(largest[slot.table], count_of(statistics, row, "Statistics_RowCount"))
+        let storage_id = id_of(statistics, row, "ID")
+        if storage_id != 0 { column_storage_slots.push(IdItem { id: storage_id, value: slot }) }
+        let dictionary_id = id_of(statistics, row, "DictionaryStorageID")
+        if dictionary_id != 0 { dictionary_storage_slots.push(IdItem { id: dictionary_id, value: slot }) }
     }
     for owner in 0..summary.tables.len() {
         if summary.tables[owner].row_count == 0 { summary.tables[owner].row_count = largest[owner] }
+    }
+
+    add_physical_encodings(
+        mut summary,
+        index_ids(move column_storage_slots),
+        index_ids(move dictionary_storage_slots),
+        bytes,
+        database,
+    )?
+}
+
+/// Derives physical_encoding ("HASH" or "VALUE") for columns backed by DictionaryStorage rows.
+priv fn add_physical_encodings(
+    mut summary: bloodpbi.model.StorageSummary,
+    by_column_storage: IdIndex<ColumnSlot>,
+    by_dictionary_id: IdIndex<ColumnSlot>,
+    bytes: [u8],
+    database: Database,
+) fails { Error } {
+    let dictionaries = read_optional(bytes, database, "DictionaryStorage")?
+    let id_col = dictionaries.find_column("ID")
+    let column_storage_col = dictionaries.find_column("ColumnStorageID")
+    let type_col = dictionaries.find_column("Type")
+    let file_col = dictionaries.find_column("StorageFileID")
+    let magnitude_col = dictionaries.find_column("Magnitude")
+    for row in dictionaries.rows {
+        let slot = find_id(by_column_storage, id_at(row, column_storage_col))
+        let resolved = if slot.is_some() { slot } else { find_id(by_dictionary_id, id_at(row, id_col)) }
+        let .Some(target) = resolved else { continue }
+
+        let encoding = physical_encoding_of(
+            integer_at(row, type_col),
+            id_at(row, file_col),
+            real_at(row, magnitude_col),
+        )
+        if !encoding.is_empty() {
+            summary.tables[target.table].columns[target.column].physical_encoding = encoding
+        }
+    }
+}
+
+/// The encoding a DictionaryStorage row stands for. In the sample models type 1 owns a dictionary
+/// file and type 2 stores a base and a magnitude instead.
+priv fn physical_encoding_of(type_code: Option<i64>, storage_file_id: i64, magnitude: f64) -> str {
+    match type_code {
+        .Some(1) => "HASH",
+        .Some(2) => "VALUE",
+        _ => {
+            if storage_file_id != 0 {
+                "HASH"
+            } else if magnitude != 0.0 {
+                "VALUE"
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+/// Fills an empty physical_encoding from the files of the column.
+priv fn fill_fallback_physical_encoding(mut summary: bloodpbi.model.StorageSummary) {
+    for table_index in 0..summary.tables.len() {
+        for column_index in 0..summary.tables[table_index].columns.len() {
+            let column = summary.tables[table_index].columns[column_index]
+            if !column.physical_encoding.is_empty() { continue }
+            if column.dictionary_bytes > 0 {
+                summary.tables[table_index].columns[column_index].physical_encoding = "HASH"
+            } else if column.data_bytes > 0 || column.segment_count > 0 {
+                summary.tables[table_index].columns[column_index].physical_encoding = "VALUE"
+            }
+        }
     }
 }
 
@@ -151,8 +347,8 @@ priv fn encoding_hint_name(code: Option<i64>) -> str {
     }
 }
 
-/// Fills the counts the metadata does not record from segment headers. A column has at least as
-/// many distinct values as its richest segment.
+/// Aggregates .idfmeta segment metrics into each column and fills row and distinct counts that
+/// the metadata does not record.
 priv fn add_missing_counts(mut summary: bloodpbi.model.StorageSummary, move segments: Vec<(ColumnSlot, SegmentSummary)>) {
     segments.sort_by { left, right => left.0.table.cmp(right.0.table).then(left.0.column.cmp(right.0.column)) }
     let has_row_count = [table.row_count > 0 for table in summary.tables]
@@ -165,6 +361,19 @@ priv fn add_missing_counts(mut summary: bloodpbi.model.StorageSummary, move segm
             has_distinct_count = summary.tables[slot.table].columns[slot.column].distinct_count > 0
             row_count = 0
         }
+
+        let current_partitions = summary.tables[slot.table].columns[slot.column].partition_count
+        let current_segments = summary.tables[slot.table].columns[slot.column].segment_count
+        let current_max_bit_width = summary.tables[slot.table].columns[slot.column].max_bit_width
+        let current_packed = summary.tables[slot.table].columns[slot.column].packed_row_count
+        let current_rle = summary.tables[slot.table].columns[slot.column].rle_row_count
+        let current_has_nulls = summary.tables[slot.table].columns[slot.column].has_nulls
+        summary.tables[slot.table].columns[slot.column].partition_count = current_partitions.saturating_add(1)
+        summary.tables[slot.table].columns[slot.column].segment_count = current_segments.saturating_add(segment.segment_count)
+        summary.tables[slot.table].columns[slot.column].max_bit_width = std.num.max(current_max_bit_width, segment.max_bit_width)
+        summary.tables[slot.table].columns[slot.column].packed_row_count = current_packed.saturating_add(segment.packed_row_count)
+        summary.tables[slot.table].columns[slot.column].rle_row_count = current_rle.saturating_add(segment.rle_row_count)
+        summary.tables[slot.table].columns[slot.column].has_nulls = current_has_nulls || segment.has_nulls
 
         row_count = row_count.saturating_add(segment.row_count)
         if !has_row_count[slot.table] {
@@ -227,7 +436,8 @@ priv fn read_hierarchy_owners(index: ModelIndex, bytes: [u8], database: Database
     let owners: Vec<IdItem<Owner>> = []
     for row in table.rows {
         let .Some(owner) = find_id(index.tables, id_of(table, row, "TableID")) else { continue }
-        add_item(mut owners, id_of(table, row, "ID"), Owner { slot: ColumnSlot { table: owner, column: 0 }, bucket: .UserHierarchy })
+        let object_id = id_of(table, row, "ID")
+        add_item(mut owners, object_id, Owner { slot: ColumnSlot { table: owner, column: 0 }, bucket: .UserHierarchy, object_id })
     }
     index_ids(move owners)
 }
@@ -242,7 +452,8 @@ priv fn read_relationship_owners(
     let owners: Vec<IdItem<Owner>> = []
     for row in table.rows {
         let .Some(owner) = find_id(index.tables, id_at(row, find_renamed_column(table, "FromTableID", "FromEndTableID"))) else { continue }
-        add_item(mut owners, id_of(table, row, "ID"), Owner { slot: ColumnSlot { table: owner, column: 0 }, bucket: .Relationship })
+        let object_id = id_of(table, row, "ID")
+        add_item(mut owners, object_id, Owner { slot: ColumnSlot { table: owner, column: 0 }, bucket: .Relationship, object_id })
     }
     index_ids(move owners)
 }
@@ -273,10 +484,16 @@ priv fn add_column_files(
     }
 
     let storage_owners = index_ids(move owners)
+    let table_partitions = read_optional(bytes, database, "PartitionStorage")?
+    let table_partition_index = index_rows(table_partitions)
     let partitions = read_optional(bytes, database, "ColumnPartitionStorage")?
     let partition_owners: Vec<IdItem<Owner>> = []
     for row in partitions.rows {
         let .Some(owner) = find_id(storage_owners, id_of(partitions, row, "ColumnStorageID")) else { continue }
+        if owner.bucket is .Data
+            && find_id(table_partition_index, id_of(partitions, row, "PartitionStorageID")) is .Some(position) {
+            owner.object_id = id_of(table_partitions, table_partitions.rows[position], "PartitionID")
+        }
         add_item(mut files, id_of(partitions, row, "StorageFileID"), owner)
         add_item(mut partition_owners, id_of(partitions, row, "ID"), owner)
     }
@@ -292,7 +509,7 @@ priv fn add_column_files(
     for row in dictionaries.rows {
         let .Some(owner) = find_id(storage_owners, id_of(dictionaries, row, "ColumnStorageID")) else { continue }
         let bucket: Bucket = if owner.bucket is .Data { .Dictionary } else { owner.bucket }
-        add_item(mut files, id_of(dictionaries, row, "StorageFileID"), Owner { slot: owner.slot, bucket })
+        add_item(mut files, id_of(dictionaries, row, "StorageFileID"), Owner { slot: owner.slot, bucket, object_id: owner.object_id })
     }
 }
 

@@ -346,7 +346,7 @@ priv fn storage_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
                 row_count: table.row_count
                 relationship_bytes: table.relationship_bytes
                 user_hierarchy_bytes: table.user_hierarchy_bytes
-                column: bloodpbi.model.ColumnFootprint { column: "" }
+                column: bloodpbi.model.ColumnFootprint { column: "", partition_count: table.partition_count }
             })
             for column in table.columns {
                 rows.push(StorageRow { table: table.table.clone(), row_count: table.row_count, column: column.clone() })
@@ -371,6 +371,13 @@ priv fn storage_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
             count_column("total_bytes", rows, { row =>
                 row.column.total_bytes().saturating_add(row.relationship_bytes).saturating_add(row.user_hierarchy_bytes)
             }),
+            text_column("physical_encoding", rows, { row => row.column.physical_encoding.clone() }),
+            count_column("segment_count", rows, { row => row.column.segment_count }),
+            count_column("partition_count", rows, { row => row.column.partition_count }),
+            count_column("max_bit_width", rows, { row => row.column.max_bit_width }),
+            count_column("packed_row_count", rows, { row => row.column.packed_row_count }),
+            count_column("rle_row_count", rows, { row => row.column.rle_row_count }),
+            flag_column("has_nulls", rows, { row => row.column.has_nulls }),
         ]
     }
 }

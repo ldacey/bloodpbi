@@ -2,12 +2,16 @@
 namespace bloodpbi.tmsl
 
 /// Properties that mark a document root as a model without a database around it.
-priv const MODEL_KEYS: [str; 7] = [
+priv const MODEL_KEYS: [str; 11] = [
     "tables",
     "relationships",
     "roles",
     "expressions",
     "dataSources",
+    "perspectives",
+    "cultures",
+    "functions",
+    "queryGroups",
     "culture",
     "defaultMode",
 ]
@@ -49,11 +53,18 @@ priv fn read_model(node: std.json.DocNode, path: str) -> bloodpbi.model.Semantic
         description: text_of(node, "description", path)?
         culture: text_of(node, "culture", path)?
         compatibility_level: u64_or(node, "compatibilityLevel", 0, path)?
+        default_data_source_version: text_of(node, "defaultPowerBIDataSourceVersion", path)?
         default_mode: known(bloodpbi.model.StorageMode.from_name(mode), mode, .Import, "defaultMode", path)?
         tables: read_list(node, "tables", path, read_table)?
         relationships: read_list(node, "relationships", path, read_relationship)?
         roles: read_list(node, "roles", path, read_role)?
         expressions: read_list(node, "expressions", path, read_shared_expression)?
+        data_sources: read_list(node, "dataSources", path, read_data_source)?
+        perspectives: read_list(node, "perspectives", path, read_perspective)?
+        cultures: read_list(node, "cultures", path, read_culture)?
+        functions: read_list(node, "functions", path, read_dax_function)?
+        query_groups: read_list(node, "queryGroups", path, read_query_group)?
+        annotations: read_annotations(node, path)?
     }
 }
 
@@ -69,12 +80,61 @@ priv fn read_table(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.m
         lineage_tag: text_of(node, "lineageTag", path)?
         is_hidden: bool_or(node, "isHidden", false, path)?
         is_private: bool_or(node, "isPrivate", false, path)?
+        annotations: read_annotations(node, path)?
     }
     if object_of(node, "calculationGroup", path)? is .Some(group) {
         let group_path = join_path(path, "calculationGroup")
         table.calculation_items = read_list(group, "calculationItems", group_path, read_calculation_item)?
+        table.calculation_group = .Some(read_calculation_group(group, group_path)?)
+    }
+    if object_of(node, "refreshPolicy", path)? is .Some(policy) {
+        table.refresh_policy = .Some(read_refresh_policy(policy, join_path(path, "refreshPolicy"))?)
     }
     table
+}
+
+priv fn read_calculation_group(
+    node: std.json.DocNode,
+    path: str,
+) -> bloodpbi.model.CalculationGroup fails { Error } {
+    let group = bloodpbi.model.CalculationGroup {
+        precedence: i64_or(node, "precedence", 0, path)?
+        description: text_of(node, "description", path)?
+    }
+    if object_of(node, "multipleOrEmptySelectionExpression", path)? is .Some(selection) {
+        let selection_path = join_path(path, "multipleOrEmptySelectionExpression")
+        group.multiple_or_empty_selection_expression = text_of(selection, "expression", selection_path)?
+        group.multiple_or_empty_selection_format_string_expression =
+            read_selection_format_expression(selection, selection_path)?
+        group.multiple_or_empty_selection_description = text_of(selection, "description", selection_path)?
+    }
+    if object_of(node, "noSelectionExpression", path)? is .Some(selection) {
+        let selection_path = join_path(path, "noSelectionExpression")
+        group.no_selection_expression = text_of(selection, "expression", selection_path)?
+        group.no_selection_format_string_expression = read_selection_format_expression(selection, selection_path)?
+        group.no_selection_description = text_of(selection, "description", selection_path)?
+    }
+    group
+}
+
+priv fn read_selection_format_expression(node: std.json.DocNode, path: str) -> str fails { Error } {
+    let from_definition = read_format_expression(node, path)?
+    if !from_definition.is_empty() { return from_definition }
+    text_of(node, "formatStringExpression", path)?
+}
+
+priv fn read_refresh_policy(node: std.json.DocNode, path: str) -> bloodpbi.model.RefreshPolicy fails { Error } {
+    let policy_type = text_of(node, "policyType", path)?
+    bloodpbi.model.RefreshPolicy {
+        policy_type: if policy_type.is_empty() { "basic" } else { policy_type }
+        rolling_window_granularity: text_of(node, "rollingWindowGranularity", path)?
+        rolling_window_periods: i64_or(node, "rollingWindowPeriods", 0, path)?
+        incremental_granularity: text_of(node, "incrementalGranularity", path)?
+        incremental_periods: i64_or(node, "incrementalPeriods", 0, path)?
+        incremental_periods_offset: i64_or(node, "incrementalPeriodsOffset", 0, path)?
+        polling_expression: text_of(node, "pollingExpression", path)?
+        source_expression: text_of(node, "sourceExpression", path)?
+    }
 }
 
 priv fn read_column(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Column fails { Error } {
@@ -82,6 +142,12 @@ priv fn read_column(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.
     let kind = text_of(node, "type", path)?
     let default_kind: bloodpbi.model.ColumnKind = if expression.is_empty() { .Data } else { .Calculated }
     let data_type = text_of(node, "dataType", path)?
+    let group_by_columns: Vec<str> = if object_of(node, "relatedColumnDetails", path)? is .Some(details) {
+        let details_path = join_path(path, "relatedColumnDetails")
+        read_list(details, "groupByColumns", details_path, read_group_by_column)?
+    } else {
+        []
+    }
     bloodpbi.model.Column {
         name: required_text(node, "name", path)?
         kind: known(bloodpbi.model.ColumnKind.from_name(kind), kind, default_kind, "type", path)?
@@ -98,7 +164,36 @@ priv fn read_column(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.
         is_hidden: bool_or(node, "isHidden", false, path)?
         is_key: bool_or(node, "isKey", false, path)?
         is_nullable: bool_or(node, "isNullable", true, path)?
+        group_by_columns
+        extended_properties: read_list(node, "extendedProperties", path, read_extended_property)?
+        annotations: read_annotations(node, path)?
     }
+}
+
+priv fn read_group_by_column(node: std.json.DocNode, path: str, _index: u64) -> str fails { Error } {
+    required_text(node, "groupingColumn", path)?
+}
+
+priv fn read_extended_property(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.ExtendedProperty fails { Error } {
+    let kind = text_of(node, "type", path)?
+    let resolved_kind = if kind.is_empty() { "json" } else { kind }
+    let value = read_extended_property_value(node, resolved_kind, path)?
+    bloodpbi.model.ExtendedProperty {
+        kind: resolved_kind
+        name: required_text(node, "name", path)?
+        value
+    }
+}
+
+priv fn read_extended_property_value(node: std.json.DocNode, kind: str, path: str) -> str fails { Error } {
+    let .Some(value_node) = property(node, "value") else { return "" }
+    if value_node.as_str() is .Some(text) { return text }
+    if kind == "string" && value_node.is_array() { return text_of(node, "value", path)? }
+    value_node.encode()
 }
 
 priv fn read_measure(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Measure fails { Error } {
@@ -113,6 +208,7 @@ priv fn read_measure(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi
         data_type: known(bloodpbi.model.DataType.from_name(data_type), data_type, .Unknown, "dataType", path)?
         lineage_tag: text_of(node, "lineageTag", path)?
         is_hidden: bool_or(node, "isHidden", false, path)?
+        annotations: read_annotations(node, path)?
     }
 }
 
@@ -122,6 +218,8 @@ priv fn read_partition(node: std.json.DocNode, path: str, _index: u64) -> bloodp
         name: required_text(node, "name", path)?
         kind: .None
         mode: known(bloodpbi.model.StorageMode.from_name(mode), mode, .Default, "mode", path)?
+        query_group: text_of(node, "queryGroup", path)?
+        annotations: read_annotations(node, path)?
     }
     let .Some(source) = object_of(node, "source", path)? else { return partition }
 
@@ -140,6 +238,9 @@ priv fn read_partition(node: std.json.DocNode, path: str, _index: u64) -> bloodp
     partition.data_source = text_of(source, "dataSource", source_path)?
     partition.schema_name = text_of(source, "schemaName", source_path)?
     partition.expression_source = text_of(source, "expressionSource", source_path)?
+    partition.policy_start = text_of(source, "start", source_path)?
+    partition.policy_end = text_of(source, "end", source_path)?
+    partition.policy_granularity = text_of(source, "granularity", source_path)?
     partition
 }
 
@@ -153,6 +254,7 @@ priv fn read_hierarchy(node: std.json.DocNode, path: str, _index: u64) -> bloodp
         display_folder: text_of(node, "displayFolder", path)?
         lineage_tag: text_of(node, "lineageTag", path)?
         is_hidden: bool_or(node, "isHidden", false, path)?
+        annotations: read_annotations(node, path)?
     }
 }
 
@@ -175,6 +277,7 @@ priv fn read_calculation_item(
         format_string_expression: read_format_expression(node, path)?
         description: text_of(node, "description", path)?
         ordinal: i64_or(node, "ordinal", 0, path)?
+        annotations: read_annotations(node, path)?
     }
 }
 
@@ -220,13 +323,13 @@ priv fn read_relationship(
         )?
         is_active: bool_or(node, "isActive", true, path)?
         relies_on_referential_integrity: bool_or(node, "relyOnReferentialIntegrity", false, path)?
+        annotations: read_annotations(node, path)?
     }
 }
 
 /// One tablePermissions object with its nested columnPermissions.
-priv struct ParsedTablePermission {
-    table: str
-    filter_expression: str
+priv struct RoleTableEntry {
+    permission: bloodpbi.model.TablePermission
     column_permissions: Vec<bloodpbi.model.ColumnPermission>
 }
 
@@ -234,14 +337,11 @@ priv fn read_role(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.mo
     let parsed = read_list(node, "tablePermissions", path, read_table_permission)?
     let table_permissions: Vec<bloodpbi.model.TablePermission> = []
     let column_permissions: Vec<bloodpbi.model.ColumnPermission> = []
-    for permission in parsed {
-        if !permission.filter_expression.is_empty() || permission.column_permissions.is_empty() {
-            table_permissions.push(bloodpbi.model.TablePermission {
-                table: permission.table.clone()
-                filter_expression: permission.filter_expression.clone()
-            })
+    for entry in parsed {
+        if has_own_permission(entry.permission) || entry.column_permissions.is_empty() {
+            table_permissions.push(entry.permission.clone())
         }
-        for column_permission in permission.column_permissions {
+        for column_permission in entry.column_permissions {
             column_permissions.push(column_permission.clone())
         }
     }
@@ -252,16 +352,23 @@ priv fn read_role(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.mo
         table_permissions
         column_permissions
         members: read_list(node, "members", path, read_member)?
+        annotations: read_annotations(node, path)?
     }
+}
+
+/// Whether a table permission sets more than the permissions of its columns.
+priv fn has_own_permission(permission: bloodpbi.model.TablePermission) -> bool {
+    !permission.filter_expression.is_empty() || !permission.metadata_permission.is_empty()
 }
 
 priv fn read_table_permission(
     node: std.json.DocNode,
     path: str,
     _index: u64,
-) -> ParsedTablePermission fails { Error } {
+) -> RoleTableEntry fails { Error } {
     let table = required_text(node, "name", path)?
     let filter_expression = text_of(node, "filterExpression", path)?
+    let metadata_permission = text_of(node, "metadataPermission", path)?
     let column_permissions = read_list(node, "columnPermissions", path, { col_node, col_path, _col_index =>
         bloodpbi.model.ColumnPermission {
             table: table.clone()
@@ -269,12 +376,20 @@ priv fn read_table_permission(
             metadata_permission: text_of(col_node, "metadataPermission", col_path)?
         }
     })?
-    ParsedTablePermission { table, filter_expression, column_permissions }
+    RoleTableEntry {
+        permission: bloodpbi.model.TablePermission { table, filter_expression, metadata_permission }
+        column_permissions
+    }
 }
 
-priv fn read_member(node: std.json.DocNode, path: str, _index: u64) -> str fails { Error } {
+priv fn read_member(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.RoleMember fails { Error } {
     let name = text_of(node, "memberName", path)?
-    if name.is_empty() { required_text(node, "memberId", path)? } else { name }
+    bloodpbi.model.RoleMember {
+        member_id: if name.is_empty() { required_text(node, "memberId", path)? } else { text_of(node, "memberId", path)? }
+        name
+        identity_provider: text_of(node, "identityProvider", path)?
+        member_type: text_of(node, "memberType", path)?
+    }
 }
 
 priv fn read_shared_expression(
@@ -284,9 +399,243 @@ priv fn read_shared_expression(
 ) -> bloodpbi.model.SharedExpression fails { Error } {
     bloodpbi.model.SharedExpression {
         name: required_text(node, "name", path)?
+        kind: text_of(node, "kind", path)?
         expression: text_of(node, "expression", path)?
         description: text_of(node, "description", path)?
         query_group: text_of(node, "queryGroup", path)?
         lineage_tag: text_of(node, "lineageTag", path)?
+        annotations: read_annotations(node, path)?
+    }
+}
+
+priv fn read_query_group(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.QueryGroup fails { Error } {
+    bloodpbi.model.QueryGroup {
+        folder: required_text(node, "folder", path)?
+        description: text_of(node, "description", path)?
+        annotations: read_annotations(node, path)?
+    }
+}
+
+priv fn read_annotations(node: std.json.DocNode, path: str) -> Vec<bloodpbi.model.Annotation> fails { Error } {
+    read_list(node, "annotations", path, read_annotation)?
+}
+
+priv fn read_annotation(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Annotation fails { Error } {
+    bloodpbi.model.Annotation {
+        name: required_text(node, "name", path)?
+        value: text_of(node, "value", path)?
+    }
+}
+
+priv fn json_or_text(node: std.json.DocNode, key: str) -> str {
+    let .Some(value_node) = property(node, key) else { return "" }
+    if value_node.as_str() is .Some(text) { return text }
+    value_node.encode()
+}
+
+priv fn read_data_source(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.DataSource fails { Error } {
+    let protocol = text_of(node, "protocol", path)?
+    let address_json = json_or_text(node, "address")
+    let has_connection_details = false
+    if object_of(node, "connectionDetails", path)? is .Some(details) {
+        has_connection_details = true
+        let details_path = join_path(path, "connectionDetails")
+        let detail_protocol = text_of(details, "protocol", details_path)?
+        if !detail_protocol.is_empty() { protocol = detail_protocol }
+        let detail_address = json_or_text(details, "address")
+        if !detail_address.is_empty() { address_json = detail_address }
+    }
+    let raw_kind = text_of(node, "type", path)?
+    let kind = if !raw_kind.is_empty() {
+        raw_kind
+    } else if has_connection_details || !protocol.is_empty() {
+        "structured"
+    } else {
+        "provider"
+    }
+    bloodpbi.model.DataSource {
+        name: required_text(node, "name", path)?
+        kind
+        description: text_of(node, "description", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+        connection_string: text_of(node, "connectionString", path)?
+        provider: text_of(node, "provider", path)?
+        impersonation_mode: text_of(node, "impersonationMode", path)?
+        protocol
+        address_json
+        credential_json: json_or_text(node, "credential")
+        options_json: json_or_text(node, "options")
+        context_expression: text_of(node, "contextExpression", path)?
+        annotations: read_annotations(node, path)?
+    }
+}
+
+priv fn read_perspective(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Perspective fails { Error } {
+    bloodpbi.model.Perspective {
+        name: required_text(node, "name", path)?
+        description: text_of(node, "description", path)?
+        tables: read_list(node, "tables", path, read_perspective_table)?
+        annotations: read_annotations(node, path)?
+    }
+}
+
+priv fn read_perspective_table(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.PerspectiveTable fails { Error } {
+    bloodpbi.model.PerspectiveTable {
+        table: required_text(node, "name", path)?
+        include_all: bool_or(node, "includeAll", false, path)?
+        columns: read_list(node, "columns", path, read_named_member)?
+        measures: read_list(node, "measures", path, read_named_member)?
+        hierarchies: read_list(node, "hierarchies", path, read_named_member)?
+        annotations: read_annotations(node, path)?
+    }
+}
+
+priv fn read_named_member(node: std.json.DocNode, path: str, _index: u64) -> str fails { Error } {
+    required_text(node, "name", path)?
+}
+
+priv fn read_linguistic_metadata(node: std.json.DocNode, path: str) -> str fails { Error } {
+    let .Some(value_node) = property(node, "linguisticMetadata") else { return "" }
+    if value_node.as_str() is .Some(text) { return text }
+    if !value_node.is_object() { fail property_error(.WrongType, "linguisticMetadata", path) }
+    if value_node.get("content") is .Some(_) { json_or_text(value_node, "content") } else { value_node.encode() }
+}
+
+priv fn read_culture(node: std.json.DocNode, path: str, _index: u64) -> bloodpbi.model.Culture fails { Error } {
+    let translations: Vec<bloodpbi.model.ObjectTranslation> = []
+    if object_of(node, "translations", path)? is .Some(wrapper) {
+        let wrapper_path = join_path(path, "translations")
+        if object_of(wrapper, "model", wrapper_path)? is .Some(model_node) {
+            read_model_translations(model_node, join_path(wrapper_path, "model"), mut translations)?
+        }
+    }
+    bloodpbi.model.Culture {
+        name: required_text(node, "name", path)?
+        linguistic_metadata: read_linguistic_metadata(node, path)?
+        translations
+        annotations: read_annotations(node, path)?
+    }
+}
+
+/// Identifies the target object for one group of TMSL culture translations.
+priv struct TranslationTarget {
+    object_kind: str
+    table: str = ""
+    name: str = ""
+    parent: str = ""
+}
+
+priv fn push_translated_properties(
+    node: std.json.DocNode,
+    path: str,
+    target: TranslationTarget,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    let pairs: [(str, str); 3] = [
+        ("translatedCaption", "caption"),
+        ("translatedDescription", "description"),
+        ("translatedDisplayFolder", "displayFolder"),
+    ]
+    for pair in pairs {
+        let value = text_of(node, pair.0, path)?
+        if !value.is_empty() {
+            translations.push(bloodpbi.model.ObjectTranslation {
+                object_kind: target.object_kind.clone()
+                table: target.table.clone()
+                name: target.name.clone()
+                parent: target.parent.clone()
+                property: pair.1.clone()
+                value
+            })
+        }
+    }
+}
+
+priv fn read_model_translations(
+    node: std.json.DocNode,
+    path: str,
+    mut translations: Vec<bloodpbi.model.ObjectTranslation>,
+) fails { Error } {
+    push_translated_properties(node, path, TranslationTarget { object_kind: "model" }, mut translations)?
+    let _ = read_list(node, "tables", path, { table_node, table_path, _index =>
+        let table_name = required_text(table_node, "name", table_path)?
+        push_translated_properties(
+            table_node,
+            table_path,
+            TranslationTarget { object_kind: "table", table: table_name.clone() },
+            mut translations,
+        )?
+        let _ = read_list(table_node, "columns", table_path, { col_node, col_path, _ci =>
+            let col_name = required_text(col_node, "name", col_path)?
+            push_translated_properties(
+                col_node,
+                col_path,
+                TranslationTarget { object_kind: "column", table: table_name.clone(), name: col_name },
+                mut translations,
+            )?
+        })?
+        let _ = read_list(table_node, "measures", table_path, { measure_node, measure_path, _mi =>
+            let measure_name = required_text(measure_node, "name", measure_path)?
+            push_translated_properties(
+                measure_node,
+                measure_path,
+                TranslationTarget { object_kind: "measure", table: table_name.clone(), name: measure_name },
+                mut translations,
+            )?
+        })?
+        let _ = read_list(table_node, "hierarchies", table_path, { hier_node, hier_path, _hi =>
+            let hier_name = required_text(hier_node, "name", hier_path)?
+            push_translated_properties(
+                hier_node,
+                hier_path,
+                TranslationTarget { object_kind: "hierarchy", table: table_name.clone(), name: hier_name.clone() },
+                mut translations,
+            )?
+            let _ = read_list(hier_node, "levels", hier_path, { level_node, level_path, _li =>
+                let level_name = required_text(level_node, "name", level_path)?
+                push_translated_properties(
+                    level_node,
+                    level_path,
+                    TranslationTarget {
+                        object_kind: "level"
+                        table: table_name.clone()
+                        name: level_name
+                        parent: hier_name.clone()
+                    },
+                    mut translations,
+                )?
+            })?
+        })?
+    })?
+    let _ = read_list(node, "perspectives", path, { persp_node, persp_path, _pi =>
+        let persp_name = required_text(persp_node, "name", persp_path)?
+        push_translated_properties(
+            persp_node,
+            persp_path,
+            TranslationTarget { object_kind: "perspective", name: persp_name },
+            mut translations,
+        )?
+    })?
+}
+
+priv fn read_dax_function(
+    node: std.json.DocNode,
+    path: str,
+    _index: u64,
+) -> bloodpbi.model.DaxFunction fails { Error } {
+    bloodpbi.model.DaxFunction {
+        name: required_text(node, "name", path)?
+        expression: text_of(node, "expression", path)?
+        description: text_of(node, "description", path)?
+        lineage_tag: text_of(node, "lineageTag", path)?
+        annotations: read_annotations(node, path)?
     }
 }

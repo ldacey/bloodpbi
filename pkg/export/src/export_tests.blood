@@ -174,10 +174,285 @@ test "catalog tables hold one row for each object" {
 test "stored bytes add up to the size of the model" {
     let artifact = full_artifact()
     let table = build_catalog_table(artifact, bloodpbi.audit.run(artifact), "storage_footprints")?
-    let total = table.columns[table.columns.len() - 1]
-    assert total.name == "total_bytes"
-    assert total.values == .Integer([12, 120, 430])
+    assert table.columns.len() == 19
+    assert table.columns[11].name == "total_bytes"
+    assert table.columns[11].values == .Integer([12, 120, 430])
+    assert table.columns[12].name == "physical_encoding"
+    assert table.columns[13].name == "segment_count"
+    assert table.columns[14].name == "partition_count"
+    assert table.columns[15].name == "max_bit_width"
+    assert table.columns[16].name == "packed_row_count"
+    assert table.columns[17].name == "rle_row_count"
+    assert table.columns[18].name == "has_nulls"
     assert full_storage().total_bytes() == 562
+}
+
+test "storage_footprints emits physical encoding and segment metrics with table partition count" {
+    let artifact = full_artifact()
+    let storage = full_storage()
+    storage.tables[0].partition_count = 3
+    storage.tables[0].columns[0].physical_encoding = "HASH"
+    storage.tables[0].columns[0].segment_count = 5
+    storage.tables[0].columns[0].partition_count = 3
+    storage.tables[0].columns[0].max_bit_width = 12
+    storage.tables[0].columns[0].packed_row_count = 400
+    storage.tables[0].columns[0].rle_row_count = 600
+    storage.tables[0].columns[0].has_nulls = true
+    storage.tables[0].columns[1].physical_encoding = "VALUE"
+    storage.tables[0].columns[1].segment_count = 2
+    storage.tables[0].columns[1].partition_count = 2
+    storage.tables[0].columns[1].max_bit_width = 16
+    storage.tables[0].columns[1].packed_row_count = 100
+    storage.tables[0].columns[1].rle_row_count = 900
+    artifact.storage = .Some(storage)
+
+    let table = build_catalog_table(artifact, bloodpbi.audit.run(artifact), "storage_footprints")?
+    assert table.columns[12].values == .Text(["", "HASH", "VALUE"])
+    assert table.columns[13].values == .Integer([0, 5, 2])
+    assert table.columns[14].values == .Integer([3, 3, 2])
+    assert table.columns[15].values == .Integer([0, 12, 16])
+    assert table.columns[16].values == .Integer([0, 400, 100])
+    assert table.columns[17].values == .Integer([0, 600, 900])
+    assert table.columns[18].values == .Flag([false, true, false])
+    check_round_trip(artifact, "storage_footprints") catch { _ => assert false }
+}
+
+test "to_vpax_bytes builds a standard .vpax archive that round-trips through bloodpbi.frontend" {
+    let artifact = full_artifact()
+    if artifact.semantic_model is .Some(model) {
+        let updated = model.clone()
+        updated.roles[1].column_permissions = [
+            bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "none" },
+            bloodpbi.model.ColumnPermission { table: "Date", column: "DateKey", metadata_permission: "none" },
+        ]
+        artifact.semantic_model = .Some(updated)
+    }
+    let storage = full_storage()
+    storage.tables[0].partition_count = 2
+    storage.tables[0].columns[0].encoding_hint = "Default"
+    storage.tables[0].columns[0].physical_encoding = "HASH"
+    storage.tables[0].columns[0].segment_count = 4
+    storage.tables[0].columns[0].partition_count = 2
+    storage.tables[0].columns[0].max_bit_width = 10
+    storage.tables[0].columns[0].packed_row_count = 300
+    storage.tables[0].columns[0].rle_row_count = 700
+    storage.tables[0].columns[0].has_nulls = true
+    storage.tables[0].columns[1].physical_encoding = "VALUE"
+    storage.tables[0].columns[1].segment_count = 2
+    storage.tables[0].columns[1].partition_count = 2
+    storage.tables[0].columns[1].max_bit_width = 16
+    storage.tables[0].columns[1].packed_row_count = 1000
+    storage.tables[0].columns[1].rle_row_count = 0
+    artifact.storage = .Some(storage)
+
+    let vpax_bytes = to_vpax_bytes(artifact)?
+    let archive = zip.Archive.from_bytes(vpax_bytes)?
+    assert archive.find("DaxModel.json").is_some()
+    assert archive.find("DaxVpaView.json").is_some()
+    assert archive.find("Model.bim").is_some()
+    assert archive.find("CompatabilityMode.txt").is_some()
+    assert archive.find("[Content_Types].xml").is_some()
+
+    let dax_model_bytes = archive.bytes("DaxModel.json", zip.Options.default())?
+    let dax_model = std.json.Doc.parse_bytes(dax_model_bytes)?.root()
+    assert dax_model.get(r"$id").is_some()
+    assert dax_model.get("Columns").is_none()
+    assert dax_model.get("Measures").is_none()
+    let .Some(dax_tables) = dax_model.get("Tables") else { return assert false }
+    let table_elems = dax_tables.elems()
+    let .Some(first_dax_table) = table_elems.next(dax_tables) else { return assert false }
+    assert first_dax_table.get("Columns").is_some()
+    assert first_dax_table.get("Measures").is_some()
+    assert first_dax_table.get("Partitions").is_some()
+
+    let vpa_view_bytes = archive.bytes("DaxVpaView.json", zip.Options.default())?
+    let vpa_view = std.json.Doc.parse_bytes(vpa_view_bytes)?.root()
+    assert vpa_view.get("Tables").is_some()
+    assert vpa_view.get("Columns").is_some()
+    assert vpa_view.get("Measures").is_some()
+    assert vpa_view.get("Relationships").is_some()
+
+    let decoded = bloodpbi.frontend.decode("retail.vpax", vpax_bytes)?
+    assert decoded.kind is .Vpax
+    let .Some(decoded_model) = decoded.semantic_model else { return assert false }
+    assert [table.name.clone() for table in decoded_model.tables] == ["Sales", "Date"]
+    assert [col.name.clone() for col in decoded_model.tables[0].columns] == ["OrderKey", "Amount", "Margin"]
+    assert decoded_model.tables[0].measures.len() == 1
+    assert decoded_model.tables[0].measures[0].name == "Total \"Net\" Umsätze"
+    assert decoded_model.relationships.len() == 1
+    assert decoded_model.relationships[0].cross_filter is .BothDirections
+    assert decoded_model.roles.len() == 2
+    assert decoded_model.roles[1].table_permissions == [
+        bloodpbi.model.TablePermission { table: "Sales", filter_expression: "[Amount] > 0" },
+    ]
+    assert decoded_model.roles[1].column_permissions == [
+        bloodpbi.model.ColumnPermission { table: "Sales", column: "Margin", metadata_permission: "none" },
+        bloodpbi.model.ColumnPermission { table: "Date", column: "DateKey", metadata_permission: "none" },
+    ]
+
+    let .Some(decoded_storage) = decoded.storage else { return assert false }
+    assert decoded_storage.compression == "vpax"
+    assert decoded_storage.total_bytes() == 562
+    assert decoded_storage.tables[0].partition_count == 2
+    let order_key = decoded_storage.tables[0].columns[0]
+    assert order_key.column == "OrderKey"
+    assert order_key.physical_encoding == "VALUE"
+    assert order_key.segment_count == 2
+    assert order_key.partition_count == 2
+    assert order_key.max_bit_width == 16
+    assert order_key.packed_row_count == 1000
+    assert order_key.data_bytes == 400
+    assert order_key.hierarchy_bytes == 30
+    let amount = decoded_storage.tables[0].columns[1]
+    assert amount.column == "Amount"
+    assert amount.physical_encoding == "HASH"
+    assert amount.encoding_hint == "Default"
+    assert amount.segment_count == 4
+    assert amount.partition_count == 2
+    assert amount.max_bit_width == 10
+    assert amount.packed_row_count == 300
+    assert amount.rle_row_count == 700
+    assert amount.has_nulls
+    assert amount.data_bytes == 100
+    assert amount.dictionary_bytes == 20
+}
+
+test "to_vpax_bytes writes the measured bytes of every partition, relationship and hierarchy" {
+    let artifact = full_artifact()
+    let model = artifact.semantic_model.clone().unwrap_or(bloodpbi.model.SemanticModel { name: "Retail" })
+    model.relationships.push(bloodpbi.model.Relationship {
+        name: "r2"
+        from_table: "Sales"
+        from_column: "Amount"
+        to_table: "Date"
+        to_column: "DateKey"
+    })
+    model.tables[1].hierarchies.push(bloodpbi.model.Hierarchy { name: "Fiscal" })
+    artifact.semantic_model = .Some(model)
+
+    let first = bloodpbi.model.PartitionFootprint {
+        partition: "Sales-1"
+        data_bytes: 90
+        row_count: 2_297_152
+        segment_count: 3
+        max_bit_width: 9
+        packed_row_count: 2_000_000
+        rle_row_count: 297_152
+    }
+    let second = bloodpbi.model.PartitionFootprint { partition: "Sales-2", data_bytes: 10, row_count: 50_000, segment_count: 1 }
+    let calendar: Vec<bloodpbi.model.ObjectFootprint> = [
+        bloodpbi.model.ObjectFootprint { name: "Calendar", used_bytes: 2 },
+        bloodpbi.model.ObjectFootprint { name: "Fiscal", used_bytes: 9 },
+    ]
+    let storage = full_storage()
+    storage.tables[0].relationships = [
+        bloodpbi.model.ObjectFootprint { name: "r1", used_bytes: 3 },
+        bloodpbi.model.ObjectFootprint { name: "r2", used_bytes: 4 },
+    ]
+    storage.tables[0].columns[0].partitions = [first.clone(), second.clone()]
+    storage.tables.push(bloodpbi.model.TableFootprint { table: "Date", user_hierarchy_bytes: 11, user_hierarchies: calendar.clone() })
+    artifact.storage = .Some(storage.clone())
+
+    let decoded = bloodpbi.frontend.decode("retail.vpax", to_vpax_bytes(artifact)?)?
+    let .Some(decoded_storage) = decoded.storage else { return assert false }
+    let amount_index = decoded_storage.tables[0].columns.find_index { item => item.column == "Amount" }
+    let .Some(amount) = amount_index else { return assert false }
+    assert decoded_storage.tables[0].columns[amount].partitions == [first, second]
+    assert decoded_storage.tables[0].columns[1 - amount].partitions.is_empty()
+    assert decoded_storage.tables[0].relationships == storage.tables[0].relationships
+    assert decoded_storage.tables[1].user_hierarchies == calendar
+
+    let again = bloodpbi.frontend.decode("again.vpax", to_vpax_bytes(decoded)?)?
+    assert again.storage == decoded.storage
+}
+
+test "to_vpax_bytes names the compatibility mode only for Power BI files" {
+    for case in [(bloodpbi.model.ArtifactKind.Pbip, true), (.Bim, false), (.Abf, false)] {
+        let artifact = full_artifact()
+        artifact.kind = case.0
+        let archive = zip.Archive.from_bytes(to_vpax_bytes(artifact)?)?
+        assert archive.find("CompatabilityMode.txt").is_some() == case.1
+        let dax_model = std.json.Doc.parse_bytes(archive.bytes("DaxModel.json", zip.Options.default())?)?.root()
+        let .Some(mode) = dax_model.get("CompatibilityMode") else { return assert false }
+        assert mode.is_null() == !case.1
+    }
+}
+
+test "to_vpax_bytes writes calculation groups and calculated table expressions" {
+    let model = bloodpbi.model.SemanticModel {
+        name: "CalcModel"
+        compatibility_level: 1600
+        tables: [
+            bloodpbi.model.Table {
+                name: "Summary"
+                columns: [bloodpbi.model.Column { name: "Bucket", data_type: .String }]
+                partitions: [
+                    bloodpbi.model.Partition {
+                        name: "Summary"
+                        kind: .Calculated
+                        mode: .Import
+                        expression: "DATATABLE(\"Bucket\", STRING, {{\"A\"}})"
+                    },
+                ]
+            },
+            bloodpbi.model.Table {
+                name: "Time Calc"
+                columns: [
+                    bloodpbi.model.Column { name: "Metric", data_type: .String, source_column: "Name" },
+                    bloodpbi.model.Column { name: "Ordinal", data_type: .Int64, source_column: "Ordinal", is_hidden: true },
+                ]
+                partitions: [
+                    bloodpbi.model.Partition { name: "Time Calc", kind: .CalculationGroup, mode: .Import },
+                ]
+                calculation_group: .Some(bloodpbi.model.CalculationGroup {
+                    precedence: 5
+                    description: "Time intelligence"
+                    no_selection_expression: "SELECTEDMEASURE()"
+                })
+                calculation_items: [
+                    bloodpbi.model.CalculationItem {
+                        name: "YTD"
+                        expression: "CALCULATE(SELECTEDMEASURE(), DATESYTD('Date'[Date]))"
+                        format_string_expression: "\"#,0\""
+                    },
+                ]
+            },
+        ]
+    }
+    let artifact = bloodpbi.model.Artifact { kind: .Bim, name: "calc.bim", semantic_model: .Some(model) }
+    let archive = zip.Archive.from_bytes(to_vpax_bytes(artifact)?)?
+    let dax_model = std.json.Doc.parse_bytes(archive.bytes("DaxModel.json", zip.Options.default())?)?.root()
+    let .Some(tables) = dax_model.get("Tables") else { return assert false }
+    let .Some(summary) = tables.at(0) else { return assert false }
+    let .Some(table_expression) = summary.get("TableExpression") else { return assert false }
+    assert table_expression.as_str() == .Some("DATATABLE(\"Bucket\", STRING, {{\"A\"}})")
+    let .Some(calc_table) = tables.at(1) else { return assert false }
+    let .Some(group) = calc_table.get("CalculationGroup") else { return assert false }
+    let .Some(precedence) = group.get("Precedence") else { return assert false }
+    assert precedence.as_i64() == .Some(5)
+    let .Some(items) = group.get("CalculationItems") else { return assert false }
+    let .Some(first_item) = items.at(0) else { return assert false }
+    let .Some(item_name) = first_item.get("ItemName") else { return assert false }
+    assert item_name.as_str() == .Some("YTD")
+    let .Some(columns) = calc_table.get("Columns") else { return assert false }
+    let .Some(first_column) = columns.at(0) else { return assert false }
+    let .Some(first_attr) = first_column.get("IsCalculationGroupAttribute") else { return assert false }
+    assert first_attr.as_bool() == .Some(true)
+    let .Some(second_column) = columns.at(1) else { return assert false }
+    let .Some(second_attr) = second_column.get("IsCalculationGroupAttribute") else { return assert false }
+    assert second_attr.as_bool() == .Some(false)
+}
+
+test "to_vpax_bytes refuses empty artifacts and supports storage-only artifacts" {
+    let report_only = bloodpbi.model.Artifact { kind: .ReportLayout, name: "Layout", report: .Some(full_report()) }
+    assert (try to_vpax_bytes(report_only)).err() == .Some(.NoModel)
+
+    let storage_only = bloodpbi.model.Artifact { kind: .Abf, name: "OnlyStorage", storage: .Some(full_storage()) }
+    let bytes = to_vpax_bytes(storage_only)?
+    let decoded = bloodpbi.frontend.decode("only.vpax", bytes)?
+    assert decoded.kind is .Vpax
+    let .Some(decoded_storage) = decoded.storage else { return assert false }
+    assert decoded_storage.total_bytes() == 562
 }
 
 test "an unknown table name is refused" {
