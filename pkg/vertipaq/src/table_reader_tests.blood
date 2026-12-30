@@ -246,3 +246,45 @@ test "damaged data files are refused" {
     let batch = reader.read_chunk(0, 12) { path => load_sales(path)? }?
     assert show_values(batch.column(0))? == expected_values()[0]
 }
+
+test "idfx partitions plan and decode identically to separate idf and idfmeta files" {
+    let legacy_plan = plan_sales(.Some(["Key", "Name"]))?
+    let idfx_plan = TablePlan {
+        table: legacy_plan.table.clone()
+        columns: [
+            ColumnPlan {
+                name: column.name.clone()
+                data_type: column.data_type
+                dictionary_path: column.dictionary_path.clone()
+                data_files: [
+                    DataFile {
+                        path: "${file.path}x"
+                        metadata_path: "${file.path}x"
+                        has_inline_metadata: true
+                    } for file in column.data_files
+                ]
+                base_id: column.base_id
+                magnitude: column.magnitude
+            } for column in legacy_plan.columns
+        ]
+    }
+
+    let reader = open_table_reader(idfx_plan) { path => load_idfx(path)? }?
+    assert reader.row_count() == SALES_ROWS
+    let batch = reader.read_chunk(0, SALES_ROWS) { path => load_idfx(path)? }?
+    assert [show_values(batch.column(0))?, show_values(batch.column(1))?] == expected_values().slice(0, 2)
+}
+
+priv fn load_idfx(path: str) -> Vec<u8> fails { std.compress.deflate.Error, std.Malformed } {
+    if path.ends_with(".idfx") {
+        let base = path[..path.len() - 1].clone()
+        let data = load_sales(base)?
+        let meta = load_sales("${base}meta")?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(data)
+        out.push_bytes(meta)
+        out.push_u64_le(meta.len())
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    load_sales(path)?
+}

@@ -295,7 +295,7 @@ priv fn open_active_table(
 ) -> ActiveTable fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     let data_files = [[file.path.clone() for file in column.data_files] for column in plan.columns]
     let loaded: Vec<bloodpbi.model.VirtualFile> = []
-    load_ahead_into(catalog, mut cursor, mut loaded, describing_paths(plan), read_at)?
+    load_descriptions_into(catalog, mut cursor, mut loaded, plan, read_at)?
     let reader = bloodpbi.vertipaq.open_table_reader(plan, { path =>
         take_loaded_file(catalog, mut cursor, mut loaded, path, read_at)?
     })?
@@ -420,16 +420,50 @@ priv fn read_active_batch(
     batch
 }
 
-/// The files that describe the segments and hold the dictionaries of the planned columns.
-priv fn describing_paths(plan: bloodpbi.vertipaq.TablePlan) -> Vec<str> {
-    let paths: Vec<str> = []
+@derive(Copy, Eq)
+priv struct DescriptionEntry {
+    index: u64
+    is_inline_metadata: bool
+}
+
+/// Reads the segment descriptions and dictionaries of the planned columns in ascending ABF offset
+/// order, reading only the inline metadata trailer of .idfx entries.
+priv fn load_descriptions_into(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    plan: bloodpbi.vertipaq.TablePlan,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let entries: Vec<DescriptionEntry> = []
     for column in plan.columns {
         for file in column.data_files {
-            paths.push(file.metadata_path.clone())
+            let .Some(index) = catalog.find_entry(file.metadata_path) else {
+                fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 }
+            }
+            entries.push(DescriptionEntry { index, is_inline_metadata: file.has_inline_metadata })
         }
-        if column.dictionary_path is .Some(path) { paths.push(path.clone()) }
+        if column.dictionary_path is .Some(path) {
+            let .Some(index) = catalog.find_entry(path) else {
+                fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 }
+            }
+            entries.push(DescriptionEntry { index, is_inline_metadata: false })
+        }
     }
-    paths
+    entries.sort_by { left, right => catalog.entries[left.index].offset.cmp(catalog.entries[right.index].offset) }
+
+    for position in 0..entries.len() {
+        let item = entries[position]
+        let is_repeated = position > 0 && entries[position - 1] == item
+        let bytes = if is_repeated {
+            loaded[loaded.len() - 1].bytes.clone()
+        } else if item.is_inline_metadata {
+            bloodpbi.vertipaq.read_idfx_trailer_at(catalog, mut cursor, item.index, read_at)?
+        } else {
+            cursor.read_entry_at(catalog, item.index, read_at)?
+        }
+        loaded.push(bloodpbi.model.VirtualFile { path: catalog.entries[item.index].path.clone(), bytes })
+    }
 }
 
 /// Reads files in the order of their offsets, so that a compressed backup is decoded in one pass. A

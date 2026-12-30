@@ -28,6 +28,7 @@ pub struct ColumnPlan {
 pub struct DataFile {
     pub path: str
     pub metadata_path: str
+    pub has_inline_metadata: bool = false
 }
 
 /// One visible table with its columns and storage IDs.
@@ -247,8 +248,12 @@ priv fn plan_column(
     for partition in storage.partitions {
         if partition.column_storage_id != storage_id { continue }
         let path = path_of(storage, partition.file_id)?
-        let metadata_path = metadata_path_of(storage, path)?
-        plan.data_files.push(DataFile { path, metadata_path })
+        if has_extension(path, ".idfx") {
+            plan.data_files.push(DataFile { path: path.clone(), metadata_path: path, has_inline_metadata: true })
+        } else {
+            let metadata_path = metadata_path_of(storage, path)?
+            plan.data_files.push(DataFile { path, metadata_path })
+        }
     }
     plan
 }

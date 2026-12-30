@@ -554,7 +554,7 @@ priv fn find_owner(ownership: Ownership, index: ModelIndex, path: str) -> Option
 /// Reads the owner from a lowercase file name such as 0.H$Sales (14)$OrderKey (15).POS_TO_ID.0.idf.
 /// The last number in parentheses is the ID of the column, relationship or hierarchy.
 priv fn owner_from_name(ownership: Ownership, index: ModelIndex, name: str) -> Option<Owner> {
-    let bucket: Bucket = if name.ends_with(".idf") || name.ends_with(".idfmeta") {
+    let bucket: Bucket = if name.ends_with(".idf") || name.ends_with(".idfmeta") || name.ends_with(".idfx") {
         .Data
     } else if name.ends_with(".dictionary") {
         .Dictionary

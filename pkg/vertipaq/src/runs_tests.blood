@@ -154,3 +154,49 @@ test "damaged segments are refused" {
     inverted.segment.packed_row_count = 4
     assert (try list_segments(describe_segments([move inverted]))).is_err()
 }
+
+priv fn pack_idfx(data: [u8], metadata: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + metadata.len() + 8)
+    out.push_bytes(data)
+    out.push_bytes(metadata)
+    out.push_u64_le(metadata.len())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "idfx splits inline segment metadata and data cleanly and refuses damage" {
+    let segments = [build_segment(mixed_ids(9, 3), 9), build_segment([3, 3, 3], 1)]
+    let raw_data = join_segments(segments)
+    let raw_meta = describe_segments(segments)
+    let combined = pack_idfx(raw_data, raw_meta)
+
+    let listed = list_idfx_segments(combined, combined.len())?
+    assert listed == [built.segment.clone() for built in segments]
+
+    let inline = read_idfx_segments(combined, combined.len())?
+    assert inline.data_bytes == raw_data.len()
+    assert inline.summary == read_segments(raw_meta)?
+
+    let trailer = combined[raw_data.len()..].to_vec()
+    let from_trailer = read_idfx_segments(trailer, combined.len())?
+    assert from_trailer == inline
+
+    let stripped = split_idfx_data(combined.clone())?
+    assert stripped == raw_data
+
+    assert (try list_idfx_segments(b"short", 5)).err() == .Some(Error { kind: .Truncated, at: 0 })
+
+    let zero_len = pack_idfx(raw_data, b"")
+    assert (try split_idfx_data(zero_len)).err() == .Some(Error { kind: .BadSegments, at: raw_data.len() })
+
+    let huge_len = std.bytes.Bytes.new()
+    huge_len.push_bytes(raw_data)
+    huge_len.push_u64_le(raw_data.len() + 1)
+    let huge_bytes = std.bytes.Bytes.into_vec(move huge_len)
+    assert (try split_idfx_data(huge_bytes)).err() == .Some(Error { kind: .BadSegments, at: raw_data.len() })
+
+    let bad_tag = pack_idfx(raw_data, b"NOT_CP_HEADER_DATA")
+    assert (try split_idfx_data(bad_tag)).err() == .Some(Error { kind: .BadSegments, at: raw_data.len() })
+
+    let short_tail = combined[combined.len() - 12..].to_vec()
+    assert (try read_idfx_segments(short_tail, combined.len())).err() == .Some(Error { kind: .Truncated, at: 0 })
+}

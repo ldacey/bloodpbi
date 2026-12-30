@@ -230,3 +230,39 @@ test "entries before a small tail still stream cleanly while tail entries stay c
     })? == files[tail_index].bytes
     assert tail_reads.count == 0
 }
+
+test "read_entry_tail_at reads only the requested trailer without loading the entry prefix" {
+    let payload: Vec<u8> = Vec.filled(80_000, 0x41)
+    for offset in 0..32 {
+        payload[80_000 - 32 + offset] = (offset + 1).to_u8()
+    }
+    let files = [bloodpbi.model.VirtualFile { path: "Table (1).tbl/1.prt/0.col.0.idfx", bytes: payload.clone() }]
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let catalog = Catalog.open(image, Limits {})?
+    let cursor = catalog.cursor()
+
+    let reads = ReadLog {}
+    let tail = cursor.read_entry_tail_at(catalog, 0, 64, { at, count =>
+        reads.add(count)
+        image[at..at + count].to_vec()
+    })?
+    assert tail == payload[80_000 - 64..]
+    assert reads.count == 1 && reads.bytes == 64
+
+    let full = cursor.read_entry_tail_at(catalog, 0, 200_000, { at, count => image[at..at + count].to_vec() })?
+    assert full == payload
+    let is_missing = try {
+        let _ = cursor.read_entry_tail_at(catalog, 1, 64, { at, count => image[at..at + count].to_vec() })?
+        false
+    } catch {
+        Error { kind, .. } => kind is .MissingEntry,
+        bloodpbi.xpress9.Error { .. } => false,
+    }
+    assert is_missing
+
+    let single = bloodpbi.testfixtures.build_literal_stream(image, 4_096, .SingleThreaded)
+    let checked = Catalog.open_checked(single, Limits {})?
+    let checked_cursor = checked.cursor()
+    assert checked_cursor.read_entry_tail_at(checked, 0, 32, { at, count => single[at..at + count].to_vec() })?
+        == payload[80_000 - 32..]
+}

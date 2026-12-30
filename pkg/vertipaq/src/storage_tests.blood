@@ -412,8 +412,61 @@ test "read_data_model loads only the files that describe the model" {
         "Sales (10).tbl/1.prt/0.Sales (10).Order Key (20).0.idfmeta",
         "model.0.db.xml",
     ]
-    assert is_description("a/METADATA.SQLITEDB") && is_description("A.0.DB.XML") && is_description("A.IDFMETA")
+    assert is_description("a/METADATA.SQLITEDB")
+        && is_description("A.0.DB.XML")
+        && is_description("A.IDFMETA")
+        && is_description("A.IDFX")
     assert !is_description("metadata.sqlitedb/a.idf") && !is_description("a.dictionary") && !is_description("a.xml")
+}
+
+test "idfx files match legacy idf and idfmeta storage footprints across all loaders" {
+    let legacy_files = model_files()?
+    let legacy_image = bloodpbi.testfixtures.build_uncompressed_abf(legacy_files.clone())
+    let legacy = read_data_model(legacy_image, legacy_image.len())?
+
+    let idfx_files: Vec<bloodpbi.model.VirtualFile> = []
+    for file in legacy_files {
+        if file.path.ends_with(".idfmeta") { continue }
+        if file.path.ends_with(".idf") {
+            let meta_path = "${file.path}meta"
+            let meta = legacy_files.find_index { item => item.path == meta_path }
+            if meta is .Some(meta_index) {
+                let combined = std.bytes.Bytes.new()
+                combined.push_bytes(file.bytes)
+                combined.push_bytes(legacy_files[meta_index].bytes)
+                combined.push_u64_le(legacy_files[meta_index].bytes.len())
+                idfx_files.push(bloodpbi.model.VirtualFile {
+                    path: "${file.path}x"
+                    bytes: std.bytes.Bytes.into_vec(move combined)
+                })
+                continue
+            }
+        }
+        idfx_files.push(file.clone())
+    }
+
+    let from_storage = read_storage(idfx_files.clone())?
+    assert from_storage.tables == legacy.storage.tables
+
+    let idfx_image = bloodpbi.testfixtures.build_uncompressed_abf(idfx_files)
+    let from_backup = read_backup(bloodpbi.abf.open(idfx_image, 1_000_000)?)?
+    assert from_backup.storage.tables == legacy.storage.tables
+
+    for stream in [
+        idfx_image.clone(),
+        bloodpbi.testfixtures.build_literal_stream(idfx_image, 4000, .SingleThreaded),
+        bloodpbi.testfixtures.build_literal_stream(idfx_image, 4000, .MultiThreaded),
+    ] {
+        let checked = read_data_model(stream, idfx_image.len())?
+        assert checked.model == legacy.model
+        assert checked.storage.tables == legacy.storage.tables
+
+        let streamed = read_data_model_at(stream.len(), bloodpbi.abf.Limits {}, { at, count =>
+            stream[at..at + count].to_vec()
+        })?
+        assert streamed.model == legacy.model
+        assert streamed.storage.tables == legacy.storage.tables
+    }
 }
 
 test "a DataModel past its limit or without metadata is refused" {

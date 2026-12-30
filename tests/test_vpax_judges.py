@@ -658,3 +658,19 @@ def test_dax_vpax_imports_authoring_format(
     source_path, oracle_result = authoring_vpax_oracle_cases[case_name]
     artifact = inspect_artifact(library, source_path)
     assert_vpax_matches_inspect(oracle_result, artifact)
+
+
+def test_dax_vpax_imports_idfx_archive(library: BloodPbiLibrary, tmp_path: Path) -> None:
+    """Upstream Dax.Vpax imports .vpax exported from a real Microsoft .idfx archive with exact footprints.
+
+    Args:
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    source_path = Path(__file__).resolve().parents[1] / "fixtures" / "idfx-samples" / "synthetic_idfx_multi.abf"
+    vpax_path = tmp_path / "synthetic_idfx_multi.vpax"
+    vpax_path.write_bytes(export_vpax(library, source_path))
+
+    oracle_result = vpax_oracle.inspect_vpax_files([vpax_path])[0]
+    artifact = inspect_artifact(library, source_path)
+    assert_vpax_matches_inspect(oracle_result, artifact)

@@ -176,24 +176,14 @@ priv fn add_data_model_at(
     part_bytes: u64,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) fails { Error, E } {
-    let backup = bloodpbi.abf.open_selected_at(part_bytes, bloodpbi.abf.Limits {}, read_at, { entry => is_description(entry.path) }) catch {
+    let decoded = bloodpbi.vertipaq.read_data_model_at(part_bytes, bloodpbi.abf.Limits {}, read_at) catch {
         bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
         bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
-        _ => ?
-    }
-    let decoded = bloodpbi.vertipaq.read_backup(backup) catch {
-        bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
         bloodpbi.vertipaq.Error { kind, at } => fail .Metadata { cause: bloodpbi.vertipaq.Error { kind, at } },
+        _ => ?
     }
     artifact.semantic_model = .Some(decoded.model.clone())
     artifact.storage = .Some(decoded.storage.clone())
-}
-
-/// Whether vertipaq.read_backup reads the content of a file and not only its size.
-priv fn is_description(path: str) -> bool {
-    bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), "metadata.sqlitedb")
-        || has_extension(path, ".db.xml")
-        || has_extension(path, ".idfmeta")
 }
 
 /// Adds the model and the storage that metadata.sqlitedb describes. The files are the rest of the

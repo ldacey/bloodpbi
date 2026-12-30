@@ -7,6 +7,9 @@ const PACKED_CLASS_BASE: u64 = 0xABA36
 /// The packed rows count up by one from the base data ID, so the segment stores no words for them.
 const SEQUENCE_CLASS: u64 = 0xABA5B
 const RUN_LENGTH_FIELD_BYTES: u64 = 25
+const IDFX_FOOTER_BYTES: u64 = 8
+const IDFX_TAIL_PROBE_BYTES: u64 = 65_536
+const SEGMENT_OPEN_TAG: [u8] = b"<1:CP\x00"
 
 /// One segment of a column partition: how it stores its rows and which data IDs they hold.
 @derive(Eq, Show)
@@ -38,6 +41,80 @@ pub struct SegmentSummary {
     pub rle_row_count: u64 = 0
     pub max_bit_width: u64 = 0
     pub has_nulls: bool = false
+}
+
+/// The payload byte length and parsed segment summary of an .idfx file.
+@derive(Eq, Show)
+pub struct InlineSegments {
+    pub data_bytes: u64
+    pub summary: SegmentSummary
+}
+
+/// Reads the inline .idfmeta trailer and 8-byte length footer of an .idfx entry without loading
+/// its preceding .idf segment bytes into memory when the backup stores entries uncompressed.
+pub fn read_idfx_trailer_at(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if index >= catalog.entries.len() { fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 } }
+
+    let entry = catalog.entries[index]
+    let tail = cursor.read_entry_tail_at(catalog, index, IDFX_TAIL_PROBE_BYTES, read_at)?
+    let metadata_bytes = idfx_metadata_length(tail, entry.size)?
+    let trailer_bytes = metadata_bytes + IDFX_FOOTER_BYTES
+    if tail.len() < trailer_bytes {
+        tail = cursor.read_entry_tail_at(catalog, index, trailer_bytes, read_at)?
+    }
+    if tail.len() < trailer_bytes { fail Error { kind: .Truncated, at: 0 } }
+    tail[tail.len() - trailer_bytes..].to_vec()
+}
+
+/// Reads the inline .idfmeta summary and payload byte count from the tail of an .idfx file.
+pub fn read_idfx_segments(tail: [u8], entry_size: u64) -> InlineSegments fails { Error } {
+    let metadata = idfx_metadata_slice(tail, entry_size)?
+    let summary = read_segments(metadata)?
+    InlineSegments { data_bytes: entry_size - IDFX_FOOTER_BYTES - metadata.len(), summary }
+}
+
+/// Reads every segment of an .idfx file in row order from its full bytes or inline trailer.
+pub fn list_idfx_segments(tail: [u8], entry_size: u64) -> Vec<Segment> fails { Error } {
+    list_segments(idfx_metadata_slice(tail, entry_size)?)?
+}
+
+/// Validates and strips the inline .idfmeta trailer and 8-byte footer from an .idfx file in place.
+pub fn split_idfx_data(move bytes: Vec<u8>) -> Vec<u8> fails { Error } {
+    let total = bytes.len()
+    let metadata_bytes = idfx_metadata_length(bytes, total)?
+    let data_bytes = total - IDFX_FOOTER_BYTES - metadata_bytes
+    if !bytes[data_bytes..total - IDFX_FOOTER_BYTES].starts_with(SEGMENT_OPEN_TAG) {
+        fail Error { kind: .BadSegments, at: data_bytes }
+    }
+    bytes.truncate(data_bytes)
+    bytes
+}
+
+priv fn idfx_metadata_length(tail: [u8], entry_size: u64) -> u64 fails { Error } {
+    if entry_size < IDFX_FOOTER_BYTES || tail.len() < IDFX_FOOTER_BYTES {
+        fail Error { kind: .Truncated, at: 0 }
+    }
+    let footer_at = tail.len() - IDFX_FOOTER_BYTES
+    let metadata_bytes = std.bytes.load_u64_le(tail, footer_at)
+    if metadata_bytes == 0 || metadata_bytes > entry_size - IDFX_FOOTER_BYTES {
+        fail Error { kind: .BadSegments, at: footer_at }
+    }
+    metadata_bytes
+}
+
+priv fn idfx_metadata_slice(tail: [u8], entry_size: u64) -> [u8] fails { Error } {
+    let metadata_bytes = idfx_metadata_length(tail, entry_size)?
+    let trailer_bytes = metadata_bytes + IDFX_FOOTER_BYTES
+    if tail.len() < trailer_bytes { fail Error { kind: .Truncated, at: 0 } }
+    let start = tail.len() - trailer_bytes
+    let end = tail.len() - IDFX_FOOTER_BYTES
+    if !tail[start..end].starts_with(SEGMENT_OPEN_TAG) { fail Error { kind: .BadSegments, at: start } }
+    tail[start..end]
 }
 
 /// Reads the header and every segment of an .idfmeta file. The distinct count is that of the

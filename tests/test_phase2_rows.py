@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from decimal import Decimal
 import hashlib
 import json
 import subprocess
@@ -19,10 +21,12 @@ from table_readers import assert_same_rows, read_ipc
 from test_external_judges import run_program, run_webassembly_host
 from test_mit_corpus import FILE_NAMES_WITH_MODEL, SAMPLES_DIRECTORY
 
+IDFX_FIXTURE_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "idfx-samples" / "synthetic_idfx_multi.abf"
 EXPECTED_TABLE_COUNT = 91
 EXPECTED_ROW_COUNT = 891_795
 MEASURE_SAMPLE_NAME = "Sales_and_Returns_201912.pbix"
 MEASURE_TABLE_NAMES = ("Analysis DAX", "Design DAX")
+DECODE_FAILURE_CODE = -2
 EXPORT_FAILURE_CODE = -4
 CHUNK_ROWS = 997
 SYNTHETIC_ROW_COUNT = 3_000
@@ -565,3 +569,210 @@ def test_program_export_tables_reads_large_archive_in_little_memory(
             expected = b"".join(read_chunks(library, plain_path, table_name, stream_format=stream_format))
             assert session.read_table(table_name, stream_format=stream_format) == expected
             assert (output_dir / f"{table_name}.{stream_format}").read_bytes() == expected
+
+
+def test_synthetic_idfx_matches_legacy_idf_everywhere(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    webassembly_path: Path,
+    rows_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Inline-metadata .idfx partitions match separate .idf and .idfmeta files byte-for-byte.
+
+    Args:
+        library: The open library.
+        command_line_path: The command line program.
+        webassembly_path: The WebAssembly module.
+        rows_path: The legacy .idf DataModel.
+        tmp_path: The folder of this test.
+    """
+    idfx_path = tmp_path / "RowsIdfx.abf"
+    idfx_files = fixture_builders.build_rows_model(SYNTHETIC_ROW_COUNT, segment_rows=400, inline_idfx=True)
+    idfx_path.write_bytes(fixture_builders.build_abf(idfx_files))
+
+    legacy_artifact = inspect_artifact(library, rows_path)
+    idfx_artifact = inspect_artifact(library, idfx_path)
+    assert idfx_artifact["diagnostics"] == []
+
+    legacy_tables = {table["table"]: table for table in legacy_artifact["storage"]["tables"]}
+    idfx_tables = {table["table"]: table for table in idfx_artifact["storage"]["tables"]}
+    assert set(idfx_tables) == set(legacy_tables)
+    assert idfx_tables[ROWS_TABLE_NAME]["row_count"] == SYNTHETIC_ROW_COUNT
+    assert idfx_tables[ROWS_TABLE_NAME]["total_bytes"] == legacy_tables[ROWS_TABLE_NAME]["total_bytes"]
+
+    for legacy_col, idfx_col in zip(
+        legacy_tables[ROWS_TABLE_NAME]["columns"],
+        idfx_tables[ROWS_TABLE_NAME]["columns"],
+        strict=True,
+    ):
+        assert idfx_col["column"] == legacy_col["column"]
+        assert idfx_col["data_bytes"] == legacy_col["data_bytes"]
+        assert idfx_col["dictionary_bytes"] == legacy_col["dictionary_bytes"]
+        assert idfx_col["total_bytes"] == legacy_col["total_bytes"]
+        assert idfx_col["physical_encoding"] == legacy_col["physical_encoding"]
+        assert idfx_col["segment_count"] == 8
+        assert idfx_col["partition_count"] == 2
+        assert idfx_col["packed_row_count"] + idfx_col["rle_row_count"] == SYNTHETIC_ROW_COUNT
+
+    for stream_format in ("parquet", "ipc"):
+        expected = b"".join(read_chunks(library, rows_path, ROWS_TABLE_NAME, stream_format=stream_format))
+        actual = b"".join(read_chunks(library, idfx_path, ROWS_TABLE_NAME, stream_format=stream_format))
+        assert actual == expected
+
+        exported = export_with_program(
+            command_line_path,
+            tmp_path / f"idfx.{stream_format}",
+            idfx_path,
+            ROWS_TABLE_NAME,
+            "--format",
+            stream_format,
+        )
+        assert exported == expected
+
+        streamed = run_webassembly_host(webassembly_path, idfx_path, ROWS_TABLE_NAME, stream_format)
+        assert streamed.returncode == 0, streamed.stderr
+        assert streamed.stdout == expected
+
+
+def test_real_microsoft_idfx_fixture_decodes_and_exports_cleanly(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    webassembly_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Real Microsoft msmdsrv.exe .idfx archive inspects and exports identically across all frontends.
+
+    Args:
+        library: The open library.
+        command_line_path: The command line program.
+        webassembly_path: The WebAssembly module.
+        tmp_path: The folder of this test.
+    """
+    assert IDFX_FIXTURE_PATH.is_file()
+    artifact = inspect_artifact(library, IDFX_FIXTURE_PATH)
+    assert artifact["diagnostics"] == []
+
+    tables_by_name = {table["table"]: table for table in artifact["storage"]["tables"]}
+    assert set(tables_by_name) == {"Regions", "SyntheticOrders", "EmptyItems"}
+    assert tables_by_name["Regions"]["row_count"] == 4
+    assert tables_by_name["SyntheticOrders"]["row_count"] == 2500
+    assert tables_by_name["SyntheticOrders"]["relationship_bytes"] == 16
+    assert tables_by_name["EmptyItems"]["row_count"] == 0
+
+    orders_columns = {column["column"]: column for column in tables_by_name["SyntheticOrders"]["columns"]}
+    assert orders_columns["OrderId"]["data_bytes"] == 4152
+    assert orders_columns["OrderId"]["segment_count"] == 1
+    assert orders_columns["OrderId"]["packed_row_count"] == 2500
+    assert orders_columns["OrderId"]["physical_encoding"] == "VALUE"
+    assert orders_columns["AccountNumber"]["rle_row_count"] == 147
+    assert orders_columns["AccountNumber"]["has_nulls"] is True
+    assert orders_columns["Region"]["rle_row_count"] == 2353
+    assert orders_columns["Notes"]["physical_encoding"] == "HASH"
+
+    orders = read_table(library, IDFX_FIXTURE_PATH, "SyntheticOrders")
+    assert orders.num_rows == 2500
+    assert orders.schema.field("OrderDate").type == pyarrow.timestamp("us")
+    assert orders.schema.field("Amount").type == pyarrow.decimal128(38, 4)
+
+    rows_by_id = {
+        row["OrderId"]: row
+        for row in (
+            dict(zip(orders.column_names, values, strict=True))
+            for values in zip(*(orders[name].to_pylist() for name in orders.column_names), strict=True)
+        )
+    }
+    assert len(rows_by_id) == 2500
+    assert rows_by_id[2]["OrderDate"] == datetime(1677, 9, 20)
+    assert rows_by_id[5]["OrderDate"] == datetime(2024, 1, 15)
+    assert rows_by_id[7]["OrderDate"] == datetime(2262, 4, 12)
+    assert rows_by_id[8]["OrderDate"] == datetime(9999, 12, 31)
+    assert rows_by_id[17]["AccountNumber"] is None
+    assert rows_by_id[17]["Amount"] == Decimal("-41.2500")
+    assert rows_by_id[23]["Amount"] is None
+    assert rows_by_id[37]["Notes"] is None
+
+    regions = read_table(library, IDFX_FIXTURE_PATH, "Regions")
+    assert regions.to_pydict() == {"Region": ["North", "South", "East", "West"], "Zone": [1, 2, 3, 4]}
+
+    empty = read_table(library, IDFX_FIXTURE_PATH, "EmptyItems")
+    assert empty.num_rows == 0
+    assert empty.column_names == ["Id", "Label"]
+
+    for table_name in ("Regions", "SyntheticOrders", "EmptyItems"):
+        expected_parquet = b"".join(read_chunks(library, IDFX_FIXTURE_PATH, table_name, stream_format="parquet"))
+        cli_parquet = export_with_program(
+            command_line_path,
+            tmp_path / f"{table_name}.parquet",
+            IDFX_FIXTURE_PATH,
+            table_name,
+            "--format",
+            "parquet",
+        )
+        assert cli_parquet == expected_parquet
+        assert_same_rows(cli_parquet, read_table(library, IDFX_FIXTURE_PATH, table_name))
+
+        wasm_result = run_webassembly_host(webassembly_path, IDFX_FIXTURE_PATH, table_name, "parquet")
+        assert wasm_result.returncode == 0, wasm_result.stderr
+        assert wasm_result.stdout == expected_parquet
+
+
+def test_corrupt_idfx_fails_closed(library: BloodPbiLibrary, tmp_path: Path) -> None:
+    """Truncated or invalid inline metadata in an .idfx partition is refused cleanly.
+
+    Args:
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    files = fixture_builders.build_rows_model(12, segment_rows=6, inline_idfx=True)
+    first_idfx = next(name for name in files if name.endswith(".idfx"))
+    files[first_idfx] = b"corrupt-idfx-payload-without-cp-header" + (16).to_bytes(8, "little")
+    corrupt_path = tmp_path / "CorruptIdfx.abf"
+    corrupt_path.write_bytes(fixture_builders.build_abf(files))
+
+    with pytest.raises(BloodPbiError) as refused:
+        TableStream(library, corrupt_path, ROWS_TABLE_NAME)
+    assert refused.value.return_code == DECODE_FAILURE_CODE
+
+
+def test_sparse_idfx_archive_stays_under_memory_limit(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    tmp_path: Path,
+    record_property: pytest.RecordProperty,
+) -> None:
+    """A 10 GiB ZIP64 .pbix with .idfx partitions inspects and exports below 256 MiB RSS.
+
+    Args:
+        library: The open library.
+        command_line_path: The command line program.
+        tmp_path: The folder of this test.
+        record_property: The pytest recorder for the report.
+    """
+    idfx_model = fixture_builders.build_rows_model(SPARSE_ROW_COUNT, segment_rows=SPARSE_SEGMENT_ROWS, inline_idfx=True)
+    sparse_idfx_path = tmp_path / "SparseIdfx.pbix"
+    fixture_builders.write_sparse_pbix(sparse_idfx_path, idfx_model, SPARSE_GAP_BLOCKS)
+
+    inspect_measurement = run_memory_probe("program", command_line_path, "inspect", sparse_idfx_path)
+    assert inspect_measurement["status"] == 0
+    assert inspect_measurement["peak_bytes"] < MEMORY_LIMIT_BYTES
+
+    output_path = tmp_path / "sparse_idfx.parquet"
+    export_measurement = run_memory_probe(
+        "program",
+        command_line_path,
+        "export-table",
+        "--table",
+        ROWS_TABLE_NAME,
+        "--out",
+        output_path,
+        sparse_idfx_path,
+    )
+    record_property("peak_bytes", export_measurement["peak_bytes"])
+    assert export_measurement["status"] == 0
+    assert export_measurement["peak_bytes"] < MEMORY_LIMIT_BYTES
+
+    plain_path = tmp_path / "PlainIdfx.abf"
+    plain_path.write_bytes(fixture_builders.build_abf(idfx_model))
+    expected = b"".join(read_chunks(library, plain_path, ROWS_TABLE_NAME, stream_format="parquet"))
+    assert output_path.read_bytes() == expected

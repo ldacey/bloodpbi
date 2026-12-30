@@ -65,7 +65,12 @@ priv fn open_column(
     let file_segments: Vec<u64> = []
     let end_row: u64 = 0
     for file in 0..plan.data_files.len() {
-        let listed = list_segments(load_file(plan.data_files[file].metadata_path)?)?
+        let raw_metadata = load_file(plan.data_files[file].metadata_path)?
+        let listed = if plan.data_files[file].has_inline_metadata {
+            list_idfx_segments(raw_metadata, raw_metadata.len())?
+        } else {
+            list_segments(raw_metadata)?
+        }
         file_segments.push(listed.len())
         for file_segment in 0..listed.len() {
             let is_readable = listed[file_segment].row_count == 0 || listed[file_segment].compression_class == HYBRID_RUN_LENGTH_CLASS
@@ -193,7 +198,13 @@ priv fn load_segment(
     let needed = column.file_segments[file] - column.places[column.place].file_segment
     if column.loaded.file != file || column.loaded.parts.len() < needed {
         column.loaded = LoadedFile { file, parts: [] }
-        let parts = split_segments(load_file(column.files[file].path)?, column.file_segments[file])?
+        let raw_data = load_file(column.files[file].path)?
+        let data = if column.files[file].has_inline_metadata {
+            split_idfx_data(move raw_data)?
+        } else {
+            move raw_data
+        }
+        let parts = split_segments(move data, column.file_segments[file])?
         parts.reverse()
         column.loaded.parts = move parts
     }

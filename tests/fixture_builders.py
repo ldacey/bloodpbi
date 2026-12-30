@@ -1109,13 +1109,19 @@ def build_row_values(row_count: int) -> dict[str, list[Any]]:
     }
 
 
-def build_rows_model(row_count: int, segment_rows: int = 5, page_bytes: int = 4096) -> dict[str, bytes]:
+def build_rows_model(
+    row_count: int,
+    segment_rows: int = 5,
+    page_bytes: int = 4096,
+    inline_idfx: bool = False,
+) -> dict[str, bytes]:
     """Builds the files of a data model with a table of rows, a table without rows and a table without columns.
 
     Args:
         row_count: The rows of the first table.
         segment_rows: The most rows of a segment.
         page_bytes: The page size of the metadata database.
+        inline_idfx: Whether partition files embed .idfmeta inline as .idfx containers.
     """
     connection = sqlite3.connect(":memory:")
     connection.execute(f"PRAGMA page_size = {page_bytes}")
@@ -1138,7 +1144,7 @@ def build_rows_model(row_count: int, segment_rows: int = 5, page_bytes: int = 40
                 (identifier, identifier, ROWS_PARTITION_COUNT - partition),
             )
         for position, column in enumerate(build_row_columns(table_rows)):
-            add_row_column(connection, files, table_identifier, position, column, segment_rows)
+            add_row_column(connection, files, table_identifier, position, column, segment_rows, inline_idfx)
 
     connection.execute(
         "INSERT INTO [Table] (ID, ModelID, Name, SystemFlags) VALUES (4, 1, ?, 0)", (MEASURE_TABLE_NAME,)
@@ -1156,6 +1162,7 @@ def add_row_column(
     position: int,
     column: RowColumn,
     segment_rows: int,
+    inline_idfx: bool = False,
 ) -> None:
     """Adds the metadata rows and the storage files of one column.
 
@@ -1166,6 +1173,7 @@ def add_row_column(
         position: The position of the column in its table.
         column: The column to store.
         segment_rows: The most rows of a segment.
+        inline_idfx: Whether partition files embed .idfmeta inline as .idfx containers.
     """
     identifier = table_identifier * 1000 + position * 10
     connection.execute(
@@ -1204,9 +1212,8 @@ def add_row_column(
     for partition in range(ROWS_PARTITION_COUNT):
         rows = data_identifiers[partition * partition_rows : (partition + 1) * partition_rows]
         segments = [rows[start : start + segment_rows] for start in range(0, len(rows), segment_rows)]
-        data_name = f"C{position}.P{partition}.idf"
-        files[f"{folder}/{data_name}"] = b"".join(build_row_segment(segment)[0] for segment in segments)
-        files[f"{folder}/{data_name}meta"] = b"".join(
+        data_bytes = b"".join(build_row_segment(segment)[0] for segment in segments)
+        meta_bytes = b"".join(
             (
                 b"<1:CP\0",
                 struct.pack("<Q", len(segments)),
@@ -1214,6 +1221,13 @@ def add_row_column(
                 b"CP:1>\0",
             )
         )
+        if inline_idfx:
+            data_name = f"C{position}.P{partition}.idfx"
+            files[f"{folder}/{data_name}"] = data_bytes + meta_bytes + struct.pack("<Q", len(meta_bytes))
+        else:
+            data_name = f"C{position}.P{partition}.idf"
+            files[f"{folder}/{data_name}"] = data_bytes
+            files[f"{folder}/{data_name}meta"] = meta_bytes
 
         file_identifier = identifier + partition + 1
         connection.execute("INSERT INTO [StorageFile] VALUES (?, ?, ?)", (file_identifier, identifier, data_name))

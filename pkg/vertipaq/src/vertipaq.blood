@@ -60,14 +60,85 @@ pub fn read_data_model(
     max_image_bytes: u64,
 ) -> DataModel fails { Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error } {
     let limits = bloodpbi.abf.Limits { max_image_bytes }
-    read_backup(bloodpbi.abf.open_selected(bytes, limits, { entry => is_description(entry.path) })?)?
+    let catalog = bloodpbi.abf.Catalog.open_checked(bytes, limits)?
+    read_catalog_at(catalog, { at, count => bytes[at..at + count].to_vec() })?
 }
 
-/// Whether read_backup reads the content of a file and not only its size.
+/// Reads a DataModel part of part_bytes through read_at. Only model metadata and inline .idfx
+/// trailers are read, advancing through the backup in ascending entry offset order.
+pub fn read_data_model_at(
+    part_bytes: u64,
+    limits: bloodpbi.abf.Limits,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> DataModel fails { Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let catalog = bloodpbi.abf.Catalog.open_at(part_bytes, limits, read_at)?
+    read_catalog_at(catalog, read_at)?
+}
+
+/// Whether read_data_model inspects the content or inline trailer of a file and not only its size.
 priv fn is_description(path: str) -> bool {
     bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(path), METADATA_FILE)
         || has_extension(path, ".db.xml")
         || has_extension(path, ".idfmeta")
+        || has_extension(path, ".idfx")
+}
+
+priv fn read_catalog_at(
+    catalog: bloodpbi.abf.Catalog,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> DataModel fails { Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let .Some(metadata_index) = catalog.find_entry(METADATA_FILE) else { fail Error { kind: .MissingMetadata, at: 0 } }
+
+    let files: Vec<StoredFile> = Vec.with_capacity(catalog.entries.len())
+    let selected: Vec<u64> = []
+    for index in 0..catalog.entries.len() {
+        let entry = catalog.entries[index]
+        files.push(StoredFile { path: entry.path.clone(), size: entry.size, segments: .None })
+        if index == metadata_index || is_description(entry.path) { selected.push(index) }
+    }
+    selected.sort_by { left, right => catalog.entries[left].offset.cmp(catalog.entries[right].offset) }
+
+    let cursor = catalog.cursor()
+    let metadata: Vec<u8> = []
+    let compatibility_level: u64 = 0
+    let has_compatibility_level = false
+    for index in selected {
+        let entry = catalog.entries[index]
+        if index == metadata_index {
+            metadata = cursor.read_entry_at(catalog, index, read_at)?
+        } else if has_extension(entry.path, ".db.xml") {
+            if !has_compatibility_level {
+                let xml_bytes = cursor.read_entry_at(catalog, index, read_at)?
+                compatibility_level = parse_compatibility_level(xml_bytes, entry.offset)?
+                has_compatibility_level = true
+            }
+        } else if has_extension(entry.path, ".idfmeta") {
+            let meta_bytes = cursor.read_entry_at(catalog, index, read_at)?
+            files[index].segments = (try read_segments(meta_bytes)).ok()
+        } else if has_extension(entry.path, ".idfx") {
+            let trailer: Option<Vec<u8>> = try {
+                .Some(read_idfx_trailer_at(catalog, mut cursor, index, read_at)?)
+            } catch {
+                Error { .. } => .None,
+                _ => ?,
+            }
+            if trailer is .Some(trailer_bytes) {
+                if (try read_idfx_segments(trailer_bytes, entry.size)).ok() is .Some(inline) {
+                    files[index].size = inline.data_bytes
+                    files[index].segments = .Some(inline.summary)
+                }
+            }
+        }
+    }
+
+    build_data_model(
+        metadata,
+        files,
+        catalog.compression.as_str(),
+        catalog.compressed_bytes,
+        catalog.image_bytes,
+        compatibility_level,
+    )?
 }
 
 /// Reads the semantic model and the storage footprint of an opened backup.
@@ -78,20 +149,53 @@ pub fn read_backup(backup: bloodpbi.abf.Backup) -> DataModel fails { Error, bloo
     let files: Vec<StoredFile> = Vec.with_capacity(backup.entries.len())
     for index in 0..backup.entries.len() {
         let entry = backup.entries[index]
+        let size = entry.size
         let segments: Option<SegmentSummary> = .None
-        if has_extension(entry.path, ".idfmeta") { segments = (try read_segments(backup.read_entry(index)?)).ok() }
-        files.push(StoredFile { path: entry.path.clone(), size: entry.size, segments })
+        if has_extension(entry.path, ".idfmeta") {
+            segments = (try read_segments(backup.read_entry(index)?)).ok()
+        } else if has_extension(entry.path, ".idfx") {
+            let raw: Option<Vec<u8>> = try { .Some(backup.read_entry(index)?) } catch {
+                bloodpbi.abf.Error { kind: .NotLoaded, .. } => .None,
+                error => fail error,
+            }
+            if raw is .Some(raw_bytes) {
+                if (try read_idfx_segments(raw_bytes, entry.size)).ok() is .Some(inline) {
+                    size = inline.data_bytes
+                    segments = .Some(inline.summary)
+                }
+            }
+        }
+        files.push(StoredFile { path: entry.path.clone(), size, segments })
     }
 
+    let compatibility_level = read_compatibility_level(backup)?
+    build_data_model(
+        metadata,
+        files,
+        backup.compression.as_str(),
+        backup.compressed_bytes,
+        backup.image_bytes(),
+        compatibility_level,
+    )?
+}
+
+priv fn build_data_model(
+    metadata: [u8],
+    files: [StoredFile],
+    compression: str,
+    compressed_bytes: u64,
+    decompressed_abf_bytes: u64,
+    compatibility_level: u64,
+) -> DataModel fails { Error } {
     let database = open_database(metadata)?
     let indexed = read_indexed_model(metadata, database)?
     let storage = measure_files(metadata, database, indexed, files)?
-    storage.compression = backup.compression.as_str()
-    storage.compressed_bytes = backup.compressed_bytes
-    storage.decompressed_abf_bytes = backup.image_bytes()
+    storage.compression = compression.clone()
+    storage.compressed_bytes = compressed_bytes
+    storage.decompressed_abf_bytes = decompressed_abf_bytes
 
     let model = indexed.model.clone()
-    model.compatibility_level = read_compatibility_level(backup)?
+    model.compatibility_level = compatibility_level
     DataModel { model, storage }
 }
 
@@ -102,9 +206,17 @@ pub fn read_storage(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.Stora
     for index in 0..files.len() {
         let file = files[index]
         if bloodpbi.model.eq_ignore_ascii_case(bloodpbi.model.path_basename(file.path), METADATA_FILE) { metadata_index = .Some(index) }
+        let size = file.bytes.len()
         let segments: Option<SegmentSummary> = .None
-        if has_extension(file.path, ".idfmeta") { segments = (try read_segments(file.bytes)).ok() }
-        stored.push(StoredFile { path: file.path.clone(), size: file.bytes.len(), segments })
+        if has_extension(file.path, ".idfmeta") {
+            segments = (try read_segments(file.bytes)).ok()
+        } else if has_extension(file.path, ".idfx") {
+            if (try read_idfx_segments(file.bytes, file.bytes.len())).ok() is .Some(inline) {
+                size = inline.data_bytes
+                segments = .Some(inline.summary)
+            }
+        }
+        stored.push(StoredFile { path: file.path.clone(), size, segments })
     }
     let .Some(index) = metadata_index else { fail Error { kind: .MissingMetadata, at: 0 } }
     measure_storage(files[index].bytes, stored)?
@@ -115,9 +227,13 @@ priv fn read_compatibility_level(backup: bloodpbi.abf.Backup) -> u64 fails { blo
     for index in 0..backup.entries.len() {
         if !has_extension(backup.entries[index].path, ".db.xml") { continue }
 
-        let elements = bloodpbi.abf.read_elements(backup.read_entry(index)?, backup.entries[index].offset)?
-        let text = bloodpbi.abf.find_element_text(elements, "CompatibilityLevel") ?? ""
-        return std.num.parse_u64(text) ?? 0
+        return parse_compatibility_level(backup.read_entry(index)?, backup.entries[index].offset)?
     }
     0
+}
+
+priv fn parse_compatibility_level(bytes: [u8], offset: u64) -> u64 fails { bloodpbi.abf.Error } {
+    let elements = bloodpbi.abf.read_elements(bytes, offset)?
+    let text = bloodpbi.abf.find_element_text(elements, "CompatibilityLevel") ?? ""
+    std.num.parse_u64(text) ?? 0
 }

@@ -44,6 +44,13 @@ pub fn Catalog.open(bytes: [u8], limits: Limits) -> Catalog fails { Error, blood
     Catalog.open_at(bytes.len(), limits, { at, count => bytes[at..at + count].to_vec() })?
 }
 
+/// Lists the files of a DataModel part in memory and checks the whole compressed stream.
+pub fn Catalog.open_checked(bytes: [u8], limits: Limits) -> Catalog fails { Error, bloodpbi.xpress9.Error } {
+    let opened = open_image(bytes.len(), limits, true, { at, count => bytes[at..at + count].to_vec() })?
+    opened.catalog.tail = move opened.tail
+    opened.catalog
+}
+
 /// Lists the files of a DataModel part of part_bytes through read_at, which returns the count bytes
 /// at an offset of the part. The bytes of the files are not checked.
 pub fn Catalog.open_at(
@@ -100,6 +107,30 @@ pub fn CatalogCursor.read_entry_at(
     }
     if !catalog.has_compressed_entries { return stored }
     decode_entry(stored, entry.size, entry.offset)?
+}
+
+/// Reads up to the last max_bytes bytes of an entry through read_at. For backups whose entries are
+/// not compressed individually, the preceding bytes of the entry are never loaded.
+pub fn CatalogCursor.read_entry_tail_at(
+    mut cursor: CatalogCursor,
+    catalog: Catalog,
+    index: u64,
+    max_bytes: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error, E } {
+    if index >= catalog.entries.len() { fail Error { kind: .MissingEntry, at: 0 } }
+    if catalog.has_compressed_entries { return cursor.read_entry_at(catalog, index, read_at)? }
+
+    let entry = catalog.entries[index]
+    let count = std.num.min(entry.stored_bytes, max_bytes)
+    if count > catalog.max_entry_bytes { fail Error { kind: .TooLarge, at: entry.offset } }
+    if count == 0 { return [] }
+
+    let range = bloodpbi.xpress9.ByteRange { offset: entry.offset + (entry.stored_bytes - count), size: count }
+    if holds_range(catalog.tail, range) {
+        return view_part(catalog.tail.bytes, catalog.tail.offset, range).to_vec()
+    }
+    read_image(mut cursor.image, range, read_at)?
 }
 
 /// Reads the content of the entry that find_entry finds, from a part in memory.
