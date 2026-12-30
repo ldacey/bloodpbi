@@ -105,6 +105,9 @@ pytest: cabi cli wasm vpax-oracle
         tests/test_external_judges.py
         tests/test_vpax_judges.py
         tests/test_mit_corpus.py
+        tests/test_model_judges.py
+        tests/test_result_types.py
+        tests/test_m_library.py
         tests/test_phase2_rows.py
         tests/test_parquet_v2.py
         tests/test_arrow_c_stream.py

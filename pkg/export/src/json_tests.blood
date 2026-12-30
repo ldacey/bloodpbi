@@ -145,6 +145,7 @@ test "JSON Lines hold one parseable object on each line" {
         assert line.field("id")?.as_str()? == expressions[position].id
         assert line.field("source_lang")?.as_str()? == expressions[position].source_lang
         assert line.field("mode")?.as_str()? == expressions[position].mode
+        assert line.field("is_mode_decided")?.as_bool()? == expressions[position].is_mode_decided
         assert line.field("kind")?.as_str()? == expressions[position].kind
         assert line.field("table")?.as_str()? == expressions[position].table
         assert line.field("name")?.as_str()? == expressions[position].name

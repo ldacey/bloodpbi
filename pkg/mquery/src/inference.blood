@@ -1,0 +1,331 @@
+/// Infers whether a Power Query M query returns a table without running it.
+namespace bloodpbi.mquery
+
+/// The queries of one artifact. A name resolves in its own section first and then in the other one.
+pub struct Queries {
+    priv tree: Tree
+    priv shapes: Vec<Shape>
+    priv roots: Vec<u32>
+    priv limits: Limits
+}
+
+/// The section that a query belongs to: the expressions of a model or a DataMashup package.
+@derive(Copy, Eq, Show)
+pub enum Section {
+    Model
+    Mashup
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShapeKind {
+    Unvisited
+    Visiting
+    Table
+    Value
+    Null
+    Never
+    Unknown
+}
+
+/// What is known about the result of one node. The node is a literal or a function that later
+/// selections and calls can read. For an unknown result it is the parameter that is returned.
+/// The table is the #table call that a literal row belongs to.
+@derive(Copy, Eq, Show)
+priv struct Shape {
+    kind: ShapeKind
+    node: u32 = NONE
+    table: u32 = NONE
+}
+
+priv const UNKNOWN: Shape = Shape { kind: .Unknown }
+priv const SECTION_COUNT: u32 = 2
+
+pub fn Queries.new(limits: Limits) -> Queries {
+    let tree = new_tree()
+    for _section in 0..SECTION_COUNT {
+        let frame = new_frame(mut tree)
+        let _ = new_environment(mut tree, NONE, frame, NONE)
+    }
+    Queries { tree, shapes: [], roots: [], limits }
+}
+
+/// Adds a query and returns its position. A declared type other than Undecided is not inferred
+/// again. A text that does not parse or passes a limit has an undecided result.
+pub fn Queries.add(
+    mut queries: Queries,
+    section: Section,
+    name: str,
+    declared: ResultType,
+    expression: str,
+) -> u64 {
+    let environment = section_frame(section)
+    let body = if declared is .Table {
+        NONE
+    } else {
+        parse_query(mut queries.tree, expression, environment, queries.limits) catch { Malformed { .. } => NONE }
+    }
+    let root = add_node(mut queries.tree, Node { kind: .Query, type_code: declared, left: body })
+    let name_id = intern_name(mut queries.tree, name)
+    bind_name(mut queries.tree, environment, name_id, root)
+    queries.roots.push(root)
+    queries.roots.len() - 1
+}
+
+/// Whether a query returns a table, given every query added so far.
+pub fn Queries.result_type(mut queries: Queries, position: u64) -> ResultType {
+    let node_count = queries.tree.nodes.len()
+    if queries.shapes.len() != node_count { queries.shapes = Vec.filled(node_count, Shape { kind: .Unvisited }) }
+
+    let shape = shape_of(queries.tree, mut queries.shapes, queries.roots[position], queries.limits.depth)
+    match shape.kind {
+        .Table => .Table,
+        .Value | .Null => .Value,
+        .Never | .Unknown | .Unvisited | .Visiting => .Undecided,
+    }
+}
+
+priv fn section_frame(section: Section) -> u32 {
+    match section {
+        .Model => 0,
+        .Mashup => 1,
+    }
+}
+
+/// The shape of a node, computed once. A node that depends on itself is unknown.
+priv fn shape_of(tree: Tree, mut shapes: Vec<Shape>, node: u32, depth: u64) -> Shape {
+    if node == NONE || depth == 0 { return UNKNOWN }
+
+    let index = node.to_u64()
+    let known = shapes[index]
+    if known.kind is .Visiting { return UNKNOWN }
+    if !(known.kind is .Unvisited) { return known }
+
+    shapes[index] = Shape { kind: .Visiting }
+    let shape = compute_shape(tree, mut shapes, node, depth - 1)
+    shapes[index] = shape
+    shape
+}
+
+priv fn compute_shape(tree: Tree, mut shapes: Vec<Shape>, index: u32, depth: u64) -> Shape {
+    let node = tree.nodes[index.to_u64()]
+    match node.kind {
+        .Pending => UNKNOWN,
+        .Scalar | .Integer | .Text | .Intrinsic => Shape { kind: .Value },
+        .List | .Record | .Lambda | .TypeValue | .TableConstructor => Shape { kind: .Value, node: index },
+        .Null => Shape { kind: .Null },
+        .Raise => Shape { kind: .Never },
+        .Name => name_shape(tree, mut shapes, index, depth),
+        .Parameter => {
+            let shape = typed_shape(node.type_code)
+            if shape.kind is .Unknown { Shape { kind: .Unknown, node: index } } else { shape }
+        }
+        .Call => call_shape(tree, mut shapes, index, depth),
+        .Field => field_shape(tree, mut shapes, node, depth),
+        .Item => item_shape(tree, mut shapes, node, depth),
+        .Projection => {
+            let shape = shape_of(tree, mut shapes, node.left, depth)
+            if shape.kind is .Table || shape.kind is .Value { Shape { kind: shape.kind } } else { UNKNOWN }
+        }
+        .Choice => {
+            let shape = Shape { kind: .Never }
+            for position in 0..node.child_count.to_u64() {
+                let branch = tree.children[node.first_child.to_u64() + position]
+                shape = join_shapes(shape, shape_of(tree, mut shapes, branch, depth))
+            }
+            shape
+        }
+        .Ascription | .Query => ascribe_shape(shape_of(tree, mut shapes, node.left, depth), node.type_code),
+    }
+}
+
+priv fn typed_shape(type_code: ResultType) -> Shape {
+    match type_code {
+        .Table => Shape { kind: .Table },
+        .Value => Shape { kind: .Value },
+        .Undecided => UNKNOWN,
+    }
+}
+
+/// A shape after a declared type. The declared type decides, and the literal behind it stays.
+priv fn ascribe_shape(shape: Shape, type_code: ResultType) -> Shape {
+    match type_code {
+        .Undecided => shape,
+        .Table => Shape { kind: .Table, node: if shape.kind is .Table { shape.node } else { NONE } },
+        .Value => if shape.kind is .Value { shape } else { Shape { kind: .Value } },
+    }
+}
+
+/// The shape of an expression with two possible results. A null or a raised error does not count
+/// against the other result, and neither does an unknown result. A table and a value are unknown.
+priv fn join_shapes(left: Shape, right: Shape) -> Shape {
+    if left == right || right.kind is .Never { return left }
+    if left.kind is .Never { return right }
+    if left.kind is .Null { return right }
+    if right.kind is .Null { return left }
+    if left.kind is .Unknown { return Shape { kind: right.kind } }
+    if right.kind is .Unknown || left.kind == right.kind { return Shape { kind: left.kind } }
+    UNKNOWN
+}
+
+/// A shape read out of a structure, where a returned parameter no longer belongs to this call.
+priv fn detach_parameter(shape: Shape) -> Shape {
+    if shape.kind is .Unknown { UNKNOWN } else { shape }
+}
+
+priv fn name_shape(tree: Tree, mut shapes: Vec<Shape>, index: u32, depth: u64) -> Shape {
+    let node = tree.nodes[index.to_u64()]
+    if lookup(tree, node) is .Some(value) { return shape_of(tree, mut shapes, value, depth) }
+
+    match tree.symbols[node.name.to_u64()] {
+        .Unlisted => UNKNOWN,
+        _ => Shape { kind: .Value, node: index },
+    }
+}
+
+/// The node that a name refers to, from its own scope outward, or None for a library name.
+priv fn lookup(tree: Tree, node: Node) -> Option<u32> {
+    let section: u32 = 0
+    let next = node.left
+    while next != NONE {
+        let environment = tree.environments[next.to_u64()]
+        let is_hidden = environment.hidden_name == node.name && node.right == 0
+        if !is_hidden {
+            if bound_node(tree, environment.frame, node.name) is .Some(value) { return .Some(value) }
+        }
+        section = environment.frame
+        next = environment.parent
+    }
+    bound_node(tree, SECTION_COUNT - 1 - section, node.name)
+}
+
+priv fn field_shape(tree: Tree, mut shapes: Vec<Shape>, node: Node, depth: u64) -> Shape {
+    let operand = shape_of(tree, mut shapes, node.left, depth)
+    if operand.kind is .Table { return Shape { kind: .Value } }
+    if !(operand.kind is .Value) || operand.node == NONE { return UNKNOWN }
+
+    let literal = tree.nodes[operand.node.to_u64()]
+    let value: Option<u32> = if operand.table != NONE {
+        let columns = tree.nodes[operand.table.to_u64()].right
+        let position = bound_node(tree, columns, node.name) ?? NONE
+        child_node(tree, literal, position.to_u64())
+    } else if literal.kind is .Record {
+        bound_node(tree, literal.left, node.name)
+    } else {
+        .None
+    }
+    detach_parameter(shape_of(tree, mut shapes, value ?? NONE, depth))
+}
+
+priv fn item_shape(tree: Tree, mut shapes: Vec<Shape>, node: Node, depth: u64) -> Shape {
+    let operand = shape_of(tree, mut shapes, node.left, depth)
+    let selector = tree.nodes[node.right.to_u64()]
+    let position: Option<u64> = if selector.kind is .Integer { .Some(selector.left.to_u64()) } else { .None }
+    if operand.kind is .Table { return row_shape(tree, operand.node, position) }
+    if !(operand.kind is .Value) || operand.node == NONE || operand.table != NONE { return UNKNOWN }
+
+    let value = list_item(tree, operand.node, position)
+    detach_parameter(shape_of(tree, mut shapes, value ?? NONE, depth))
+}
+
+/// One row of a table, which is a record. A row of a #table call with literal rows stays readable.
+priv fn row_shape(tree: Tree, call: u32, position: Option<u64>) -> Shape {
+    let row = Shape { kind: .Value }
+    if call == NONE || tree.nodes[call.to_u64()].right == NONE { return row }
+
+    let .Some(rows) = child_node(tree, tree.nodes[call.to_u64()], 1) else { return row }
+    let .Some(cells) = list_item(tree, rows, position) else { return row }
+    if tree.nodes[cells.to_u64()].kind is .List { Shape { kind: .Value, node: cells, table: call } } else { row }
+}
+
+priv fn list_item(tree: Tree, index: u32, position: Option<u64>) -> Option<u32> {
+    let list = tree.nodes[index.to_u64()]
+    if !(list.kind is .List) || list.right != 0 { return .None }
+    let .Some(item) = position else { return .None }
+    child_node(tree, list, item)
+}
+
+priv fn call_shape(tree: Tree, mut shapes: Vec<Shape>, index: u32, depth: u64) -> Shape {
+    let call = tree.nodes[index.to_u64()]
+    if tree.nodes[call.left.to_u64()].kind is .Intrinsic { return Shape { kind: .Value } }
+
+    let function = shape_of(tree, mut shapes, call.left, depth)
+    if !(function.kind is .Value) || function.node == NONE { return UNKNOWN }
+
+    match tree.nodes[function.node.to_u64()].kind {
+        .TableConstructor => Shape { kind: .Table, node: index },
+        .Lambda => invoke_lambda(tree, mut shapes, function.node, call, depth),
+        .Name => invoke_library(tree, mut shapes, function.node, call, depth),
+        _ => UNKNOWN,
+    }
+}
+
+/// The result of a function written in M. A function that returns a parameter returns its argument.
+priv fn invoke_lambda(tree: Tree, mut shapes: Vec<Shape>, function: u32, call: Node, depth: u64) -> Shape {
+    let lambda = tree.nodes[function.to_u64()]
+    let body = ascribe_shape(shape_of(tree, mut shapes, lambda.left, depth), lambda.type_code)
+    if !(body.kind is .Unknown) || body.node == NONE { return body }
+
+    let parameter = tree.nodes[body.node.to_u64()]
+    if parameter.left != function { return UNKNOWN }
+    argument_shape(tree, mut shapes, call, parameter.right.to_u64(), depth)
+}
+
+priv fn argument_shape(
+    tree: Tree,
+    mut shapes: Vec<Shape>,
+    call: Node,
+    position: u64,
+    depth: u64,
+) -> Shape {
+    shape_of(tree, mut shapes, child_node(tree, call, position) ?? NONE, depth)
+}
+
+priv fn invoke_library(tree: Tree, mut shapes: Vec<Shape>, function: u32, call: Node, depth: u64) -> Shape {
+    let symbol = tree.symbols[tree.nodes[function.to_u64()].name.to_u64()]
+    match symbol {
+        .ReturnsTable => Shape { kind: .Table },
+        .ReturnsValue => Shape { kind: .Value },
+        .ReturnsRow | .ReturnsOrdered => {
+            if symbol is .ReturnsOrdered && call.child_count > 2 { return UNKNOWN }
+            let shape = Shape { kind: .Value }
+            for position in 1..call.child_count.to_u64() {
+                shape = join_shapes(shape, argument_shape(tree, mut shapes, call, position, depth))
+            }
+            Shape { kind: shape.kind }
+        }
+        .ReturnsFirst => argument_shape(tree, mut shapes, call, 0, depth),
+        .ReturnsAscribed => {
+            let named = argument_shape(tree, mut shapes, call, 1, depth)
+            ascribe_shape(argument_shape(tree, mut shapes, call, 0, depth), named_type(tree, named))
+        }
+        .ReturnsAccumulated => accumulated_shape(tree, mut shapes, call, depth),
+        .ReturnsAny | .Unlisted | .Constant | .TableType | .AnyType | .OtherType => UNKNOWN,
+    }
+}
+
+/// The type that a type value or a library name such as Table.Type names.
+priv fn named_type(tree: Tree, shape: Shape) -> ResultType {
+    if !(shape.kind is .Value) || shape.node == NONE { return .Undecided }
+
+    let node = tree.nodes[shape.node.to_u64()]
+    if node.kind is .TypeValue { return node.type_code }
+    if !(node.kind is .Name) { return .Undecided }
+    match tree.symbols[node.name.to_u64()] {
+        .TableType => .Table,
+        .OtherType => .Value,
+        _ => .Undecided,
+    }
+}
+
+/// The result of List.Accumulate, which is its seed or the last state that the accumulator returns.
+priv fn accumulated_shape(tree: Tree, mut shapes: Vec<Shape>, call: Node, depth: u64) -> Shape {
+    let seed = argument_shape(tree, mut shapes, call, 1, depth)
+    let accumulator = argument_shape(tree, mut shapes, call, 2, depth)
+    if accumulator.node == NONE { return Shape { kind: seed.kind } }
+
+    let lambda = tree.nodes[accumulator.node.to_u64()]
+    if !(lambda.kind is .Lambda) { return Shape { kind: seed.kind } }
+
+    let state = ascribe_shape(shape_of(tree, mut shapes, lambda.left, depth), lambda.type_code)
+    Shape { kind: join_shapes(seed, state).kind }
+}

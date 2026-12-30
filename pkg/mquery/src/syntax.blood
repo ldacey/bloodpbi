@@ -1,0 +1,703 @@
+/// Parses Power Query M expressions into a flat tree that keeps what decides a result type.
+namespace bloodpbi.mquery
+
+/// The index that stands for no node, no environment or no name.
+priv const NONE: u32 = std.u32.MAX
+
+/// The most tokens one query may have, the most tokens all queries may have together, and the
+/// deepest nesting of expressions and of references. A query past a limit is undecided.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub query_tokens: u64 = 262_144
+    pub total_tokens: u64 = 4_194_304
+    pub depth: u64 = 96
+}
+
+/// What the result of an expression or a type name is known to be.
+@derive(Copy, Eq, Show)
+pub enum ResultType {
+    Table
+    Value
+    Undecided
+}
+
+@derive(Copy, Eq, Show)
+priv enum NodeKind {
+    Pending
+    Scalar
+    Null
+    Raise
+    Integer
+    Text
+    List
+    Record
+    Name
+    Intrinsic
+    TableConstructor
+    Lambda
+    Parameter
+    Call
+    Field
+    Item
+    Projection
+    Choice
+    Ascription
+    TypeValue
+    Query
+}
+
+/// One node of the tree. The meaning of left and right depends on the kind:
+/// - Integer: left is the value.
+/// - Text: left is the byte offset of the literal.
+/// - List: right is 1 when an item is a range.
+/// - Record: left is the frame of its fields.
+/// - Name: left is the environment, and right is 1 after an at sign.
+/// - Lambda: left is the body.
+/// - Parameter: left is the lambda, and right is the position.
+/// - Call: left is the function, and right is the frame that maps #table column names to positions.
+/// - Field, Item, Projection, Ascription and Query: left is the operand, and right the selector.
+/// Children are the items, arguments or branches, and type_code is a declared or named type.
+@derive(Copy, Eq, Show)
+priv struct Node {
+    kind: NodeKind
+    type_code: ResultType = .Undecided
+    name: u32 = NONE
+    left: u32 = NONE
+    right: u32 = NONE
+    first_child: u32 = 0
+    child_count: u32 = 0
+}
+
+/// A set of names in scope. A frame holds the names, and the name whose own expression is being
+/// read is hidden unless an at sign precedes it.
+@derive(Copy, Eq, Show)
+priv struct Environment {
+    parent: u32
+    frame: u32
+    hidden_name: u32 = NONE
+}
+
+/// The trees of all queries, which share their names and environments.
+priv struct Tree {
+    nodes: Vec<Node> = []
+    children: Vec<u32> = []
+    environments: Vec<Environment> = []
+    name_ids: std.BTreeMap<str, u32>
+    symbols: Vec<LibrarySymbol> = []
+    bindings: std.BTreeMap<u64, u32>
+    frame_count: u32 = 0
+    token_count: u64 = 0
+}
+
+/// The position of the parser in one query. The token is the next one that no rule has read.
+@derive(Copy)
+priv struct Cursor {
+    token: Token
+    at: u64 = 0
+    tokens_left: u64
+    depth_left: u64
+}
+
+priv fn new_tree() -> Tree {
+    Tree { name_ids: std.BTreeMap.new(), bindings: std.BTreeMap.new() }
+}
+
+priv fn add_node(mut tree: Tree, node: Node) -> u32 {
+    tree.nodes.push(node)
+    (tree.nodes.len() - 1).to_u32()
+}
+
+priv fn add_children(mut tree: Tree, children: [u32]) -> u32 {
+    let first = tree.children.len().to_u32()
+    for child in children {
+        tree.children.push(child)
+    }
+    first
+}
+
+priv fn child_node(tree: Tree, node: Node, position: u64) -> Option<u32> {
+    if position >= node.child_count.to_u64() { return .None }
+    .Some(tree.children[node.first_child.to_u64() + position])
+}
+
+priv fn intern_name(mut tree: Tree, name: str) -> u32 {
+    if tree.name_ids.get_cloned(name) is .Some(known) { return known }
+
+    let id = tree.symbols.len().to_u32()
+    tree.symbols.push(library_symbol(name))
+    tree.name_ids.insert(name.clone(), id)
+    id
+}
+
+priv fn new_frame(mut tree: Tree) -> u32 {
+    tree.frame_count += 1
+    tree.frame_count - 1
+}
+
+priv fn new_environment(mut tree: Tree, parent: u32, frame: u32, hidden_name: u32) -> u32 {
+    tree.environments.push(Environment { parent, frame, hidden_name })
+    (tree.environments.len() - 1).to_u32()
+}
+
+priv fn bind_name(mut tree: Tree, frame: u32, name: u32, value: u32) {
+    tree.bindings.insert(binding_key(frame, name), value)
+}
+
+priv fn bound_node(tree: Tree, frame: u32, name: u32) -> Option<u32> {
+    tree.bindings.get_cloned(binding_key(frame, name))
+}
+
+priv fn binding_key(frame: u32, name: u32) -> u64 {
+    (frame.to_u64() << 32) | name.to_u64()
+}
+
+/// Parses one whole expression and returns its node.
+priv fn parse_query(mut tree: Tree, text: str, environment: u32, limits: Limits) -> u32 fails { Malformed } {
+    let tokens_left = std.num.min(limits.query_tokens, limits.total_tokens.saturating_sub(tree.token_count))
+    let start = Token { kind: .End, start: 0, end: 0 }
+    let cursor = Cursor { token: start, tokens_left, depth_left: limits.depth }
+    let budget = tokens_left
+    defer { tree.token_count += budget - cursor.tokens_left }
+
+    cursor.advance(text)?
+    let root = parse_expression(mut tree, text, mut cursor, environment)?
+    cursor.expect(text, .End)?
+    root
+}
+
+/// Reads the next token into the cursor and returns the one it replaces.
+priv fn Cursor.advance(mut cursor: Cursor, text: str) -> Token fails { Malformed } {
+    if cursor.tokens_left == 0 { fail Malformed { at: cursor.at } }
+
+    cursor.tokens_left -= 1
+    let passed = cursor.token
+    cursor.token = next_token(text, mut cursor.at)?
+    passed
+}
+
+priv fn Cursor.expect(mut cursor: Cursor, text: str, kind: TokenKind) -> Token fails { Malformed } {
+    if cursor.token.kind != kind { fail Malformed { at: cursor.token.start } }
+    if kind is .End { return cursor.token }
+    cursor.advance(text)?
+}
+
+priv fn Cursor.expect_word(mut cursor: Cursor, text: str, word: str) fails { Malformed } {
+    if !cursor.take_word(text, word)? { fail Malformed { at: cursor.token.start } }
+}
+
+priv fn Cursor.take_word(mut cursor: Cursor, text: str, word: str) -> bool fails { Malformed } {
+    if !cursor.token.is_word(text, word) { return false }
+    let _ = cursor.advance(text)?
+    true
+}
+
+priv fn Cursor.take(mut cursor: Cursor, text: str, kind: TokenKind) -> bool fails { Malformed } {
+    if cursor.token.kind != kind { return false }
+    let _ = cursor.advance(text)?
+    true
+}
+
+/// Reads the field name that follows the current token, which is a bracket or a comma.
+priv fn Cursor.take_field(mut cursor: Cursor, text: str, mut tree: Tree) -> u32 fails { Malformed } {
+    let name = take_field_name(text, mut cursor.at)?
+    let _ = cursor.advance(text)?
+    intern_name(mut tree, name)
+}
+
+priv fn parse_expression(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+) -> u32 fails { Malformed } {
+    if cursor.depth_left == 0 { fail Malformed { at: cursor.token.start } }
+    cursor.depth_left -= 1
+    defer { cursor.depth_left += 1 }
+
+    if cursor.token.is_word(text, "let") { return parse_let(mut tree, text, mut cursor, environment)? }
+    if cursor.token.is_word(text, "if") { return parse_if(mut tree, text, mut cursor, environment)? }
+    if cursor.token.is_word(text, "try") { return parse_try(mut tree, text, mut cursor, environment)? }
+    if cursor.token.is_word(text, "each") { return parse_each(mut tree, text, mut cursor, environment)? }
+    if cursor.take_word(text, "error")? {
+        let _ = parse_expression(mut tree, text, mut cursor, environment)?
+        return add_node(mut tree, Node { kind: .Raise })
+    }
+    if cursor.starts_function(text)? { return parse_function(mut tree, text, mut cursor, environment)? }
+    parse_operators(mut tree, text, mut cursor, environment, 1)?
+}
+
+/// Parses a let expression. Its members see each other in any order.
+priv fn parse_let(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    cursor.expect_word(text, "let")?
+    let frame = new_frame(mut tree)
+    while true {
+        let name = intern_name(mut tree, name_text(text, cursor.token)?)
+        let _ = cursor.advance(text)?
+        cursor.expect(text, .Equal)?
+        let inner = new_environment(mut tree, environment, frame, name)
+        let value = parse_expression(mut tree, text, mut cursor, inner)?
+        bind_name(mut tree, frame, name, value)
+        if !cursor.take(text, .Comma)? { break }
+    }
+    cursor.expect_word(text, "in")?
+    let body = new_environment(mut tree, environment, frame, NONE)
+    parse_expression(mut tree, text, mut cursor, body)?
+}
+
+/// Parses an if expression and the chain of else if branches after it.
+priv fn parse_if(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    let branches: Vec<u32> = []
+    while cursor.take_word(text, "if")? {
+        let _ = parse_expression(mut tree, text, mut cursor, environment)?
+        cursor.expect_word(text, "then")?
+        branches.push(parse_expression(mut tree, text, mut cursor, environment)?)
+        cursor.expect_word(text, "else")?
+    }
+    branches.push(parse_expression(mut tree, text, mut cursor, environment)?)
+    add_choice(mut tree, branches)
+}
+
+/// Parses a try expression. Without a handler its result is a record.
+priv fn parse_try(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    cursor.expect_word(text, "try")?
+    let guarded = parse_expression(mut tree, text, mut cursor, environment)?
+    if cursor.take_word(text, "otherwise")? {
+        let fallback = parse_expression(mut tree, text, mut cursor, environment)?
+        return add_choice(mut tree, [guarded, fallback])
+    }
+    if cursor.take_word(text, "catch")? {
+        let handler = parse_expression(mut tree, text, mut cursor, environment)?
+        let handled = add_node(mut tree, Node { kind: .Call, left: handler })
+        return add_choice(mut tree, [guarded, handled])
+    }
+    add_node(mut tree, Node { kind: .Scalar })
+}
+
+priv fn add_choice(mut tree: Tree, branches: [u32]) -> u32 {
+    let first_child = add_children(mut tree, branches)
+    add_node(mut tree, Node { kind: .Choice, first_child, child_count: branches.len().to_u32() })
+}
+
+/// Parses an each expression, which is a function of one parameter named _.
+priv fn parse_each(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    cursor.expect_word(text, "each")?
+    let frame = new_frame(mut tree)
+    let lambda = add_node(mut tree, Node { kind: .Pending })
+    let parameter = add_node(mut tree, Node { kind: .Parameter, left: lambda, right: 0 })
+    let name = intern_name(mut tree, "_")
+    bind_name(mut tree, frame, name, parameter)
+
+    let inner = new_environment(mut tree, environment, frame, NONE)
+    let body = parse_expression(mut tree, text, mut cursor, inner)?
+    tree.nodes[lambda.to_u64()] = Node { kind: .Lambda, left: body }
+    lambda
+}
+
+priv fn parse_function(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+) -> u32 fails { Malformed } {
+    cursor.expect(text, .OpenParen)?
+    let frame = new_frame(mut tree)
+    let lambda = add_node(mut tree, Node { kind: .Pending })
+    let position: u32 = 0
+    while !(cursor.token.kind is .CloseParen) {
+        let _ = cursor.take_word(text, "optional")?
+        let name = intern_name(mut tree, name_text(text, cursor.token)?)
+        let _ = cursor.advance(text)?
+        let type_code = cursor.take_ascription(text)?
+        let parameter = add_node(mut tree, Node { kind: .Parameter, type_code, left: lambda, right: position })
+        bind_name(mut tree, frame, name, parameter)
+        position += 1
+        if !cursor.take(text, .Comma)? { break }
+    }
+    cursor.expect(text, .CloseParen)?
+    let return_type = cursor.take_ascription(text)?
+    cursor.expect(text, .Arrow)?
+
+    let inner = new_environment(mut tree, environment, frame, NONE)
+    let body = parse_expression(mut tree, text, mut cursor, inner)?
+    tree.nodes[lambda.to_u64()] = Node { kind: .Lambda, type_code: return_type, left: body }
+    lambda
+}
+
+/// Whether the parenthesis at the cursor opens the parameters of a function.
+priv fn Cursor.starts_function(mut cursor: Cursor, text: str) -> bool fails { Malformed } {
+    if !(cursor.token.kind is .OpenParen) { return false }
+
+    let ahead = Cursor { token: cursor.token, at: cursor.at, tokens_left: cursor.tokens_left, depth_left: 0 }
+    defer { cursor.tokens_left = ahead.tokens_left }
+
+    let _ = ahead.advance(text)?
+    while !(ahead.token.kind is .CloseParen) {
+        let first = ahead.advance(text)?
+        if first.is_word(text, "optional") && is_name(ahead.token) { first = ahead.advance(text)? }
+        if !is_name(first) { return false }
+        let _ = ahead.take_ascription(text)?
+        if !ahead.take(text, .Comma)? && !(ahead.token.kind is .CloseParen) { return false }
+    }
+    let _ = ahead.advance(text)?
+    let _ = ahead.take_ascription(text)?
+    ahead.token.kind is .Arrow
+}
+
+priv fn is_name(token: Token) -> bool {
+    token.kind is .Name || token.kind is .QuotedName
+}
+
+/// Reads an optional as clause and returns the type that it names.
+priv fn Cursor.take_ascription(mut cursor: Cursor, text: str) -> ResultType fails { Malformed } {
+    if !cursor.take_word(text, "as")? { return .Undecided }
+    cursor.take_primitive_type(text)?
+}
+
+priv fn Cursor.take_primitive_type(mut cursor: Cursor, text: str) -> ResultType fails { Malformed } {
+    let _ = cursor.take_word(text, "nullable")?
+    let name = cursor.expect(text, .Name)?
+    if name.is_word(text, "table") { return .Table }
+    if name.is_word(text, "any") || name.is_word(text, "anynonnull") || name.is_word(text, "none") { return .Undecided }
+    .Value
+}
+
+/// The binary operators of M, with those of one precedence and one result together.
+@derive(Copy, Eq, Show)
+priv enum Operator {
+    Coalesce
+    Logical
+    TypeTest
+    Ascribe
+    Arithmetic
+    Concatenate
+    Metadata
+}
+
+/// The operator at the cursor with its precedence, from 1 for the loosest.
+priv fn Cursor.operator(cursor: Cursor, text: str) -> Option<(Operator, u64)> {
+    let token = cursor.token
+    match token.kind {
+        .Coalesce => .Some((.Coalesce, 1)),
+        .Equal => .Some((.Logical, 6)),
+        .Comparison => .Some((.Logical, 7)),
+        .Plus | .Minus => .Some((.Arithmetic, 8)),
+        .Ampersand => .Some((.Concatenate, 8)),
+        .Multiply => .Some((.Arithmetic, 9)),
+        .Name => {
+            if token.is_word(text, "or") { return .Some((.Logical, 2)) }
+            if token.is_word(text, "and") { return .Some((.Logical, 3)) }
+            if token.is_word(text, "is") { return .Some((.TypeTest, 4)) }
+            if token.is_word(text, "as") { return .Some((.Ascribe, 5)) }
+            if token.is_word(text, "meta") { return .Some((.Metadata, 10)) }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Parses operators that bind at least as tightly as a precedence.
+priv fn parse_operators(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+    lowest: u64,
+) -> u32 fails { Malformed } {
+    let left = parse_unary(mut tree, text, mut cursor, environment)?
+    while cursor.operator(text) is .Some((operator, precedence)) {
+        if precedence < lowest { break }
+
+        let _ = cursor.advance(text)?
+        if operator is .TypeTest || operator is .Ascribe {
+            let type_code = cursor.take_primitive_type(text)?
+            left = if operator is .TypeTest {
+                add_node(mut tree, Node { kind: .Scalar })
+            } else {
+                add_node(mut tree, Node { kind: .Ascription, type_code, left })
+            }
+            continue
+        }
+
+        let right = parse_operators(mut tree, text, mut cursor, environment, precedence + 1)?
+        left = match operator {
+            .Coalesce | .Concatenate => add_choice(mut tree, [left, right]),
+            .Metadata => left,
+            _ => add_node(mut tree, Node { kind: .Scalar }),
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    let is_scalar = false
+    while cursor.token.kind is .Plus || cursor.token.kind is .Minus || cursor.token.is_word(text, "not") {
+        is_scalar = true
+        let _ = cursor.advance(text)?
+    }
+
+    let operand = if cursor.token.is_word(text, "type") {
+        parse_type(mut tree, text, mut cursor, environment)?
+    } else {
+        parse_primary(mut tree, text, mut cursor, environment)?
+    }
+    if is_scalar { add_node(mut tree, Node { kind: .Scalar }) } else { operand }
+}
+
+/// Parses a type expression and keeps whether it names a table type.
+priv fn parse_type(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    cursor.expect_word(text, "type")?
+    while cursor.take_word(text, "nullable")? {}
+
+    let type_code: ResultType = .Undecided
+    if cursor.token.kind is .OpenBracket || cursor.token.kind is .OpenBrace {
+        cursor.skip_brackets(text)?
+        type_code = .Value
+    } else if cursor.token.kind is .Name {
+        let is_structured = cursor.token.is_word(text, "table") || cursor.token.is_word(text, "function")
+        type_code = cursor.take_primitive_type(text)?
+        if is_structured && cursor.token.is_open() { cursor.skip_brackets(text)? }
+        if cursor.take_word(text, "as")? {
+            while cursor.take_word(text, "nullable")? {}
+            if cursor.token.kind is .Name { let _ = cursor.advance(text)? }
+            if cursor.token.is_open() { cursor.skip_brackets(text)? }
+        }
+    } else {
+        let _ = parse_primary(mut tree, text, mut cursor, environment)?
+    }
+    add_node(mut tree, Node { kind: .TypeValue, type_code })
+}
+
+/// Moves past the bracketed text at the cursor.
+priv fn Cursor.skip_brackets(mut cursor: Cursor, text: str) fails { Malformed } {
+    let depth: u64 = 0
+    while true {
+        let token = cursor.advance(text)?
+        if token.kind is .End { fail Malformed { at: token.start } }
+        if token.is_open() { depth += 1 }
+        if token.is_close() { depth -= 1 }
+        if depth == 0 { return }
+    }
+}
+
+priv fn parse_primary(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+) -> u32 fails { Malformed } {
+    let operand = parse_operand(mut tree, text, mut cursor, environment)?
+    while true {
+        match cursor.token.kind {
+            .OpenParen => operand = parse_call(mut tree, text, mut cursor, environment, operand)?,
+            .OpenBrace => {
+                let _ = cursor.advance(text)?
+                let selector = parse_expression(mut tree, text, mut cursor, environment)?
+                cursor.expect(text, .CloseBrace)?
+                operand = add_node(mut tree, Node { kind: .Item, left: operand, right: selector })
+            }
+            .OpenBracket => operand = parse_selector(mut tree, text, mut cursor, operand)?,
+            .Question => {
+                let _ = cursor.advance(text)?
+            }
+            _ => return operand,
+        }
+    }
+    operand
+}
+
+priv fn parse_operand(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+) -> u32 fails { Malformed } {
+    let token = cursor.token
+    match token.kind {
+        .NumberLiteral => {
+            let _ = cursor.advance(text)?
+            let value = std.num.parse_u64(text[token.start..token.end]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return add_node(mut tree, Node { kind: .Scalar })
+            }
+            if value >= NONE.to_u64() { return add_node(mut tree, Node { kind: .Scalar }) }
+            add_node(mut tree, Node { kind: .Integer, left: value.to_u32() })
+        }
+        .TextLiteral => {
+            let _ = cursor.advance(text)?
+            let left = if token.start < NONE.to_u64() { token.start.to_u32() } else { NONE }
+            add_node(mut tree, Node { kind: .Text, left })
+        }
+        .Ellipsis => {
+            let _ = cursor.advance(text)?
+            add_node(mut tree, Node { kind: .Raise })
+        }
+        .Intrinsic => {
+            let _ = cursor.advance(text)?
+            let is_table = text[token.start..token.end] == "#table"
+            add_node(mut tree, Node { kind: if is_table { .TableConstructor } else { .Intrinsic } })
+        }
+        .OpenParen => {
+            let _ = cursor.advance(text)?
+            let inner = parse_expression(mut tree, text, mut cursor, environment)?
+            cursor.expect(text, .CloseParen)?
+            inner
+        }
+        .OpenBrace => parse_list(mut tree, text, mut cursor, environment)?,
+        .OpenBracket => parse_bracket(mut tree, text, mut cursor, environment)?,
+        .Name | .QuotedName | .At => parse_name(mut tree, text, mut cursor, environment)?,
+        _ => fail Malformed { at: token.start },
+    }
+}
+
+/// Parses a name, a literal keyword, or the name after a section name and an exclamation mark.
+priv fn parse_name(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    if cursor.take_word(text, "true")? || cursor.take_word(text, "false")? {
+        return add_node(mut tree, Node { kind: .Scalar })
+    }
+    if cursor.take_word(text, "null")? { return add_node(mut tree, Node { kind: .Null }) }
+
+    let is_inclusive = cursor.take(text, .At)?
+    let token = cursor.advance(text)?
+    if token.kind is .Name && is_keyword(text[token.start..token.end]) { fail Malformed { at: token.start } }
+    let scope = environment
+    if cursor.take(text, .Bang)? {
+        token = cursor.advance(text)?
+        while tree.environments[scope.to_u64()].parent != NONE {
+            scope = tree.environments[scope.to_u64()].parent
+        }
+    }
+    let name = intern_name(mut tree, name_text(text, token)?)
+    add_node(mut tree, Node { kind: .Name, name, left: scope, right: if is_inclusive { 1 } else { 0 } })
+}
+
+priv fn is_keyword(word: str) -> bool {
+    match word {
+        "and" | "as" | "each" | "else" | "error" | "if" | "in" | "is" | "let" | "meta" | "not" | "or" | "otherwise"
+            | "section" | "shared" | "then" | "try" | "type" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_list(mut tree: Tree, text: str, mut cursor: Cursor, environment: u32) -> u32 fails { Malformed } {
+    cursor.expect(text, .OpenBrace)?
+    let items: Vec<u32> = []
+    let has_range = false
+    while !(cursor.token.kind is .CloseBrace) {
+        items.push(parse_expression(mut tree, text, mut cursor, environment)?)
+        if cursor.take(text, .Range)? {
+            has_range = true
+            let _ = parse_expression(mut tree, text, mut cursor, environment)?
+        }
+        if !cursor.take(text, .Comma)? { break }
+    }
+    cursor.expect(text, .CloseBrace)?
+    let first_child = add_children(mut tree, items)
+    add_node(mut tree, Node {
+        kind: .List
+        right: if has_range { 1 } else { 0 }
+        first_child
+        child_count: items.len().to_u32()
+    })
+}
+
+/// Parses a record, or a field of the implicit parameter _ such as [Amount].
+priv fn parse_bracket(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+) -> u32 fails { Malformed } {
+    if starts_selector(text, cursor.at)? {
+        let name = intern_name(mut tree, "_")
+        let implicit = add_node(mut tree, Node { kind: .Name, name, left: environment, right: 0 })
+        return parse_selector(mut tree, text, mut cursor, implicit)?
+    }
+
+    let frame = new_frame(mut tree)
+    if peek_token(text, cursor.at)?.kind is .CloseBracket {
+        let _ = cursor.advance(text)?
+        let _ = cursor.advance(text)?
+        return add_node(mut tree, Node { kind: .Record, left: frame })
+    }
+    while true {
+        let name = cursor.take_field(text, mut tree)?
+        cursor.expect(text, .Equal)?
+        let inner = new_environment(mut tree, environment, frame, name)
+        let value = parse_expression(mut tree, text, mut cursor, inner)?
+        bind_name(mut tree, frame, name, value)
+        if !(cursor.token.kind is .Comma) { break }
+    }
+    cursor.expect(text, .CloseBracket)?
+    add_node(mut tree, Node { kind: .Record, left: frame })
+}
+
+/// Whether the text after an opening bracket selects fields instead of listing them.
+priv fn starts_selector(text: str, at: u64) -> bool fails { Malformed } {
+    let first = peek_token(text, at)?
+    if first.kind is .OpenBracket { return true }
+    if first.kind is .CloseBracket { return false }
+
+    let ahead = at
+    let _ = take_field_name(text, mut ahead)?
+    !(peek_token(text, ahead)?.kind is .Equal)
+}
+
+/// Parses a field selection such as [Data] or a projection such as [[Name], [Data]].
+priv fn parse_selector(mut tree: Tree, text: str, mut cursor: Cursor, operand: u32) -> u32 fails { Malformed } {
+    if peek_token(text, cursor.at)?.kind is .OpenBracket {
+        let _ = cursor.advance(text)?
+        while cursor.token.kind is .OpenBracket {
+            let _ = cursor.take_field(text, mut tree)?
+            cursor.expect(text, .CloseBracket)?
+            if !cursor.take(text, .Comma)? { break }
+        }
+        cursor.expect(text, .CloseBracket)?
+        return add_node(mut tree, Node { kind: .Projection, left: operand })
+    }
+
+    let name = cursor.take_field(text, mut tree)?
+    cursor.expect(text, .CloseBracket)?
+    add_node(mut tree, Node { kind: .Field, name, left: operand })
+}
+
+priv fn parse_call(
+    mut tree: Tree,
+    text: str,
+    mut cursor: Cursor,
+    environment: u32,
+    function: u32,
+) -> u32 fails { Malformed } {
+    cursor.expect(text, .OpenParen)?
+    let arguments: Vec<u32> = []
+    while !(cursor.token.kind is .CloseParen) {
+        arguments.push(parse_expression(mut tree, text, mut cursor, environment)?)
+        if !cursor.take(text, .Comma)? { break }
+    }
+    cursor.expect(text, .CloseParen)?
+
+    let is_table = tree.nodes[function.to_u64()].kind is .TableConstructor
+    let columns = if is_table && !arguments.is_empty() { bind_columns(mut tree, text, arguments[0])? } else { NONE }
+    let first_child = add_children(mut tree, arguments)
+    add_node(mut tree, Node {
+        kind: .Call
+        left: function
+        right: columns
+        first_child
+        child_count: arguments.len().to_u32()
+    })
+}
+
+/// Maps the column names of a #table call to their positions, when all of them are text literals.
+priv fn bind_columns(mut tree: Tree, text: str, columns: u32) -> u32 fails { Malformed } {
+    let list = tree.nodes[columns.to_u64()]
+    if !(list.kind is .List) { return NONE }
+
+    let frame = new_frame(mut tree)
+    for position in 0..list.child_count.to_u64() {
+        let item = tree.nodes[tree.children[list.first_child.to_u64() + position].to_u64()]
+        if !(item.kind is .Text) || item.left == NONE { return NONE }
+        let literal = peek_token(text, item.left.to_u64())?
+        let name = intern_name(mut tree, literal_text(text, literal)?)
+        bind_name(mut tree, frame, name, position.to_u32())
+    }
+    frame
+}

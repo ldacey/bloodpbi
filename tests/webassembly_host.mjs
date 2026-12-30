@@ -75,6 +75,9 @@ if (tableName === undefined) {
 } else if (tableName === "--inspect") {
   const hint = format ? copyText(format) : [0, 0];
   writeOutput(fillBuffer("bloodpbi_inspect_bytes_into", ...name, ...hint, ...input));
+} else if (tableName === "--expressions") {
+  const hint = format ? copyText(format) : [0, 0];
+  writeOutput(fillBuffer("bloodpbi_expressions_jsonl_into", ...name, ...hint, ...input));
 } else if (tableName === "--convert-bim") {
   const hint = format ? copyText(format) : [0, 0];
   writeOutput(fillBuffer("bloodpbi_convert_bim_into", ...name, ...hint, ...input));

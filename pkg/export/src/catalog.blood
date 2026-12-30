@@ -414,6 +414,7 @@ priv fn expressions_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
             text_column("name", rows, { row => row.name.clone() }),
             text_column("path", rows, { row => row.path.clone() }),
             text_column("expression", rows, { row => row.expression.clone() }),
+            flag_column("is_mode_decided", rows, { row => row.is_mode_decided }),
         ]
     }
 }

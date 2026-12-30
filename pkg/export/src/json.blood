@@ -172,6 +172,7 @@ pub fn to_expressions_jsonl(expressions: Vec<bloodpbi.audit.ExtractedExpression>
         put_text(mut json, "id", expression.id)
         put_text(mut json, "source_lang", expression.source_lang)
         put_text(mut json, "mode", expression.mode)
+        put_flag(mut json, "is_mode_decided", expression.is_mode_decided)
         put_text(mut json, "kind", expression.kind)
         put_text(mut json, "table", expression.table)
         put_text(mut json, "name", expression.name)

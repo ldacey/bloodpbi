@@ -32,7 +32,7 @@ priv fn expression_artifact() -> bloodpbi.model.Artifact {
         kind: .Pbix
         semantic_model: .Some(model)
         mashup: .Some(bloodpbi.model.MashupPackage {
-            queries: [bloodpbi.model.MashupQuery { name: "Sales", expression: "let Source = 2 in Source" }]
+            queries: [bloodpbi.model.MashupQuery { name: "Sales", expression: "let Source = #table({}, {}) in Source" }]
         })
     }
 }
@@ -43,7 +43,7 @@ test "extract_expressions covers every kind with its language and mode" {
         "${expression.source_lang} ${expression.mode} ${expression.kind} ${expression.path}" for expression in extracted
     ]
     assert labels == [
-        "m_query expr partition tables/Sales/partitions/Sales-m",
+        "m_query stmt partition tables/Sales/partitions/Sales-m",
         "dax expr calculatedTable tables/Sales/partitions/Sales-dax",
         "tsql stmt nativeQuery tables/Sales/partitions/Sales-sql",
         "dax expr calculatedColumn tables/Sales/columns/Margin",
@@ -51,7 +51,7 @@ test "extract_expressions covers every kind with its language and mode" {
         "dax expr calculationItem tables/Sales/calculationItems/YTD",
         "m_query expr sharedExpression expressions/Server",
         "dax expr rlsFilter roles/Region/tables/Sales",
-        "m_query expr mashupQuery mashup/queries/Sales",
+        "m_query stmt mashupQuery mashup/queries/Sales",
     ]
     assert extracted[2].expression == "select 1"
     assert extracted[4].expression == "SUM(Sales[Amount])"
@@ -141,4 +141,180 @@ test "extract_expressions includes report extension measures and visual calculat
     assert tail[0].expression == "[Total] * 0.9"
     assert tail[1].expression == "RUNNINGSUM([Total])"
     assert tail[2].id == "${tail[1].id}-2"
+}
+
+test "Power Query M expressions distinguish relational stmt queries from scalar expr entries" {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [bloodpbi.model.Table {
+            name: "Orders"
+            partitions: [bloodpbi.model.Partition {
+                name: "Orders-2025Q1"
+                kind: .PolicyRange
+                expression: "let Source = #table({}, {}) in Source"
+            }]
+            refresh_policy: .Some(bloodpbi.model.RefreshPolicy {
+                source_expression: "let Source = Table.SelectRows(RawOrders, each [OrderDate] >= RangeStart) in Source"
+                polling_expression: "let MaxDate = List.Max(RawOrders[ModifiedAt]) in MaxDate"
+            })
+        }]
+        expressions: [
+            bloodpbi.model.SharedExpression {
+                name: "SharedStaging"
+                expression: "let Source = #table({}, {}) in Source"
+                annotations: [bloodpbi.model.Annotation { name: "PBI_ResultType", value: "Table" }]
+            },
+            bloodpbi.model.SharedExpression {
+                name: "EnvironmentParam"
+                expression: "\"prod\" meta [IsParameterQuery=true, Type=\"Text\"]"
+                annotations: [bloodpbi.model.Annotation { name: "PBI_ResultType", value: "Text" }]
+            },
+            bloodpbi.model.SharedExpression {
+                name: "UnannotatedParam"
+                expression: "\"localhost\""
+            },
+            bloodpbi.model.SharedExpression {
+                name: "UnannotatedStagingTable"
+                expression: "let Source = #table({\"Id\"}, {{1}}) in Source"
+            },
+        ]
+    }
+    let mashup = bloodpbi.model.MashupPackage {
+        queries: [
+            bloodpbi.model.MashupQuery {
+                name: "TypedTable"
+                expression: "let Source = #table({}, {}) in Source"
+                result_type: "Table"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "TypedText"
+                expression: "\"Retail\""
+                result_type: "Text"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "TypedFunction"
+                expression: "(x as number) => x + 1"
+                result_type: "Function"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedParameter"
+                expression: "\"C:\\\\Data\" meta [IsParameterQuery=true, Type=\"Text\"]"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedScalarLet"
+                expression: "let Base = \"https://api.example.com\", Endpoint = Text.Trim(Base) & \"/v1\" in Endpoint"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedFunction"
+                expression: "(code as nullable text) => Text.Upper(Text.Trim(code))"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedTableFactory"
+                expression: "(yr as number) as table => #table({\"Year\"}, {{yr}})"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedScalarCall"
+                expression: "UntypedFunction(\"  emea  \")"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedTableCall"
+                expression: "UntypedTableFactory(2026)"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedRecord"
+                expression: "[Timeout = 30, Retries = 3]"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedTable"
+                expression: "let Source = #table({\"Id\"}, {{1}}) in Source"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedRowCount"
+                expression: "Table.RowCount(UntypedTable)"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedTableAlias"
+                expression: "UntypedTable"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedScalarAlias"
+                expression: "UntypedScalarLet"
+            },
+            bloodpbi.model.MashupQuery {
+                name: "UntypedEnumConstant"
+                expression: "LimitClauseKind.Top"
+            },
+        ]
+    }
+    let artifact = bloodpbi.model.Artifact {
+        kind: .Pbix
+        semantic_model: .Some(model)
+        mashup: .Some(mashup)
+    }
+    let extracted = extract_expressions(artifact)
+    assert ["${item.kind} ${item.mode} ${item.path}" for item in extracted] == [
+        "partition stmt tables/Orders/partitions/Orders-2025Q1",
+        "refreshPolicy stmt tables/Orders/refreshPolicy/sourceExpression",
+        "refreshPolicy expr tables/Orders/refreshPolicy/pollingExpression",
+        "sharedExpression stmt expressions/SharedStaging",
+        "sharedExpression expr expressions/EnvironmentParam",
+        "sharedExpression expr expressions/UnannotatedParam",
+        "sharedExpression stmt expressions/UnannotatedStagingTable",
+        "mashupQuery stmt mashup/queries/TypedTable",
+        "mashupQuery expr mashup/queries/TypedText",
+        "mashupQuery expr mashup/queries/TypedFunction",
+        "mashupQuery expr mashup/queries/UntypedParameter",
+        "mashupQuery expr mashup/queries/UntypedScalarLet",
+        "mashupQuery expr mashup/queries/UntypedFunction",
+        "mashupQuery expr mashup/queries/UntypedTableFactory",
+        "mashupQuery expr mashup/queries/UntypedScalarCall",
+        "mashupQuery stmt mashup/queries/UntypedTableCall",
+        "mashupQuery expr mashup/queries/UntypedRecord",
+        "mashupQuery stmt mashup/queries/UntypedTable",
+        "mashupQuery expr mashup/queries/UntypedRowCount",
+        "mashupQuery stmt mashup/queries/UntypedTableAlias",
+        "mashupQuery expr mashup/queries/UntypedScalarAlias",
+        "mashupQuery expr mashup/queries/UntypedEnumConstant",
+    ]
+}
+
+test "references to loaded tables and failed evaluations are inferred" {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [
+            bloodpbi.model.Table {
+                name: "Orders"
+                partitions: [bloodpbi.model.Partition { name: "Orders", kind: .M, expression: "Contoso.Load()" }]
+            },
+            bloodpbi.model.Table {
+                name: "Calendar"
+                partitions: [bloodpbi.model.Partition { name: "Calendar", kind: .Calculated, expression: "CALENDARAUTO()" }]
+            },
+        ]
+        expressions: [
+            bloodpbi.model.SharedExpression { name: "OrdersCopy", expression: "let Source = Orders in Source" },
+            bloodpbi.model.SharedExpression { name: "CalendarCopy", expression: "Calendar" },
+            bloodpbi.model.SharedExpression {
+                name: "Failed"
+                expression: "Table.TransformColumnTypes(Orders, {})"
+                annotations: [bloodpbi.model.Annotation { name: "PBI_ResultType", value: "Exception" }]
+            },
+        ]
+    }
+    let undecided_text = "let Source = Dynamics365BusinessCentral.ApiContentsWithOptions(E, C, A, []) in Source"
+    model.expressions.push(bloodpbi.model.SharedExpression { name: "Connector", expression: undecided_text.clone() })
+    let mashup = bloodpbi.model.MashupPackage {
+        queries: [
+            bloodpbi.model.MashupQuery { name: "Connector", expression: undecided_text }
+            bloodpbi.model.MashupQuery { name: "FailedRate", expression: "1.5", result_type: "Exception" }
+        ]
+    }
+    let artifact = bloodpbi.model.Artifact { kind: .Pbix, semantic_model: .Some(model), mashup: .Some(mashup) }
+    let modes = ["${item.name} ${item.mode} ${item.is_mode_decided}" for item in extract_expressions(artifact)]
+    assert modes[2..] == [
+        "OrdersCopy stmt true",
+        "CalendarCopy stmt false",
+        "Failed stmt true",
+        "Connector stmt false",
+        "Connector stmt false",
+        "FailedRate expr true",
+    ]
 }

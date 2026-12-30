@@ -566,20 +566,22 @@ def test_program_extracts_every_expression(artifact_paths: dict[str, Path], comm
     result = run_program(command_line_path, "expressions", artifact_paths["pbit"])
     expressions = read_json_lines(result.stdout)
 
-    assert sorted((entry["source_lang"], entry["kind"], entry["table"], entry["name"]) for entry in expressions) == [
-        ("dax", "calculatedColumn", DATE_TABLE_NAME, "Year"),
-        ("dax", "calculatedColumn", "Sales", "Margin"),
-        ("dax", "calculatedTable", DATE_TABLE_NAME, DATE_TABLE_NAME),
-        ("dax", "measure", "Sales", "Margin %"),
-        ("dax", "measure", "Sales", "Order Count"),
-        ("dax", "measure", "Sales", "Total Sales"),
-        ("dax", "rlsFilter", "Region", "Core Europe"),
-        ("m_query", "mashupQuery", "", "Sales"),
-        ("m_query", "mashupQuery", "", "SourceFolder"),
-        ("m_query", "mashupQuery", "", "Staging Orders"),
-        ("m_query", "partition", "Region", "Region"),
-        ("m_query", "partition", "Sales", "Sales"),
-        ("m_query", "sharedExpression", "", "SourceFolder"),
+    assert sorted(
+        (entry["source_lang"], entry["mode"], entry["kind"], entry["table"], entry["name"]) for entry in expressions
+    ) == [
+        ("dax", "expr", "calculatedColumn", DATE_TABLE_NAME, "Year"),
+        ("dax", "expr", "calculatedColumn", "Sales", "Margin"),
+        ("dax", "expr", "calculatedTable", DATE_TABLE_NAME, DATE_TABLE_NAME),
+        ("dax", "expr", "measure", "Sales", "Margin %"),
+        ("dax", "expr", "measure", "Sales", "Order Count"),
+        ("dax", "expr", "measure", "Sales", "Total Sales"),
+        ("dax", "expr", "rlsFilter", "Region", "Core Europe"),
+        ("m_query", "expr", "mashupQuery", "", "SourceFolder"),
+        ("m_query", "expr", "sharedExpression", "", "SourceFolder"),
+        ("m_query", "stmt", "mashupQuery", "", "Sales"),
+        ("m_query", "stmt", "mashupQuery", "", "Staging Orders"),
+        ("m_query", "stmt", "partition", "Region", "Region"),
+        ("m_query", "stmt", "partition", "Sales", "Sales"),
     ]
     assert len({entry["id"] for entry in expressions}) == len(expressions)
     assert all(entry["text"] == entry["expression"] for entry in expressions)
@@ -1042,10 +1044,10 @@ def test_dataflow_model_json_matches_across_cli_library_webassembly_and_tmdl(
     assert expressions_result.returncode == 0, expressions_result.stderr
     expressions = read_json_lines(expressions_result.stdout)
     assert expressions == extract_expressions(library, source)
-    assert [(entry["source_lang"], entry["kind"], entry["name"]) for entry in expressions] == [
-        ("m_query", "mashupQuery", "SourceFolder"),
-        ("m_query", "mashupQuery", "Staging Orders"),
-        ("m_query", "mashupQuery", "Sales"),
+    assert [(entry["source_lang"], entry["mode"], entry["kind"], entry["name"]) for entry in expressions] == [
+        ("m_query", "expr", "mashupQuery", "SourceFolder"),
+        ("m_query", "stmt", "mashupQuery", "Staging Orders"),
+        ("m_query", "stmt", "mashupQuery", "Sales"),
     ]
 
     catalog_dir = tmp_path / "catalog"
@@ -1274,6 +1276,7 @@ def test_report_extensions_visual_calculations_and_z_order_end_to_end(
                 "id": calculation_rows[0]["id"],
                 "source_lang": "dax",
                 "mode": "expr",
+                "is_mode_decided": True,
                 "kind": "visualCalculation",
                 "table": "",
                 "name": "Running Margin",
@@ -2415,12 +2418,22 @@ def test_lossless_tom_authoring_bim_to_tmdl_round_trip(
     assert normalize_tmsl(json.loads(re_emitted_bim.read_text(encoding="utf-8"))) == expected
 
     extracted = extract_expressions(library, bim_path)
-    extracted_kinds = {(entry["source_lang"], entry["kind"], entry["path"]) for entry in extracted}
-    assert ("dax", "calculationGroupSelection", "tables/Time Intelligence/calculationGroup/multipleOrEmptySelectionExpression") in extracted_kinds
-    assert ("dax", "calculationGroupSelection", "tables/Time Intelligence/calculationGroup/noSelectionExpression") in extracted_kinds
-    assert ("m_query", "refreshPolicy", "tables/Sales/refreshPolicy/sourceExpression") in extracted_kinds
-    assert ("m_query", "refreshPolicy", "tables/Sales/refreshPolicy/pollingExpression") in extracted_kinds
-    assert ("dax", "function", "functions/WeightedSales") in extracted_kinds
+    extracted_kinds = {(entry["source_lang"], entry["mode"], entry["kind"], entry["path"]) for entry in extracted}
+    assert (
+        "dax",
+        "expr",
+        "calculationGroupSelection",
+        "tables/Time Intelligence/calculationGroup/multipleOrEmptySelectionExpression",
+    ) in extracted_kinds
+    assert (
+        "dax",
+        "expr",
+        "calculationGroupSelection",
+        "tables/Time Intelligence/calculationGroup/noSelectionExpression",
+    ) in extracted_kinds
+    assert ("m_query", "stmt", "refreshPolicy", "tables/Sales/refreshPolicy/sourceExpression") in extracted_kinds
+    assert ("m_query", "expr", "refreshPolicy", "tables/Sales/refreshPolicy/pollingExpression") in extracted_kinds
+    assert ("dax", "expr", "function", "functions/WeightedSales") in extracted_kinds
 
     audit_report = audit_artifact(library, bim_path)
     unused_columns = {
@@ -2436,3 +2449,58 @@ def test_lossless_tom_authoring_bim_to_tmdl_round_trip(
         "Metric Parameter[Metric Order]",
     ):
         assert used not in unused_columns
+
+
+def test_standalone_pq_section_infers_relational_and_scalar_modes(
+    command_line_path: Path,
+    library: BloodPbiLibrary,
+    tmp_path: Path,
+) -> None:
+    """Standalone .pq section members without ResultType metadata infer stmt versus expr modes.
+
+    Args:
+        command_line_path: The command line program.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    pq_path = tmp_path / "standalone.pq"
+    pq_path.write_text(
+        "section Section1;\n"
+        'shared ApiBaseUrl = "https://api.example.com";\n'
+        "shared MaxRetries = 3;\n"
+        "shared CutoffDate = #date(2026, 1, 1);\n"
+        'shared Endpoint = let Path = "/v1/orders", Full = Text.Trim(ApiBaseUrl) & Path in Full;\n'
+        "shared NormalizeCode = (value as nullable text) => Text.Upper(Text.Trim(value));\n"
+        'shared BuildYearTable = (yr as number) as table => #table({"Year"}, {{yr}});\n'
+        'shared CleanRegion = NormalizeCode("  emea  ");\n'
+        "shared Year2026 = BuildYearTable(2026);\n"
+        "shared OptionsRecord = [Timeout = 30, Base = ApiBaseUrl];\n"
+        'shared AllowedRegions = {"EMEA", "AMER"};\n'
+        'shared Orders = let Source = #table({"OrderId", "Region"}, {{1, "EMEA"}}), '
+        "Filtered = Table.SelectRows(Source, each [OrderId] > 0) in Filtered;\n"
+        "shared OrderCount = Table.RowCount(Orders);\n"
+        "shared OrdersAlias = Orders;\n"
+        "shared EndpointAlias = Endpoint;\n",
+        encoding="utf-8",
+    )
+
+    result = run_program(command_line_path, "expressions", pq_path)
+    assert result.returncode == 0, result.stderr
+    cli_rows = read_json_lines(result.stdout)
+    assert cli_rows == extract_expressions(library, pq_path)
+    assert [(row["name"], row["mode"]) for row in cli_rows] == [
+        ("ApiBaseUrl", "expr"),
+        ("MaxRetries", "expr"),
+        ("CutoffDate", "expr"),
+        ("Endpoint", "expr"),
+        ("NormalizeCode", "expr"),
+        ("BuildYearTable", "expr"),
+        ("CleanRegion", "expr"),
+        ("Year2026", "stmt"),
+        ("OptionsRecord", "expr"),
+        ("AllowedRegions", "expr"),
+        ("Orders", "stmt"),
+        ("OrderCount", "expr"),
+        ("OrdersAlias", "stmt"),
+        ("EndpointAlias", "expr"),
+    ]

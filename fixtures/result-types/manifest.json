@@ -1,0 +1,115 @@
+{
+  "spdx": "MIT",
+  "samples": [
+    {
+      "file": "bcapps_finance.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-bcapps.txt",
+      "repository": "https://github.com/microsoft/BCApps",
+      "commit": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "upstream_path": "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 20488,
+      "sha256": "8be057beef7360b41925d3aa3f68e695e2f160f23fd643de68dc98e42e4b78bf"
+    },
+    {
+      "file": "bcapps_inventory.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-bcapps.txt",
+      "repository": "https://github.com/microsoft/BCApps",
+      "commit": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "upstream_path": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 6960,
+      "sha256": "fa1ad9b3f16a79d7fa2b062a08f697787943c7ab3c3e532eca3a02049da9f08b"
+    },
+    {
+      "file": "bcapps_manufacturing.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-bcapps.txt",
+      "repository": "https://github.com/microsoft/BCApps",
+      "commit": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "upstream_path": "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 8861,
+      "sha256": "e4038c5898d1b01b7bbe7e9d9e355a97195e69a598bb1a68880463b80ff948fc"
+    },
+    {
+      "file": "bcapps_projects.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-bcapps.txt",
+      "repository": "https://github.com/microsoft/BCApps",
+      "commit": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "upstream_path": "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 10568,
+      "sha256": "fcb1808a58c86e6aabe0a1cfdaa1d21069c6750efb277d24d80c768613724377"
+    },
+    {
+      "file": "bcapps_purchase.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-bcapps.txt",
+      "repository": "https://github.com/microsoft/BCApps",
+      "commit": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "upstream_path": "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 13808,
+      "sha256": "6c94376220ebf0d826477cb8346cb374f204e384962c39057b778015eb42a4ae"
+    },
+    {
+      "file": "bcapps_sales.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-bcapps.txt",
+      "repository": "https://github.com/microsoft/BCApps",
+      "commit": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "upstream_path": "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 16004,
+      "sha256": "8b3b88881eab2e8b3a3cdcd78fd2ecf81ae735919f12ac8543cf2a15b9274fe4"
+    },
+    {
+      "file": "log_analytics_engine.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-log-analytics.txt",
+      "repository": "https://github.com/microsoft/PowerBI-LogAnalytics-Template-Reports",
+      "commit": "787064bfc54f26c0af32e7f16b8de504effb8228",
+      "upstream_path": "PBIASEngine/src/SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 35927,
+      "sha256": "4a374a2c9ee03072847c3843c86a778d4ada4eb6fb50881d0acdb162fc7fb060"
+    },
+    {
+      "file": "log_analytics_fabric.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-log-analytics.txt",
+      "repository": "https://github.com/microsoft/PowerBI-LogAnalytics-Template-Reports",
+      "commit": "787064bfc54f26c0af32e7f16b8de504effb8228",
+      "upstream_path": "FabricASEngineAnalytics/src/SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 2231,
+      "sha256": "ddd40b829f0bfd01ac871fcc804f0ffb6c2d2c903d71a7d29f99ac8eb050bdc4"
+    },
+    {
+      "file": "analysis_services_sales.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-analysis-services.txt",
+      "repository": "https://github.com/microsoft/Analysis-Services",
+      "commit": "d3ccb5032c9029b097276b88412f7b61df6e73b8",
+      "upstream_path": "pbidevmode/fabricps-pbip/SamplePBIP/Sales.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 7713,
+      "sha256": "be7c5b9cd4edfd755f3280876ba854423119feecb4b5d4876d4508ad8136dbd3"
+    },
+    {
+      "file": "fabric_cli_salessense.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-ruiromano.txt",
+      "repository": "https://github.com/RuiRomano/fabric-cli-powerbi-cicd-sample",
+      "commit": "1df48c9cf7b56eccb6a646d49d95d8283d81dbbf",
+      "upstream_path": "src/SM_SalesSense.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 2844,
+      "sha256": "3ab76a9e3d7a8d57b25327eb21d969366a9072f27d8df38f2709480223498e83"
+    },
+    {
+      "file": "pbinextstep_sales.tmdl",
+      "spdx": "MIT",
+      "license_file": "LICENSE-ruiromano.txt",
+      "repository": "https://github.com/RuiRomano/workshops-pbinextstep2025",
+      "commit": "411b7061f9d6984dd1f0a497b44a04253ac25204",
+      "upstream_path": "src/Sales.SemanticModel/definition/expressions.tmdl",
+      "size_bytes": 8065,
+      "sha256": "6ccf3774e553ad855c1aa80ba8c901b7a8d54e33fb9ef5569b021bb92c3691d1"
+    }
+  ]
+}

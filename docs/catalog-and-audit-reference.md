@@ -256,12 +256,13 @@ Row grain: one row per non-blank extracted expression from `audit.extract_expres
 | 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
 | 1 | `id` | `Utf8` | Deterministic BLAKE3 identifier (`<kind>-<32-hex>`, suffixed `-2`, `-3` on collisions) |
 | 2 | `source_lang` | `Utf8` | `m_query`, `dax`, or `tsql` |
-| 3 | `mode` | `Utf8` | `expr` (M and DAX) or `stmt` (native T-SQL) |
+| 3 | `mode` | `Utf8` | `stmt` (native T-SQL and relational M queries or partitions) or `expr` (DAX and scalar M expressions), see [M Result Types](#m-result-types) |
 | 4 | `kind` | `Utf8` | One of the 13 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
 | 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions, DAX functions, mashup queries, and visual calculations) |
 | 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, calculation group selection property, refresh policy property, DAX function, role, shared expression, mashup query, or visual calculation) |
 | 7 | `path` | `Utf8` | Canonical artifact path to the expression owner |
 | 8 | `expression` | `Utf8` | Raw expression text |
+| 9 | `is_mode_decided` | `Boolean` | `false` when an M query has the mode `stmt` only because its result type is not known, otherwise `true` |
 
 ## Table Rows
 
@@ -343,27 +344,47 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 
 | `kind` | `source_lang` | `mode` | Source in Canonical Model | `path` Pattern |
 |---|---|---|---|---|
-| `partition` | `m_query` | `expr` | Table partitions with `kind` of `m` or `policyRange` | `tables/<table>/partitions/<partition>` |
+| `partition` | `m_query` | `stmt` | Table partitions with `kind` of `m` or `policyRange` | `tables/<table>/partitions/<partition>` |
 | `nativeQuery` | `tsql` | `stmt` | Table partitions with `kind` of `query` | `tables/<table>/partitions/<partition>` |
-| `sharedExpression` | `m_query` | `expr` | `semantic_model.expressions[]` | `expressions/<name>` |
-| `mashupQuery` | `m_query` | `expr` | `mashup.queries[]` (`Formulas/Section1.m`, Dataflow `pbi:mashup.document`, or `mashup.pq`) | `mashup/queries/<name>` |
+| `sharedExpression` | `m_query` | `expr` or `stmt` | `semantic_model.expressions[]` (see [M Result Types](#m-result-types)) | `expressions/<name>` |
+| `mashupQuery` | `m_query` | `stmt` or `expr` | `mashup.queries[]` (see [M Result Types](#m-result-types)) | `mashup/queries/<name>` |
 | `measure` | `dax` | `expr` | `semantic_model.tables[].measures[]` and non-duplicate `report.extension_measures[]` | `tables/<table>/measures/<measure>` or `report/extensions/tables/<table>/measures/<measure>` |
 | `calculatedColumn` | `dax` | `expr` | `semantic_model.tables[].columns[]` with non-blank `expression` | `tables/<table>/columns/<column>` |
 | `calculatedTable` | `dax` | `expr` | Table partitions with `kind` of `calculated` | `tables/<table>/partitions/<partition>` |
 | `calculationItem` | `dax` | `expr` | `semantic_model.tables[].calculation_items[]` | `tables/<table>/calculationItems/<item>` |
 | `calculationGroupSelection` | `dax` | `expr` | `semantic_model.tables[].calculation_group` (`multipleOrEmptySelectionExpression` and `noSelectionExpression`) | `tables/<table>/calculationGroup/<property>` |
-| `refreshPolicy` | `m_query` | `expr` | `semantic_model.tables[].refresh_policy` (`sourceExpression` and `pollingExpression`) | `tables/<table>/refreshPolicy/<property>` |
+| `refreshPolicy` | `m_query` | `stmt` or `expr` | `semantic_model.tables[].refresh_policy` (`stmt` for `sourceExpression`, `expr` for `pollingExpression`) | `tables/<table>/refreshPolicy/<property>` |
 | `function` | `dax` | `expr` | `semantic_model.functions[]` (DAX user-defined functions) | `functions/<name>` |
 | `rlsFilter` | `dax` | `expr` | `semantic_model.roles[].table_permissions[]` with non-blank `filter_expression` | `roles/<role>/tables/<table>` |
 | `visualCalculation` | `dax` | `expr` | `report.pages[].visuals[].calculations[]` (`NativeVisualCalculation`) | `report/pages/<page_id>/visuals/<visual_id>/calculations/<name>` |
 
 Partitions with `kind` of `none`, `entity`, `calculationGroup`, or `inferred` are not extracted.
 
+### M Result Types
+
+The mode of a shared expression or a mashup query follows its result type. A table gives `stmt`, and every other type gives `expr`. `pkg/mquery` decides the type in this order:
+
+1. **Stored type**: the `PBI_ResultType` annotation or the mashup `result_type`. `Exception` records a failed evaluation and `Any` names no type, so both are ignored.
+2. **Inferred type**: the query is parsed and its result is followed through names, calls, selections and operators, without running it.
+3. **Fallback**: a query that stays undecided gets `stmt` and `is_mode_decided = false`. The rule is the same for shared expressions and mashup queries.
+
+The inference applies these rules:
+
+- **Names** resolve by the scope rules of the M specification: `let` members and record fields see each other in any order, and a member hides itself unless `@` precedes it. After that a name resolves to a query of the same section, a table that the model loads from M, a query of the other section, and last a library symbol.
+- **Library calls** take the return type that Microsoft publishes for the function (`fixtures/m-library/symbols.json`). A function declared `any` is undecided unless the `refinements` list of that file quotes documentation that settles it. A name that the library does not list, such as a custom connector, is undecided.
+- **Calls to M functions** take the declared return type or the type of the body. A function that returns its parameter returns the argument.
+- **Selections** read record, list and `#table` literals. A row of a table is a record and a column is a list. Any other field is undecided, so a navigation step such as `Source{[Schema="dbo", Item="Orders"]}[Data]` is undecided when it is the last step.
+- **Two possible results** (`if`, `try`, `??` and `&`): a `null`, an `error` or an undecided side does not count against the other side. A table on one side and another type on the other side is undecided.
+
+A query is also undecided when it does not parse, has more than 262,144 tokens, nests expressions or references deeper than 96 levels, or comes after the first 4,194,304 tokens of the artifact. Each query is parsed once and each part of it is decided once, so the time grows with the size of the text.
+
+`tests/test_result_types.py` removes the stored result types from the MIT-licensed samples and compares the inferred modes with them. `stmt` is the fallback because the only undecided queries among those samples are navigation steps that Power BI stored as `Table`, and because `bloodglot batch` also assumes `stmt` without a mode.
+
 ### JSONL vs Catalog Fields
 
-Each line emitted by `bloodpbi expressions` (and `bloodpbi_expressions_jsonl_into`) contains nine fields:
+Each line emitted by `bloodpbi expressions` (and `bloodpbi_expressions_jsonl_into`) contains ten fields:
 
-- `id`, `source_lang`, `mode`, `kind`, `table`, `name`, `path`, `expression`, and `text`
+- `id`, `source_lang`, `mode`, `is_mode_decided`, `kind`, `table`, `name`, `path`, `expression`, and `text`
 
 The `text` key repeats `expression` so the output pipes directly into `bloodglot batch` without transformation. In the `expressions` catalog table (`export-catalog`), `artifact_name` is added at ordinal 0, `table` is named `table_name`, and the duplicate `text` column is omitted.
 

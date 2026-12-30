@@ -1,0 +1,69 @@
+/// Decides whether each Power Query M query of an artifact is relational.
+namespace bloodpbi.audit
+
+/// How an expression translates: as a statement that returns a relation or as a scalar expression.
+/// An M query whose result type cannot be decided is translated as a statement.
+@derive(Copy, Eq, Show)
+priv enum ExpressionMode {
+    Statement
+    Expression
+    UndecidedStatement
+}
+
+/// The M queries of an artifact with the positions of its shared expressions and mashup queries.
+priv struct ArtifactQueries {
+    queries: bloodpbi.mquery.Queries
+    first_shared: u64
+    first_mashup: u64
+}
+
+/// Collects the loaded tables, shared expressions and mashup queries that M names can refer to.
+priv fn collect_queries(artifact: bloodpbi.model.Artifact, limits: bloodpbi.mquery.Limits) -> ArtifactQueries {
+    let queries = bloodpbi.mquery.Queries.new(limits)
+    let first_shared: u64 = 0
+    let first_mashup: u64 = 0
+    if artifact.semantic_model is .Some(model) {
+        for table in model.tables {
+            if table.partitions.any({ partition => partition.kind is .M || partition.kind is .PolicyRange }) {
+                let _ = queries.add(.Model, table.name, .Table, "")
+                first_shared += 1
+            }
+        }
+        for shared in model.expressions {
+            let _ = queries.add(.Model, shared.name, shared_result_type(shared), shared.expression)
+        }
+        first_mashup = first_shared + model.expressions.len()
+    }
+    if artifact.mashup is .Some(package) {
+        for query in package.queries {
+            let _ = queries.add(.Mashup, query.name, declared_result_type(query.result_type), query.expression)
+        }
+    }
+    ArtifactQueries { queries, first_shared, first_mashup }
+}
+
+priv fn shared_result_type(shared: bloodpbi.model.SharedExpression) -> bloodpbi.mquery.ResultType {
+    for annotation in shared.annotations {
+        if bloodpbi.model.eq_ignore_ascii_case(annotation.name.trim(), "PBI_ResultType") {
+            return declared_result_type(annotation.value)
+        }
+    }
+    .Undecided
+}
+
+/// The meaning of a stored result type. Exception records a failed evaluation and Any names no type.
+priv fn declared_result_type(result_type: str) -> bloodpbi.mquery.ResultType {
+    match bloodpbi.model.to_ascii_lower(result_type.trim()) {
+        "" | "exception" | "any" => .Undecided,
+        "table" => .Table,
+        _ => .Value,
+    }
+}
+
+priv fn query_mode(mut artifact_queries: ArtifactQueries, position: u64) -> ExpressionMode {
+    match artifact_queries.queries.result_type(position) {
+        .Table => .Statement,
+        .Value => .Expression,
+        .Undecided => .UndecidedStatement,
+    }
+}

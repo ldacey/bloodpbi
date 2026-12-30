@@ -1,0 +1,6 @@
+/// Power Query M scanner, parser and result type inference. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.mquery"
+    caps: []
+    test_caps: []
+}

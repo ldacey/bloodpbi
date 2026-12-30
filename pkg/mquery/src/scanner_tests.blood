@@ -1,0 +1,101 @@
+namespace bloodpbi.mquery
+
+priv fn token_texts(text: str) -> Vec<str> fails { Malformed } {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while true {
+        let token = next_token(text, mut at)?
+        if token.kind is .End { return found }
+        let kind = "${token.kind}".replace("TokenKind.", "")
+        found.push("$kind ${text[token.start..token.end]}")
+    }
+    found
+}
+
+/// Whether the scanner reaches the end of a text, with every token after the one before it.
+priv fn scan_to_end(text: str, mut at: u64) -> bool {
+    while at < text.len() {
+        let before = at
+        let token = next_token(text, mut at) catch { Malformed { .. } => return false }
+        assert token.start >= before && token.end == at && at > before
+    }
+    true
+}
+
+priv fn scan_failure(text: str) -> Option<Malformed> {
+    let _ = token_texts(text) catch { failure => return .Some(failure) }
+    .None
+}
+
+test "tokens follow the lexical grammar" {
+    let text = "\u{FEFF}let // a; b\n x.y = #\"a \"\"b\"/* [ */{1..2, .5e-3, 0xFF}?? #table(null)\u{A0}<> @f!g ... => #!\"v\""
+    assert token_texts(text)? == [
+        "Name let",
+        "Name x.y",
+        "Equal =",
+        "QuotedName #\"a \"\"b\"",
+        "OpenBrace {",
+        "NumberLiteral 1",
+        "Range ..",
+        "NumberLiteral 2",
+        "Comma ,",
+        "NumberLiteral .5e-3",
+        "Comma ,",
+        "NumberLiteral 0xFF",
+        "CloseBrace }",
+        "Coalesce ??",
+        "Intrinsic #table",
+        "OpenParen (",
+        "Name null",
+        "CloseParen )",
+        "Comparison <>",
+        "At @",
+        "Name f",
+        "Bang !",
+        "Name g",
+        "Ellipsis ...",
+        "Arrow =>",
+        "TextLiteral #!\"v\"",
+    ]
+}
+
+test "a letter outside ASCII is part of a name and a space outside ASCII ends it" {
+    assert token_texts("Größe\u{3000}名前.x")? == ["Name Größe", "Name 名前.x"]
+}
+
+test "unterminated literals and comments fail at their start" {
+    assert scan_failure("a \"b") == .Some(Malformed { at: 2 })
+    assert scan_failure("a #\"b\"\"") == .Some(Malformed { at: 3 })
+    assert scan_failure("a /* b *") == .Some(Malformed { at: 2 })
+}
+
+test "names and literals decode their escapes" {
+    let quoted = "#\"Q#(tab)1#(#)(x) \"\"2\"\"\""
+    assert name_text(quoted, peek_token(quoted, 0)?)? == "Q\t1#(x) \"2\""
+
+    let literal = "\"a#(cr,lf)b\""
+    assert literal_text(literal, peek_token(literal, 0)?)? == "a\r\nb"
+}
+
+test "a field name keeps spaces, keywords and digits" {
+    let text = "Order Date of 2024 ] #\"in\" ="
+    let at: u64 = 0
+    assert take_field_name(text, mut at)? == "Order Date of 2024"
+    assert next_token(text, mut at)?.kind == .CloseBracket
+    assert take_field_name(text, mut at)? == "in"
+    assert next_token(text, mut at)?.kind == .Equal
+}
+
+test "every text scans to its end or fails" (seed: u64) {
+    let alphabet = ["a", ".", "1", "\"", "#", "(", ")", "/", "*", " ", "é", "\u{A0}", "=", ">", "!", "0x", "e+", ","]
+    let state = seed + 1
+    let text = ""
+    for _index in 0..200 {
+        state = state * 1103515245 % 2147483648 + 12345
+        text.push(alphabet[state / 65536 % alphabet.len()])
+    }
+
+    let at: u64 = 0
+    let is_scanned = scan_to_end(text, mut at)
+    assert at <= text.len() && (!is_scanned || at == text.len())
+}

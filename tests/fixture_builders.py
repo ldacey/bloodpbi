@@ -1338,6 +1338,26 @@ def build_segment_metadata(row_count: int, distinct_count: int) -> bytes:
     )
 
 
+def build_metadata_database(tables: dict[str, list[JsonObject]]) -> bytes:
+    """Builds a metadata.sqlitedb with one table for each entry.
+
+    Args:
+        tables: The rows of each metadata table, where every row of a table has the same columns.
+    """
+    connection = sqlite3.connect(":memory:")
+    for table_name, rows in tables.items():
+        column_names = ", ".join(f"[{name}]" for name in rows[0])
+        placeholders = ", ".join("?" for _ in rows[0])
+        connection.execute(f"CREATE TABLE [{table_name}] ({column_names})")
+        connection.executemany(
+            f"INSERT INTO [{table_name}] VALUES ({placeholders})", [tuple(row.values()) for row in rows]
+        )
+    connection.commit()
+    content = connection.serialize()
+    connection.close()
+    return content
+
+
 def build_database_xml(compatibility_level: int) -> bytes:
     """Builds the database definition file of a backup.
 

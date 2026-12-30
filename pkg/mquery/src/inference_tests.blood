@@ -1,0 +1,194 @@
+namespace bloodpbi.mquery
+
+/// The result type of the last query of a model.
+priv fn last_type(queries: [(str, str)], limits: Limits) -> ResultType {
+    let added = Queries.new(limits)
+    let position: u64 = 0
+    for (name, expression) in queries {
+        position = added.add(.Model, name, .Undecided, expression)
+    }
+    added.result_type(position)
+}
+
+priv fn type_of(expression: str) -> ResultType {
+    last_type([("Query", expression.clone())], Limits {})
+}
+
+/// Fails on the first expression that does not have the expected result type.
+priv fn assert_types(expected: ResultType, expressions: [str]) needs { std.test.Asserts } {
+    for expression in expressions {
+        std.test.assert_eq(expression, type_of(expression), expected)
+    }
+}
+
+test "a function behind a let, parentheses, metadata or an alias resolves at its call" {
+    let clean = ("Clean", "let Source = (t as text) => Text.Upper(t) in Source")
+    assert last_type([clean, ("Region", "Clean(\"emea\")")], Limits {}) == .Value
+
+    let wrapped = ("Load", "let Source = ((t as table) as table => t) meta [A = 1], Alias = Source in Alias")
+    assert last_type([wrapped, ("Orders", "Load(null)")], Limits {}) == .Table
+}
+
+test "a function that returns its parameter returns the argument" {
+    let pick = ("Pick", "(Orders) => Orders")
+    let orders = ("Orders", "#table({}, {})")
+    assert last_type([orders.clone(), pick.clone(), ("Label", "Pick(\"x\")")], Limits {}) == .Value
+    assert last_type([orders.clone(), pick.clone(), ("Copy", "Pick(Orders)")], Limits {}) == .Table
+    assert last_type([pick, ("Missing", "Pick(Contoso.Load())")], Limits {}) == .Undecided
+}
+
+test "let members and record fields see each other in any order" {
+    assert_types(.Value, [
+        "let Result = Label, Label = \"x\" in Result",
+        "let Orders = #table({}, {}), Result = let Orders = \"x\", Copy = Orders in Copy in Result",
+        "[B = A, A = 1][B]",
+    ])
+    assert_types(.Table, ["[B = A, A = #table({}, {})][B]"])
+}
+
+test "a member hides itself but not the outer name in its own expression" {
+    assert_types(.Table, ["let A = #table({}, {}) in let A = A in A"])
+    assert_types(.Undecided, ["let A = @A in A", "let A = B, B = A in A"])
+}
+
+test "a selection reads literals and leaves unknown fields undecided" {
+    assert_types(.Value, [
+        "#table({\"Id\"}, {{1}}){0}[Id]",
+        "#table({\"Id\"}, {{1}})[Id]",
+        "#table({\"Id\"}, {{1}}){0}",
+        "Csv.Document(null){[Id = 1]}",
+        "{#table({}, {}), 1}{1}",
+        "[A = 1, B = 2][[A]]",
+    ])
+    assert_types(.Table, [
+        "#table({\"Name\", \"Data\"}, {{\"a\", #table({}, {})}}){0}[Data]",
+        "[A = #table({}, {})][A]?",
+        "Csv.Document(null)[[A], [B]]",
+    ])
+    assert_types(.Undecided, [
+        "let Source = SharePoint.Tables(\"https://x\", [ApiVersion = 15]), T = Source{[Id = \"guid\"]}[Items] in T",
+        "Sql.Database(\"s\", \"d\"){[Schema = \"dbo\", Item = \"T\"]}[Data]",
+        "#table({\"Id\"}, {{1}}){[Id = 1]}[Id]",
+        "#table({\"Id\"}, {{1}}){7}[Id]",
+        "{1..3, #table({}, {})}{3}",
+        "[A = 1][B]",
+    ])
+}
+
+test "both branches of a choice count and an unknown branch does not" {
+    assert_types(.Table, [
+        "try Contoso.Load() otherwise #table({\"Id\"}, {})",
+        "try #table({}, {}) catch (e) => Contoso.Load(e)",
+        "try error \"x\" catch () => #table({}, {})",
+        "if A then null else if B then error \"x\" else #table({}, {})",
+        "null ?? #table({}, {})",
+        "Contoso.Load() & #table({}, {})",
+        "(let Loop = (n) => if n > 0 then @Loop(n - 1) else #table({\"Id\"}, {}) in Loop)(3)",
+    ])
+    assert_types(.Undecided, ["if A then 1 else #table({}, {})", "if A then null else Contoso.Load()", "error \"x\""])
+}
+
+test "operators and literals are values" {
+    assert_types(.Value, [
+        "null",
+        "\"prod\" meta [IsParameterQuery = true, Type = \"Text\"]",
+        "each #table({}, {})",
+        "(yr as number) as table => #table({\"Year\"}, {{yr}})",
+        "not true or 1 < 2 and #table({}, {}) = null",
+        "#table({}, {}) is table",
+        "-#duration(1, 0, 0, 0) * 2",
+        "type table [Order Date = date, optional Amount = number, ...]",
+        "type function (a as text, optional b as {number}) as [A = text]",
+        "try #table({}, {})",
+        "Text.Trim(\"a\") & \"/v1\"",
+        "Section1!Missing as text",
+    ])
+}
+
+test "a declared type decides over an unknown operand" {
+    assert_types(.Table, ["Contoso.Load() as table", "Contoso.Load() as nullable table", "((x) as table => x)(1)"])
+    assert_types(.Value, ["Contoso.Load() as record", "((x as text) => x)(Contoso.Load())"])
+    assert_types(.Undecided, ["Contoso.Load() as any", "((x as any) => x)(Contoso.Load())"])
+}
+
+test "library functions whose result follows their arguments" {
+    assert_types(.Table, [
+        "List.Accumulate({\"a\"}, #table({\"Id\"}, {{1}}), (s, c) => Table.AddColumn(s, c, each null))",
+        "List.Accumulate({\"a\"}, null, (s, c) => Table.FromValue(c))",
+        "Value.ReplaceType(Contoso.Load(), type table [Id = number])",
+        "Value.As(Contoso.Load(), Table.Type)",
+        "Value.ReplaceType(#table({}, {}), Contoso.Type)",
+        "Value.RemoveMetadata(Value.ReplaceMetadata(#table({}, {}), []))",
+        "let F = Table.FirstN in F(Contoso.Load(), 5)",
+    ])
+    assert_types(.Value, [
+        "List.Accumulate({1}, 0, (s, c) => s + c)",
+        "List.Max(Orders[ModifiedAt])",
+        "Table.First(Contoso.Load(), null)",
+        "Table.Max(Contoso.Load(), \"Id\")",
+    ])
+    assert_types(.Undecided, [
+        "List.Max(Tables, null, Table.RowCount)",
+        "Table.First(Contoso.Load(), #table({}, {}))",
+        "List.Accumulate({1}, 0, (s, c) => #table({}, {}))",
+    ])
+}
+
+test "sections resolve their own names before the names of the other section" {
+    let queries = Queries.new(Limits {})
+    let _ = queries.add(.Model, "Orders", .Table, "")
+    let _ = queries.add(.Mashup, "Orders", .Value, "")
+    let _ = queries.add(.Mashup, "Q\t1", .Undecided, "\"x\"")
+    let model = queries.add(.Model, "A", .Undecided, "let Source = Orders in Source")
+    let mashup = queries.add(.Mashup, "B", .Undecided, "Orders")
+    let other = queries.add(.Model, "C", .Undecided, "#\"Q#(tab)1\"")
+    let qualified = queries.add(.Model, "D", .Undecided, "let Orders = 1 in Section1!Orders")
+    assert queries.result_type(model) == .Table
+    assert queries.result_type(mashup) == .Value
+    assert queries.result_type(other) == .Value
+    assert queries.result_type(qualified) == .Table
+}
+
+test "text that does not parse is undecided" {
+    assert_types(.Undecided, ["", "let x = 1 in", "#table({}, {}", "1 2", "let = 1 in 1", "\"a", "(a b)", "in", "}"])
+}
+
+test "a query past a limit is undecided and the queries after it are not" {
+    let limits = Limits { query_tokens: 32, total_tokens: 64, depth: 8 }
+    let queries = Queries.new(limits)
+    let long = queries.add(.Model, "Long", .Undecided, "{${std.text.repeat("1,", 40)}1}")
+    let short = queries.add(.Model, "Short", .Undecided, "{1, 2}")
+    let nested = queries.add(.Model, "Nested", .Undecided, "((((((((1))))))))")
+    let late = queries.add(.Model, "Late", .Undecided, "{1, 2, 3, 4, 5, 6, 7, 8, 9}")
+    assert queries.result_type(long) == .Undecided
+    assert queries.result_type(short) == .Value
+    assert queries.result_type(nested) == .Undecided
+    assert queries.result_type(late) == .Undecided
+}
+
+test "a chain of aliases past the depth limit is undecided" {
+    let limits = Limits { depth: 8 }
+    let chain = "let A0 = 1"
+    for index in 1..20 {
+        chain.push(", A$index = A${index - 1}")
+    }
+    assert last_type([("Q", "$chain in A2")], limits) == .Value
+    assert last_type([("Q", "$chain in A19")], limits) == .Undecided
+}
+
+test "a query that many others name is read once" {
+    let queries = Queries.new(Limits { total_tokens: 6_000 })
+    let _ = queries.add(.Model, "Big", .Undecided, "{${std.text.repeat("1,", 1_000)}1}")
+    let last: u64 = 0
+    for index in 0..500 {
+        last = queries.add(.Model, "A$index", .Undecided, "Big")
+    }
+    assert queries.result_type(last) == .Value
+}
+
+test "the default limits accept deep nesting without exhausting the stack" {
+    let depth = Limits {}.depth
+    let nested = "${std.text.repeat("(1+", depth - 1)}1${std.text.repeat(")", depth - 1)}"
+    assert type_of(nested) == .Value
+    assert type_of("(1+$nested)") == .Undecided
+}

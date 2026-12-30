@@ -16,6 +16,7 @@ from cabi_harness import (
     convert_to_tmdl,
     diff_artifacts,
     export_vpax,
+    extract_expressions,
     inspect_artifact,
 )
 
@@ -133,6 +134,36 @@ def build_minimal_metadata() -> dict[str, list[dict[str, Any]]]:
             {"ID": 21, "TableID": 11, "ExplicitName": "Amount", "ExplicitDataType": 10, "Type": 1},
         ],
     }
+
+
+@pytest.mark.parametrize(("result_type", "mode"), [("Table", "stmt"), ("Text", "expr")])
+def test_shared_expression_mode_follows_its_result_type(
+    result_type: str, mode: str, library: BloodPbiLibrary, tmp_path: Path
+) -> None:
+    """A shared expression of a .pbix file takes its mode from its PBI_ResultType annotation.
+
+    Args:
+        result_type: The result type that Power BI Desktop stored.
+        mode: The expected mode.
+        library: The open library.
+        tmp_path: The folder of this test.
+    """
+    tables = build_minimal_metadata() | {
+        "Expression": [{"ID": 30, "ModelID": 1, "Name": "Staging", "Kind": 0, "Expression": "Source"}],
+        "Annotation": [
+            {
+                "ID": 40,
+                "ObjectID": 30,
+                "ObjectType": EXPRESSION_OBJECT_TYPE,
+                "Name": "PBI_ResultType",
+                "Value": result_type,
+            }
+        ],
+    }
+    pbix_path = write_metadata_pbix(tmp_path / "model.pbix", tables)
+
+    extracted = extract_expressions(library, pbix_path)
+    assert [(entry["path"], entry["mode"]) for entry in extracted] == [("expressions/Staging", mode)]
 
 
 def test_table_level_security_survives_tmsl_tmdl_and_vpax(library: BloodPbiLibrary, tmp_path: Path) -> None:

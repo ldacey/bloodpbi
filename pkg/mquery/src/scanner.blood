@@ -1,0 +1,361 @@
+/// Splits Power Query M text into tokens, as the lexical grammar of the M specification defines them.
+namespace bloodpbi.mquery
+
+/// The kind of one token. End marks the end of the text.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Name
+    QuotedName
+    Intrinsic
+    TextLiteral
+    NumberLiteral
+    OpenParen
+    CloseParen
+    OpenBracket
+    CloseBracket
+    OpenBrace
+    CloseBrace
+    Comma
+    Semicolon
+    Equal
+    Arrow
+    Coalesce
+    Question
+    At
+    Bang
+    Ampersand
+    Comparison
+    Plus
+    Minus
+    Multiply
+    Range
+    Ellipsis
+    Other
+    End
+}
+
+/// One token as a range of byte offsets into the text.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u64
+    pub end: u64
+}
+
+/// An unterminated literal or comment, an unknown escape, or a missing name, at a byte offset.
+@derive(Copy, Eq, Show)
+pub struct Malformed {
+    pub at: u64
+}
+
+/// Whether a token is an unquoted name with this text.
+pub fn Token.is_word(token: Token, text: str, word: str) -> bool {
+    token.kind is .Name && token.end - token.start == word.len() && text.matches_at(token.start, word)
+}
+
+/// Whether a token opens a parenthesis, bracket or brace.
+pub fn Token.is_open(token: Token) -> bool {
+    token.kind is .OpenParen || token.kind is .OpenBracket || token.kind is .OpenBrace
+}
+
+/// Whether a token closes a parenthesis, bracket or brace.
+pub fn Token.is_close(token: Token) -> bool {
+    token.kind is .CloseParen || token.kind is .CloseBracket || token.kind is .CloseBrace
+}
+
+/// Reads the token after any space and comments, and moves past it.
+pub fn next_token(text: str, mut at: u64) -> Token fails { Malformed } {
+    skip_trivia(text, mut at)?
+    let start = at
+    if at == text.len() { return Token { kind: .End, start, end: at } }
+
+    let kind = scan_token(text, mut at)?
+    Token { kind, start, end: at }
+}
+
+/// Reads the next token without moving.
+pub fn peek_token(text: str, at: u64) -> Token fails { Malformed } {
+    let ahead = at
+    next_token(text, mut ahead)?
+}
+
+/// The text of a name, with the quotes and escapes of a quoted name decoded.
+pub fn name_text(text: str, token: Token) -> str fails { Malformed } {
+    match token.kind {
+        .Name => text[token.start..token.end].clone(),
+        .QuotedName => decode_literal(text, token.start + 1)?,
+        _ => fail Malformed { at: token.start },
+    }
+}
+
+/// The value of a text literal token.
+pub fn literal_text(text: str, token: Token) -> str fails { Malformed } {
+    if !(token.kind is .TextLiteral) || text.byte(token.start) != '"' { fail Malformed { at: token.start } }
+    decode_literal(text, token.start)?
+}
+
+/// Reads a field name, which may hold spaces, keywords and leading digits, and moves past it.
+pub fn take_field_name(text: str, mut at: u64) -> str fails { Malformed } {
+    let first = next_token(text, mut at)?
+    if first.kind is .QuotedName { return name_text(text, first)? }
+    if !is_field_name_part(first) { fail Malformed { at: first.start } }
+
+    let end = first.end
+    while true {
+        let part = peek_token(text, at)?
+        if !is_field_name_part(part) { break }
+        end = part.end
+        at = part.end
+    }
+    text[first.start..end].clone()
+}
+
+priv fn is_field_name_part(token: Token) -> bool {
+    token.kind is .Name || token.kind is .NumberLiteral
+}
+
+priv fn scan_token(text: str, mut at: u64) -> TokenKind fails { Malformed } {
+    let byte = text.byte(at)
+    if is_name_start(byte) {
+        scan_name(text, mut at)
+        return .Name
+    }
+    if std.text.is_ascii_digit(byte) || (byte == '.' && std.text.is_ascii_digit(peek_byte(text, at + 1))) {
+        scan_number(text, mut at)
+        return .NumberLiteral
+    }
+    if byte == '"' {
+        skip_literal(text, mut at)?
+        return .TextLiteral
+    }
+    if byte == '#' { return scan_hash(text, mut at)? }
+
+    let next = peek_byte(text, at + 1)
+    if byte == '.' && next == '.' {
+        let is_ellipsis = peek_byte(text, at + 2) == '.'
+        at += if is_ellipsis { 3 } else { 2 }
+        return if is_ellipsis { .Ellipsis } else { .Range }
+    }
+    let pair: Option<TokenKind> = match byte {
+        '=' if next == '>' => .Some(.Arrow),
+        '?' if next == '?' => .Some(.Coalesce),
+        '<' if next == '=' || next == '>' => .Some(.Comparison),
+        '>' if next == '=' => .Some(.Comparison),
+        _ => .None,
+    }
+    if pair is .Some(kind) {
+        at += 2
+        return kind
+    }
+
+    at += 1
+    match byte {
+        '(' => .OpenParen,
+        ')' => .CloseParen,
+        '[' => .OpenBracket,
+        ']' => .CloseBracket,
+        '{' => .OpenBrace,
+        '}' => .CloseBrace,
+        ',' => .Comma,
+        ';' => .Semicolon,
+        '=' => .Equal,
+        '?' => .Question,
+        '@' => .At,
+        '!' => .Bang,
+        '&' => .Ampersand,
+        '<' | '>' => .Comparison,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' | '/' => .Multiply,
+        _ => .Other,
+    }
+}
+
+/// Reads a quoted name, a verbatim literal or an intrinsic such as #table at its number sign.
+priv fn scan_hash(text: str, mut at: u64) -> TokenKind fails { Malformed } {
+    let next = peek_byte(text, at + 1)
+    if next == '"' {
+        at += 1
+        skip_literal(text, mut at)?
+        return .QuotedName
+    }
+    if next == '!' && peek_byte(text, at + 2) == '"' {
+        at += 2
+        skip_literal(text, mut at)?
+        return .TextLiteral
+    }
+
+    at += 1
+    if !std.text.is_ascii_alpha(next) { return .Other }
+    while std.text.is_ascii_alpha(peek_byte(text, at)) {
+        at += 1
+    }
+    .Intrinsic
+}
+
+/// Moves past a name, whose dots each start another part.
+priv fn scan_name(text: str, mut at: u64) {
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte >= 128 {
+            let decoded = std.text.decode_char(text, at)
+            if std.text.is_whitespace(decoded.c) { return }
+            at += decoded.len
+        } else if std.text.is_ascii_alnum(byte) || byte == '_' {
+            at += 1
+        } else if byte == '.' && is_name_start(peek_byte(text, at + 1)) {
+            at += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn scan_number(text: str, mut at: u64) {
+    let marker = peek_byte(text, at + 1)
+    if text.byte(at) == '0' && (marker == 'x' || marker == 'X') {
+        at += 2
+        while std.text.is_ascii_hexdigit(peek_byte(text, at)) {
+            at += 1
+        }
+        return
+    }
+
+    skip_digits(text, mut at)
+    if peek_byte(text, at) == '.' && std.text.is_ascii_digit(peek_byte(text, at + 1)) {
+        at += 1
+        skip_digits(text, mut at)
+    }
+    let exponent = peek_byte(text, at)
+    if exponent != 'e' && exponent != 'E' { return }
+
+    let sign = peek_byte(text, at + 1)
+    let digits_at = if sign == '+' || sign == '-' { at + 2 } else { at + 1 }
+    if std.text.is_ascii_digit(peek_byte(text, digits_at)) {
+        at = digits_at
+        skip_digits(text, mut at)
+    }
+}
+
+priv fn skip_digits(text: str, mut at: u64) {
+    while std.text.is_ascii_digit(peek_byte(text, at)) {
+        at += 1
+    }
+}
+
+/// Moves past a text literal at its opening quote.
+priv fn skip_literal(text: str, mut at: u64) fails { Malformed } {
+    let start = at
+    at += 1
+    while at < text.len() {
+        let quote = std.bytes.find_byte(text, at, text.len(), '"')
+        if quote == text.len() { break }
+        at = quote + 1
+        if peek_byte(text, at) != '"' { return }
+        at += 1
+    }
+    fail Malformed { at: start }
+}
+
+/// Decodes the escapes of a text literal at its opening quote.
+priv fn decode_literal(text: str, start: u64) -> str fails { Malformed } {
+    let decoded = std.bytes.Bytes.new()
+    let at = start + 1
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '"' {
+            at += 1
+            if peek_byte(text, at) != '"' { return std.bytes.Bytes.into_str_lossy(move decoded) }
+        }
+        if byte == '#' && peek_byte(text, at + 1) == '(' {
+            push_escape(text, mut at, mut decoded)?
+        } else {
+            decoded.push_byte(byte)
+            at += 1
+        }
+    }
+    fail Malformed { at: start }
+}
+
+/// Decodes one #(...) escape, which may list several characters.
+priv fn push_escape(text: str, mut at: u64, mut decoded: std.bytes.Bytes) fails { Malformed } {
+    let start = at
+    let from = at + 2
+    let end = std.bytes.find_byte(text, from, text.len(), ')')
+    if end == text.len() { fail Malformed { at: start } }
+
+    let names = text[from..end].clone()
+    for part in names.split(",") {
+        let name = part.trim()
+        match name {
+            "cr" => decoded.push_byte('\r'),
+            "lf" => decoded.push_byte('\n'),
+            "tab" => decoded.push_byte('\t'),
+            "#" => decoded.push_byte('#'),
+            _ => {
+                let .Some(scalar) = parse_hex_scalar(name) else { fail Malformed { at: start } }
+                let _ = decoded.push_scalar(scalar)
+            }
+        }
+    }
+    at = end + 1
+}
+
+priv fn parse_hex_scalar(digits: str) -> Option<u32> {
+    if digits.len() != 4 && digits.len() != 8 { return .None }
+
+    let scalar: u32 = 0
+    for index in 0..digits.len() {
+        let .Some(nibble) = std.enc.hex_nibble(digits.byte(index)) else { return .None }
+        scalar = (scalar << 4) | nibble.to_u32()
+    }
+    if scalar > 0x10_FFFF { return .None }
+    .Some(scalar)
+}
+
+/// Moves past space, comments and a leading byte order mark.
+priv fn skip_trivia(text: str, mut at: u64) fails { Malformed } {
+    if at == 0 && text.starts_with("\u{FEFF}") { at = 3 }
+    while at < text.len() {
+        let byte = text.byte(at)
+        if std.bytes.is_space(byte) {
+            at += 1
+        } else if byte >= 128 {
+            let decoded = std.text.decode_char(text, at)
+            if !std.text.is_whitespace(decoded.c) { return }
+            at += decoded.len
+        } else if byte == '/' && peek_byte(text, at + 1) == '/' {
+            while at < text.len() && text.byte(at) != '\n' && text.byte(at) != '\r' {
+                at += 1
+            }
+        } else if byte == '/' && peek_byte(text, at + 1) == '*' {
+            skip_delimited_comment(text, mut at)?
+        } else {
+            return
+        }
+    }
+}
+
+priv fn skip_delimited_comment(text: str, mut at: u64) fails { Malformed } {
+    let start = at
+    at += 2
+    while at < text.len() {
+        let star = std.bytes.find_byte(text, at, text.len(), '*')
+        if star == text.len() { break }
+        at = star + 1
+        if peek_byte(text, at) == '/' {
+            at += 1
+            return
+        }
+    }
+    fail Malformed { at: start }
+}
+
+/// The byte at an offset, or NUL past the end.
+priv fn peek_byte(text: str, at: u64) -> u8 {
+    if at < text.len() { text.byte(at) } else { 0 }
+}
+
+priv fn is_name_start(byte: u8) -> bool {
+    std.text.is_ascii_alpha(byte) || byte == '_' || byte >= 128
+}

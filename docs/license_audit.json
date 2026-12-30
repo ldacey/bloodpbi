@@ -41,7 +41,7 @@
       "name": "microsoft/BCApps",
       "url": "https://github.com/microsoft/BCApps",
       "spdx": "MIT",
-      "scope": "TMDL culture and model files written by Power BI Desktop, read for translation and queryGroup syntax"
+      "scope": "TMDL culture and model files written by Power BI Desktop, read for translation and queryGroup syntax, and expressions.tmdl files copied to fixtures/result-types for their stored result types"
     },
     {
       "name": "microsoft/finops-toolkit",
@@ -53,7 +53,25 @@
       "name": "microsoft/Analysis-Services",
       "url": "https://github.com/microsoft/Analysis-Services",
       "spdx": "MIT",
-      "scope": "Sample PBIP model.tmdl read for queryGroup and data source version syntax"
+      "scope": "Sample PBIP model.tmdl read for queryGroup and data source version syntax, and expressions.tmdl copied to fixtures/result-types for its stored result types"
+    },
+    {
+      "name": "microsoft/PowerBI-LogAnalytics-Template-Reports",
+      "url": "https://github.com/microsoft/PowerBI-LogAnalytics-Template-Reports",
+      "spdx": "MIT",
+      "scope": "expressions.tmdl files copied to fixtures/result-types for their stored result types"
+    },
+    {
+      "name": "RuiRomano/fabric-cli-powerbi-cicd-sample",
+      "url": "https://github.com/RuiRomano/fabric-cli-powerbi-cicd-sample",
+      "spdx": "MIT",
+      "scope": "expressions.tmdl copied to fixtures/result-types for its stored result types"
+    },
+    {
+      "name": "RuiRomano/workshops-pbinextstep2025",
+      "url": "https://github.com/RuiRomano/workshops-pbinextstep2025",
+      "spdx": "MIT",
+      "scope": "expressions.tmdl copied to fixtures/result-types for its stored result types"
     },
     {
       "name": "microsoft/pbiworkshops",
@@ -138,6 +156,18 @@
       "url": "https://github.com/microsoft/powerbi-desktop-samples",
       "spdx": "MIT",
       "scope": "Official Microsoft Power BI Desktop .pbix sample corpus (2018 through 2026 Revamp) used for black-box end-to-end verification"
+    },
+    {
+      "name": "Microsoft Learn Power Query M Language Specification and Function Reference",
+      "url": "https://learn.microsoft.com/en-us/powerquery-m/power-query-m-language-specification",
+      "spdx": "MS-DOCS",
+      "scope": "M lexical structure, operator precedence, let and record scoping, type grammar and standard library return types"
+    },
+    {
+      "name": "microsoft/vscode-powerquery",
+      "url": "https://github.com/microsoft/vscode-powerquery",
+      "spdx": "MIT",
+      "scope": "server/src/library standard-enUs.json and sdk-enUs.json read for the declared type of every library symbol, with the names and types copied to fixtures/m-library/symbols.json"
     },
     {
       "name": "Apache Parquet Format Specification (parquet.thrift and PageIndex)",
