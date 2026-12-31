@@ -279,12 +279,14 @@ def test_arguments_follow_the_c_signature(monkeypatch: pytest.MonkeyPatch) -> No
     library.convert_bim("a", "", b"")
     library.export_vpax("a", "", b"")
     library.diff_bytes("a", "pbix", b"before", "b", "pbit", b"after")
+    library.rewrite_pbir_json(b"[]", b"{}")
 
     assert [name for name, _ in handle.calls] == list(cabi_harness.INPUT_COUNTS)
     assert handle.calls[0][1] == shared_arguments
     assert handle.calls[3][1] == (b"a", 1, b"pbit", 4, b"d", 1, b"roles", 5)
     assert handle.calls[5][1] == (b"a", 1, b"pbit", 4, b"d", 1, b"ipc", 3)
     assert handle.calls[9][1] == (b"a", 1, b"pbix", 4, b"before", 6, b"b", 1, b"pbit", 4, b"after", 5)
+    assert handle.calls[10][1] == (b"[]", 2, b"{}", 2)
     for function_name, inputs in handle.calls:
         assert len(getattr(handle, function_name).argtypes) == len(inputs) + 2
 

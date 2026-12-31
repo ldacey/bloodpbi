@@ -83,6 +83,9 @@ if (tableName === undefined) {
   writeOutput(fillBuffer("bloodpbi_convert_bim_into", ...name, ...hint, ...input));
 } else if (tableName === "--vpax") {
   writeOutput(fillBuffer("bloodpbi_export_vpax_into", ...name, 0, 0, ...input));
+} else if (tableName === "--rewrite-pbir") {
+  const mapBytes = copyIn(readFileSync(format));
+  writeOutput(fillBuffer("bloodpbi_rewrite_pbir_json_into", ...input, ...mapBytes));
 } else {
   streamTable(name, input);
 }

@@ -106,6 +106,17 @@ pub enum Command {
         @cli.Command(positional: true, help: "The newer file or project folder")
         after_path: str
     }
+    /// Rewrite a PBIR report definition using a JSON rename map
+    RewriteReport {
+        @cli.Command(value_name: "FILE", help: "The JSON mapping file")
+        map: str
+        @cli.Command(value_name: "DIR", help: "The folder to write the rewritten report to")
+        out_dir: Option<str>
+        @cli.Command(help: "Rewrite modified report files in place")
+        in_place: bool
+        @cli.Command(positional: true, help: "A PBIR report folder or .pbip project")
+        path: str
+    }
 }
 
 /// Runs one command and returns its exit status.
@@ -181,6 +192,23 @@ priv fn run_command(
             let after = load_artifact(after_path)?
             print_line(bloodpbi.export.to_diff_json(bloodpbi.export.diff_artifacts(before, after)))?
         }
+        .RewriteReport { map, out_dir, in_place, path } => {
+            let has_out_dir = out_dir.is_some()
+            if has_out_dir == in_place { fail .RewriteOutputMode }
+            let spec = read_rewrite_map_file(map)?
+            let report_folder = locate_pbir_report_folder(path)?
+            let original = read_folder_relative(report_folder)?
+            let rewritten = bloodpbi.pbir.rewrite_files(original.view_of(), spec) catch {
+                cause => fail .RewriteReport { path: report_folder.clone(), cause }
+            }
+            if out_dir is .Some(target_dir) {
+                let definition = std.path.join_in(std.path.host_flavor(), target_dir, "definition")
+                if std.sys.Fs.exists(definition)? { fail .OutputExists { path: definition } }
+                write_files(target_dir, rewritten)?
+            } else {
+                write_changed_files(report_folder, original, rewritten)?
+            }
+        }
     }
     STATUS_OK
 }
@@ -221,6 +249,24 @@ priv fn write_files(
         written.push("$path\n")
     }
     print_text(written)?
+}
+
+/// Writes only files whose bytes changed in place and prints each modified path.
+priv fn write_changed_files(
+    out_dir: str,
+    original: [bloodpbi.model.VirtualFile],
+    rewritten: [bloodpbi.model.VirtualFile],
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let written = ""
+    for index in 0..rewritten.len() {
+        if index < original.len() && rewritten[index].bytes == original[index].bytes { continue }
+        let path = join_host_relative(flavor, out_dir, rewritten[index].path)
+        std.sys.Fs.make_dir_all(host_parent_or(flavor, path, "."))?
+        std.sys.Fs.write_atomic(path, rewritten[index].bytes)?
+        written.push("$path\n")
+    }
+    if !written.is_empty() { print_text(written)? }
 }
 
 priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

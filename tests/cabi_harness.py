@@ -58,6 +58,7 @@ INPUT_COUNTS = {
     "bloodpbi_convert_bim_into": 3,
     "bloodpbi_export_vpax_into": 3,
     "bloodpbi_diff_bytes_into": 6,
+    "bloodpbi_rewrite_pbir_json_into": 2,
 }
 
 ERROR_MESSAGES = {
@@ -381,6 +382,15 @@ class BloodPbiLibrary:
             encode_text(after_kind_hint),
             after_data,
         )
+
+    def rewrite_pbir_json(self, files_json: BinaryInput, map_json: BinaryInput) -> bytes:
+        """Rewrites a PBIR report JSON file list using a JSON rename map.
+
+        Args:
+            files_json: UTF-8 JSON array of VirtualFile entries holding the PBIR report.
+            map_json: UTF-8 or UTF-16LE JSON rewrite mapping document.
+        """
+        return self._call_into("bloodpbi_rewrite_pbir_json_into", files_json, map_json)
 
     def open_table_stream(
         self,
@@ -1197,6 +1207,23 @@ def diff_artifacts(library: BloodPbiLibrary, before: ArtifactSource, after: Arti
     with open_artifact(before) as first, open_artifact(after) as second:
         output = library.diff_bytes(first.name, first.kind_hint, first.data, second.name, second.kind_hint, second.data)
     return json.loads(output)
+
+
+def rewrite_pbir_json(
+    library: BloodPbiLibrary,
+    files_json: BinaryInput | str,
+    map_json: BinaryInput | str,
+) -> list[dict[str, Any]]:
+    """Rewrites a PBIR report virtual file list JSON payload and returns the decoded output list.
+
+    Args:
+        library: The library to call.
+        files_json: JSON list of virtual files, as bytes or UTF-8 string.
+        map_json: JSON rewrite map, as bytes or UTF-8 string.
+    """
+    files_bytes = encode_text(files_json) if isinstance(files_json, str) else files_json
+    map_bytes = encode_text(map_json) if isinstance(map_json, str) else map_json
+    return json.loads(library.rewrite_pbir_json(files_bytes, map_bytes))
 
 
 def export_catalog_table(

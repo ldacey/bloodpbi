@@ -251,3 +251,102 @@ priv fn read_file(
     loaded.bytes_left -= bytes.len()
     loaded.files.push(bloodpbi.model.VirtualFile { path: path.clone(), bytes: bytes.into_vec() })
 }
+
+/// Reads and parses a JSON rewrite mapping file.
+priv fn read_rewrite_map_file(
+    path: str,
+) -> bloodpbi.pbir.RewriteMap needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FOLDER_BYTES)?
+    bloodpbi.pbir.parse_rewrite_map(bytes) catch {
+        cause => fail .BadRewriteMap { path: path.clone(), cause }
+    }
+}
+
+/// Resolves a PBIR report folder from a report directory, .pbip file or project directory.
+priv fn locate_pbir_report_folder(
+    path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let flavor = std.path.host_flavor()
+    let stat = stat_target(path)?
+    if stat.kind is .Dir {
+        if has_pbir_report_definition(flavor, path)? { return path.clone() }
+        let candidates: Vec<str> = []
+        for entry in std.sys.Fs.list(path)? {
+            if entry.kind is .Dir && !entry.name.starts_with(".") {
+                let candidate = std.path.join_in(flavor, path, entry.name)
+                if has_pbir_report_definition(flavor, candidate)? { candidates.push(candidate) }
+            }
+        }
+        candidates.sort()
+        if candidates.is_empty() { fail .NoReport { path: path.clone() } }
+        if candidates.len() > 1 {
+            fail .AmbiguousReport { path: path.clone(), first: candidates[0].clone(), second: candidates[1].clone() }
+        }
+        return candidates[0].clone()
+    }
+
+    if !bloodpbi.model.to_ascii_lower(path).ends_with(".pbip") { fail .NoReport { path: path.clone() } }
+    let name = bloodpbi.model.path_basename(path)
+    let folder = host_parent_or(flavor, path, ".")
+    let stem = name[..name.len() - ".pbip".len()]
+    let project = read_document(path)?
+
+    let folders: Vec<str> = []
+    if project.root().get("artifacts") is .Some(artifacts) {
+        let entries = artifacts.elems()
+        while entries.next(artifacts) is .Some(entry) {
+            let report_path = text_at(entry, ["report", "path"])
+            if report_path.is_empty() { continue }
+            let resolved = resolve_host_relative(flavor, folder, report_path)
+            if is_project_folder(resolved, [".report"])? && !folders.contains(resolved) {
+                folders.push(resolved)
+            }
+        }
+    }
+    let named_report = std.path.join_in(flavor, folder, "$stem.Report")
+    if folders.is_empty() && is_project_folder(named_report, [".report"])? {
+        folders.push(named_report)
+    }
+    if folders.is_empty() { fail .NoReport { path: path.clone() } }
+    if folders.len() > 1 {
+        fail .AmbiguousReport { path: path.clone(), first: folders[0].clone(), second: folders[1].clone() }
+    }
+    if !has_pbir_report_definition(flavor, folders[0])? { fail .NoReport { path: path.clone() } }
+    folders[0].clone()
+}
+
+priv fn has_pbir_report_definition(
+    flavor: std.path.PathFlavor,
+    folder: str,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report_json = join_host_relative(flavor, folder, "definition/report.json")
+    if !std.sys.Fs.exists(report_json)? { return false }
+    stat_target(report_json)?.kind is .File
+}
+
+/// Reads every regular file below a folder with forward-slash paths relative to that folder.
+priv fn read_folder_relative(
+    path: str,
+) -> Vec<bloodpbi.model.VirtualFile> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let flavor = std.path.host_flavor()
+    let loaded = LoadedFiles {}
+    let pending = [Folder { disk_path: path.clone(), path: "" }].to_vec()
+    while (try pending.pop()).ok() is .Some(folder) {
+        for entry in std.sys.Fs.list(folder.disk_path)? {
+            let disk_path = std.path.join_in(flavor, folder.disk_path, entry.name)
+            let entry_path = if folder.path.is_empty() {
+                entry.name.clone()
+            } else {
+                std.path.join(folder.path, entry.name)
+            }
+            if entry.kind is .Dir {
+                if !entry.name.starts_with(".") { pending.push(Folder { disk_path, path: entry_path }) }
+            } else if stat_target(disk_path)?.kind is .File {
+                read_file(disk_path, entry_path, mut loaded)?
+            }
+        }
+    }
+    let files = std.mem.replace(mut loaded.files, [])
+    files.sort_by { left, right => left.path.cmp(right.path) }
+    files
+}

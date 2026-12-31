@@ -250,3 +250,25 @@ test "failure codes stay fixed and apart from resize results" {
     assert codes == [-1, -2, -3, -4, -5, -6]
     assert codes.all({ code => code > -RESIZE_BASE })
 }
+
+test "rewrite_pbir_json_into rewrites PBIR files, preserves binary assets and returns typed error codes" {
+    let png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let files_json = "[{\"path\":\"definition.pbir\",\"text\":\"{\\\"version\\\":\\\"4.0\\\",\\\"datasetReference\\\":{\\\"byPath\\\":{\\\"path\\\":\\\"../Old.SemanticModel\\\"}}}\"},{\"path\":\"definition/report.json\",\"text\":\"{}\"},{\"path\":\"definition/pages/p1/page.json\",\"text\":\"{\\\"name\\\":\\\"p1\\\"}\"},{\"path\":\"definition/pages/p1/visuals/v1/visual.json\",\"text\":\"{\\\"name\\\":\\\"v1\\\",\\\"visual\\\":{\\\"visualType\\\":\\\"card\\\",\\\"query\\\":{\\\"queryState\\\":{\\\"Values\\\":{\\\"projections\\\":[{\\\"field\\\":{\\\"Measure\\\":{\\\"Expression\\\":{\\\"SourceRef\\\":{\\\"Entity\\\":\\\"Sales\\\"}},\\\"Property\\\":\\\"Tot\\\"}},\\\"queryRef\\\":\\\"Sales.Tot\\\",\\\"nativeQueryRef\\\":\\\"Tot\\\"}]}}}}}\"},{\"path\":\"StaticResources/logo.png\",\"base64\":\"$png_base64\"}]"
+    let map_json = r#"{"tables":{"Sales":"FactSales"},"fields":[{"kind":"measure","from_table":"Sales","from_name":"Tot","to_table":"KeyMeasures","to_name":"Total Sales"}],"dataset_reference":{"by_path":"../Gold.SemanticModel"}}"#
+
+    let nothing: Vec<u8> = []
+    let out = buffer_for(rewrite_pbir_json_into(files_json, map_json, mut nothing))
+    assert rewrite_pbir_json_into(files_json, map_json, mut out) == out.len().to_i64()
+
+    let out_text = out.to_str()?
+    assert out_text.contains("\"base64\":\"$png_base64\"")
+    let decoded = bloodpbi.frontend.decode_virtual_files_json(out)?
+    let report = bloodpbi.pbir.parse_pbir(decoded)?
+    assert report.dataset_path == "../Gold.SemanticModel"
+    assert report.pages[0].visuals[0].field_refs[0].table == "KeyMeasures"
+    assert report.pages[0].visuals[0].field_refs[0].name == "Total Sales"
+
+    assert rewrite_pbir_json_into("not-json", map_json, mut nothing) == -1
+    assert rewrite_pbir_json_into(files_json, r#"{"unknown":1}"#, mut nothing) == -1
+    assert rewrite_pbir_json_into(r#"[{"path":"other.txt","text":"hi"}]"#, map_json, mut nothing) == -2
+}

@@ -138,6 +138,27 @@ pub fn diff_bytes_into(
     write_result(bloodpbi.export.to_diff_json(bloodpbi.export.diff_artifacts(before, after)), mut out)
 }
 
+/// Rewrites a PBIR report file list using a JSON rename map and writes the rewritten files as JSON.
+@export("bloodpbi_rewrite_pbir_json_into")
+pub fn rewrite_pbir_json_into(files_json: [u8], map_json: [u8], mut out: [u8]) -> i64 {
+    let encoded = rewrite_pbir_json(files_json, map_json) catch { failure => return failure_code(failure) }
+    write_result(encoded, mut out)
+}
+
+priv fn rewrite_pbir_json(files_json: [u8], map_json: [u8]) -> str fails { Failure } {
+    let files = bloodpbi.frontend.decode_virtual_files_json(files_json) catch {
+        bloodpbi.frontend.Error.FileList { .. } => fail .BadArgument,
+        _ => fail .BadArgument,
+    }
+    let spec = bloodpbi.pbir.parse_rewrite_map(map_json) catch {
+        bloodpbi.pbir.Error { .. } => fail .BadArgument,
+    }
+    let rewritten = bloodpbi.pbir.rewrite_files(files, spec) catch {
+        bloodpbi.pbir.Error { .. } => fail .Decode,
+    }
+    encode_file_list(rewritten)
+}
+
 priv fn decode_input(
     name: [u8],
     kind_hint: [u8],
@@ -253,7 +274,8 @@ priv fn encode_table_with_attribution(
     }
 }
 
-/// Encodes text files the way decode_virtual_files_json reads them.
+/// Encodes files the way decode_virtual_files_json reads them, using text for UTF-8 and base64
+/// for binary payloads.
 priv fn encode_file_list(files: [bloodpbi.model.VirtualFile]) -> str {
     let json = std.bytes.Bytes.new()
     json.push_byte('[')
@@ -261,8 +283,13 @@ priv fn encode_file_list(files: [bloodpbi.model.VirtualFile]) -> str {
         if index > 0 { json.push_byte(',') }
         json.push_str("{\"path\":")
         std.json.push_str(mut json, files[index].path)
-        json.push_str(",\"text\":")
-        std.json.push_str(mut json, std.text.from_utf8_lossy(files[index].bytes))
+        if (try std.text.from_utf8_slice(files[index].bytes)).ok() is .Some(text) {
+            json.push_str(",\"text\":")
+            std.json.push_str(mut json, text)
+        } else {
+            json.push_str(",\"base64\":")
+            std.json.push_str(mut json, std.enc.base64_str(files[index].bytes, .Standard))
+        }
         json.push_byte('}')
     }
     json.push_byte(']')

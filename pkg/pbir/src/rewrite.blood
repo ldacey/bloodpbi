@@ -1,0 +1,1677 @@
+/// Lossless PBIR report rewriting engine preserving unknown keys, formatting and static assets.
+namespace bloodpbi.pbir
+
+/// Known Power BI queryRef aggregation wrappers.
+priv const QUERY_REF_AGGREGATIONS: [str; 15] = [
+    "Sum", "Avg", "Average", "Min", "Max", "Count", "CountNonNull", "CountDistinct", "Median", "Stdev", "StdevP",
+    "Var", "VarP", "First", "Last",
+]
+
+@derive(Copy, Eq, Show)
+priv enum TargetKind {
+    Passthrough
+    DefinitionPbir
+    ReportExtensions
+    ReportTree
+}
+
+/// Resolved field metadata extracted from a projection or select expression.
+priv struct FieldHint {
+    has_field: bool = false
+    kind: bloodpbi.model.FieldRefKind = .Unknown
+    old_table: str = ""
+    old_name: str = ""
+    new_table: str = ""
+    new_name: str = ""
+    is_variation: bool = false
+}
+
+/// Planned rewrite for one entry in a query From array.
+priv struct FromEntryPlan {
+    alias: str
+    orig_entity: str
+    primary_entity: str
+    is_entity_entry: bool
+}
+
+/// Alias plan for one active From scope, including any split aliases added for relocated fields.
+priv struct FromScopePlan {
+    entries: Vec<FromEntryPlan>
+    added_entries: Vec<(str, str)>
+    redirects: std.BTreeMap<str, str>
+}
+
+/// Mutable state carried while rewriting one PBIR JSON document.
+priv struct TreeRewriteState {
+    spec: RewriteMap
+    query_refs: std.BTreeMap<str, str>
+    local_renames: Vec<(str, str)>
+    scopes: Vec<FromScopePlan>
+    changed: bool = false
+}
+
+/// Rewrites a PBIR report file list according to spec, returning unchanged and non-targeted files
+/// byte-for-byte intact and formatting modified JSON files with 2-space indentation.
+pub fn rewrite_files(
+    files: [bloodpbi.model.VirtualFile],
+    spec: RewriteMap,
+) -> Vec<bloodpbi.model.VirtualFile> fails { Error } {
+    let root = find_pbir_root(files)?
+    let output: Vec<bloodpbi.model.VirtualFile> = Vec.with_capacity(files.len())
+
+    for file in files {
+        let target = classify_target_file(file.path, root)
+        match target {
+            .Passthrough => output.push(file.clone()),
+            .DefinitionPbir => output.push(rewrite_json_file(file, target, spec)?),
+            .ReportExtensions => output.push(rewrite_json_file(file, target, spec)?),
+            .ReportTree => output.push(rewrite_json_file(file, target, spec)?),
+        }
+    }
+    output
+}
+
+/// Locates the unique PBIR report root ending in definition/report.json, failing closed when none
+/// or more than one distinct report root is present.
+priv fn find_pbir_root(files: [bloodpbi.model.VirtualFile]) -> str fails { Error } {
+    let suffix = "definition/report.json"
+    let found: Option<str> = .None
+    for file in files {
+        let normalized = bloodpbi.model.normalize_slash_path(file.path)
+        let lower = bloodpbi.model.to_ascii_lower(normalized)
+        if lower != suffix && !lower.ends_with("/$suffix") { continue }
+        let root = normalized[..normalized.len() - suffix.len()].clone()
+        if found is .Some(existing) {
+            if !bloodpbi.model.eq_ignore_ascii_case(existing, root) {
+                fail Error { kind: .WrongType, path: normalized }
+            }
+        } else {
+            found = .Some(root)
+        }
+    }
+    let .Some(root) = found else { fail Error { kind: .MissingPart, path: suffix } }
+    root
+}
+
+/// Classifies whether a file path is a targeted PBIR JSON file below root or a passthrough asset.
+priv fn classify_target_file(file_path: str, root: str) -> TargetKind {
+    let normalized = bloodpbi.model.normalize_slash_path(file_path)
+    if bloodpbi.model.eq_ignore_ascii_case(normalized, "${root}definition.pbir") { return .DefinitionPbir }
+    if bloodpbi.model.eq_ignore_ascii_case(normalized, "${root}definition/report.json") { return .ReportTree }
+    if bloodpbi.model.eq_ignore_ascii_case(normalized, "${root}definition/reportExtensions.json") {
+        return .ReportExtensions
+    }
+
+    let pages_root = "${root}definition/pages/"
+    let segments = page_segments(normalized, pages_root)
+    if segments.len() == 2 && is_file_named(segments[1], "page.json") { return .ReportTree }
+    if segments.len() == 4 && is_file_named(segments[1], "visuals") && is_file_named(segments[3], "visual.json") {
+        return .ReportTree
+    }
+
+    let bookmarks_root = bloodpbi.model.to_ascii_lower("${root}definition/bookmarks/")
+    let lower = bloodpbi.model.to_ascii_lower(normalized)
+    if lower.starts_with(bookmarks_root) && lower.ends_with(".bookmark.json") { return .ReportTree }
+    .Passthrough
+}
+
+priv fn rewrite_json_file(
+    file: bloodpbi.model.VirtualFile,
+    target: TargetKind,
+    spec: RewriteMap,
+) -> bloodpbi.model.VirtualFile fails { Error } {
+    let path = "${file.path}#"
+    let document = std.json.Doc.new()
+    load_encoded_document(file.bytes, path, mut document)?
+    let root = document.root()
+    require_object(root, path)?
+
+    let result = match target {
+        .DefinitionPbir => rewrite_definition_pbir(root, spec),
+        .ReportExtensions => rewrite_report_extensions(root, spec),
+        .ReportTree => rewrite_report_tree(root, spec),
+        .Passthrough => (std.bytes.Bytes.new(), false),
+    }
+    if !result.1 { return file.clone() }
+
+    let raw_text = std.bytes.Bytes.into_str_lossy(move result.0)
+    let pretty = std.json.format_pretty(raw_text) catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidJson, path: file.path.clone(), at }
+    }
+    pretty.push("\n")
+    bloodpbi.model.VirtualFile { path: file.path.clone(), bytes: std.bytes.of_str(pretty) }
+}
+
+/// Rewrites datasetReference inside definition.pbir while preserving all other top-level keys.
+priv fn rewrite_definition_pbir(root: std.json.DocNode, spec: RewriteMap) -> (std.bytes.Bytes, bool) {
+    if spec.dataset is .Unchanged { return (std.bytes.Bytes.new(), false) }
+    if dataset_reference_matches(root, spec.dataset) { return (std.bytes.Bytes.new(), false) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let wrote_any = false
+    let replaced = false
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "datasetReference" {
+            emit_dataset_reference(spec.dataset, mut out)
+            replaced = true
+        } else {
+            out.push_bytes(member.value.raw_bytes())
+        }
+    }
+    if !replaced {
+        if wrote_any { out.push_byte(',') }
+        std.json.push_str(mut out, "datasetReference")
+        out.push_byte(':')
+        emit_dataset_reference(spec.dataset, mut out)
+    }
+    out.push_byte('}')
+    (out, true)
+}
+
+priv fn dataset_reference_matches(root: std.json.DocNode, binding: DatasetBinding) -> bool {
+    let .Some(reference) = root.get("datasetReference") else { return false }
+    if !reference.is_object() || reference.len() != 1 { return false }
+    match binding {
+        .Unchanged => true,
+        .ByPath { path } => {
+            let .Some(by_path) = reference.get("byPath") else { return false }
+            by_path.is_object()
+                && by_path.len() == 1
+                && by_path.get("path") is .Some(node)
+                && node.as_str() is .Some(actual)
+                && actual == path
+        }
+        .ByConnection { connection_string } => {
+            let .Some(by_connection) = reference.get("byConnection") else { return false }
+            by_connection.is_object()
+                && by_connection.len() == 1
+                && by_connection.get("connectionString") is .Some(node)
+                && node.as_str() is .Some(actual)
+                && actual == connection_string
+        }
+    }
+}
+
+priv fn emit_dataset_reference(binding: DatasetBinding, mut out: std.bytes.Bytes) {
+    match binding {
+        .Unchanged => out.push_str("{}"),
+        .ByPath { path } => {
+            out.push_str("{\"byPath\":{\"path\":")
+            std.json.push_str(mut out, path)
+            out.push_str("}}")
+        }
+        .ByConnection { connection_string } => {
+            out.push_str("{\"byConnection\":{\"connectionString\":")
+            std.json.push_str(mut out, connection_string)
+            out.push_str("}}")
+        }
+    }
+}
+
+/// One entity entry reconstructed while rewriting reportExtensions.json.
+priv struct ExtensionEntityEntry {
+    is_raw: bool = false
+    raw_bytes: Vec<u8> = []
+    name: str = ""
+    key_order: Vec<str> = []
+    extra_fields: Vec<(str, Vec<u8>)> = []
+    measures: Vec<Vec<u8>> = []
+    had_measures_field: bool = false
+    originally_had_measures: bool = false
+}
+
+/// A measure relocated from its original entity in reportExtensions.json to another entity.
+priv struct RelocatedMeasure {
+    source_index: u64
+    target_entity: str
+    raw_bytes: Vec<u8>
+}
+
+/// Rewrites entities, measure names, DAX formulas and relocated measures in reportExtensions.json.
+priv fn rewrite_report_extensions(root: std.json.DocNode, spec: RewriteMap) -> (std.bytes.Bytes, bool) {
+    let .Some(entities_node) = root.get("entities") else { return (std.bytes.Bytes.new(), false) }
+    if !entities_node.is_array() { return (std.bytes.Bytes.new(), false) }
+
+    let changed = false
+    let entities: Vec<ExtensionEntityEntry> = []
+    let relocated: Vec<RelocatedMeasure> = []
+
+    let entries = entities_node.elems()
+    while entries.next(entities_node) is .Some(entity_node) {
+        if !entity_node.is_object() {
+            entities.push(ExtensionEntityEntry { is_raw: true, raw_bytes: entity_node.raw_bytes().to_vec() })
+            continue
+        }
+
+        let orig_entity = loose_text(entity_node, "name")
+        let renamed_entity = if orig_entity.is_empty() {
+            ""
+        } else {
+            lookup_table_rename(spec, orig_entity) ?? orig_entity.clone()
+        }
+        if renamed_entity != orig_entity { changed = true }
+
+        let source_index = entities.len()
+        let entry = ExtensionEntityEntry { name: renamed_entity.clone() }
+        let fields = entity_node.fields()
+        while fields.next(entity_node) is .Some(member) {
+            let key = member.key_str()
+            entry.key_order.push(key.clone())
+            if key == "name" {
+                continue
+            } else if key == "measures" && member.value.is_array() {
+                entry.had_measures_field = true
+                let items = member.value.elems()
+                while items.next(member.value) is .Some(measure_node) {
+                    entry.originally_had_measures = true
+                    if !measure_node.is_object() {
+                        entry.measures.push(measure_node.raw_bytes().to_vec())
+                        continue
+                    }
+                    let orig_measure_name = loose_text(measure_node, "name")
+                    let resolved = if !orig_entity.is_empty() && !orig_measure_name.is_empty() {
+                        resolve_field(spec, orig_entity, orig_measure_name, .Measure)
+                    } else {
+                        (renamed_entity.clone(), orig_measure_name.clone())
+                    }
+                    let measure_bytes = rewrite_extension_measure(
+                        measure_node,
+                        orig_entity,
+                        orig_measure_name,
+                        resolved.1,
+                        spec,
+                        mut changed,
+                    )
+                    if !orig_entity.is_empty()
+                        && !bloodpbi.model.eq_ignore_ascii_case(resolved.0, renamed_entity) {
+                        changed = true
+                        relocated.push(RelocatedMeasure {
+                            source_index
+                            target_entity: resolved.0
+                            raw_bytes: measure_bytes
+                        })
+                    } else {
+                        entry.measures.push(measure_bytes)
+                    }
+                }
+            } else {
+                entry.extra_fields.push((key, member.value.raw_bytes().to_vec()))
+            }
+        }
+        entities.push(entry)
+    }
+
+    if !changed { return (std.bytes.Bytes.new(), false) }
+    apply_relocated_measures(mut entities, move relocated)
+    let compacted = compact_extension_entities(move entities)
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let wrote_any = false
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "entities" {
+            emit_extension_entities(compacted, mut out)
+        } else {
+            out.push_bytes(member.value.raw_bytes())
+        }
+    }
+    out.push_byte('}')
+    (out, true)
+}
+
+priv fn rewrite_extension_measure(
+    measure_node: std.json.DocNode,
+    orig_entity: str,
+    orig_name: str,
+    new_name: str,
+    spec: RewriteMap,
+    mut changed: bool,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let wrote_any = false
+    let scope = DaxRewriteScope.ExtensionMeasure { owner_table: orig_entity.clone() }
+    let members = measure_node.fields()
+    while members.next(measure_node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "name" && !orig_name.is_empty() && new_name != orig_name {
+            changed = true
+            std.json.push_str(mut out, new_name)
+        } else if key == "expression" {
+            emit_dax_json_node(member.value, spec, scope, mut changed, mut out)
+        } else if key == "formatStringDefinition" && member.value.is_object() {
+            emit_format_string_definition(member.value, spec, scope, mut changed, mut out)
+        } else {
+            out.push_bytes(member.value.raw_bytes())
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn emit_format_string_definition(
+    node: std.json.DocNode,
+    spec: RewriteMap,
+    scope: DaxRewriteScope,
+    mut changed: bool,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('{')
+    let wrote_any = false
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "expression" {
+            emit_dax_json_node(member.value, spec, scope, mut changed, mut out)
+        } else {
+            out.push_bytes(member.value.raw_bytes())
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_dax_json_node(
+    node: std.json.DocNode,
+    spec: RewriteMap,
+    scope: DaxRewriteScope,
+    mut changed: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if node.as_str() is .Some(text) {
+        let rewritten = rewrite_dax_expression(text, spec, scope)
+        if rewritten.1 {
+            changed = true
+            std.json.push_str(mut out, rewritten.0)
+        } else {
+            out.push_bytes(node.raw_bytes())
+        }
+        return
+    }
+    if node.is_array() {
+        let lines: Vec<str> = []
+        let all_strings = true
+        let elems = node.elems()
+        while elems.next(node) is .Some(entry) {
+            if entry.as_str() is .Some(line) {
+                lines.push(line)
+            } else {
+                all_strings = false
+                break
+            }
+        }
+        if all_strings && !lines.is_empty() {
+            let joined = std.text.join(lines, "\n")
+            let rewritten = rewrite_dax_expression(joined, spec, scope)
+            if rewritten.1 {
+                changed = true
+                let new_lines = rewritten.0.split("\n")
+                out.push_byte('[')
+                for index in 0..new_lines.len() {
+                    if index > 0 { out.push_byte(',') }
+                    std.json.push_str(mut out, new_lines[index])
+                }
+                out.push_byte(']')
+                return
+            }
+        }
+    }
+    out.push_bytes(node.raw_bytes())
+}
+
+priv fn apply_relocated_measures(mut entities: Vec<ExtensionEntityEntry>, move relocated: Vec<RelocatedMeasure>) {
+    for item in move relocated {
+        if find_extension_entity_index(entities, item.target_entity) is .Some(target_index) {
+            entities[target_index].had_measures_field = true
+            if !entities[target_index].key_order.contains("measures") {
+                entities[target_index].key_order.push("measures")
+            }
+            entities[target_index].measures.push(item.raw_bytes)
+        } else if item.source_index < entities.len()
+            && !entities[item.source_index].is_raw
+            && entities[item.source_index].measures.is_empty()
+            && entities[item.source_index].extra_fields.is_empty() {
+            entities[item.source_index].name = item.target_entity
+            entities[item.source_index].had_measures_field = true
+            entities[item.source_index].measures.push(item.raw_bytes)
+        } else {
+            entities.push(ExtensionEntityEntry {
+                name: item.target_entity
+                key_order: ["name", "measures"].to_vec()
+                measures: [item.raw_bytes].to_vec()
+                had_measures_field: true
+            })
+        }
+    }
+}
+
+priv fn find_extension_entity_index(entities: [ExtensionEntityEntry], name: str) -> Option<u64> {
+    entities.find_index { entry =>
+        !entry.is_raw
+            && !entry.name.is_empty()
+            && bloodpbi.model.eq_ignore_ascii_case(entry.name, name)
+            && !(entry.originally_had_measures && entry.measures.is_empty() && entry.extra_fields.is_empty())
+    }
+}
+
+priv fn compact_extension_entities(move entities: Vec<ExtensionEntityEntry>) -> Vec<ExtensionEntityEntry> {
+    let result: Vec<ExtensionEntityEntry> = []
+    for entry in move entities {
+        if !entry.is_raw
+            && entry.originally_had_measures
+            && entry.measures.is_empty()
+            && entry.extra_fields.is_empty() {
+            continue
+        }
+        if !entry.is_raw && !entry.name.is_empty() {
+            if result.find_index({ existing =>
+                !existing.is_raw && bloodpbi.model.eq_ignore_ascii_case(existing.name, entry.name)
+            }) is .Some(existing_index) {
+                for measure in move entry.measures {
+                    result[existing_index].had_measures_field = true
+                    if !result[existing_index].key_order.contains("measures") {
+                        result[existing_index].key_order.push("measures")
+                    }
+                    result[existing_index].measures.push(measure)
+                }
+                continue
+            }
+        }
+        result.push(entry)
+    }
+    result
+}
+
+priv fn emit_extension_entities(entities: [ExtensionEntityEntry], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for index in 0..entities.len() {
+        if index > 0 { out.push_byte(',') }
+        let entry = entities[index]
+        if entry.is_raw {
+            out.push_bytes(entry.raw_bytes)
+            continue
+        }
+        out.push_byte('{')
+        let wrote_any = false
+        let emitted_measures = false
+        for key in entry.key_order {
+            if wrote_any { out.push_byte(',') }
+            wrote_any = true
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            if key == "name" {
+                std.json.push_str(mut out, entry.name)
+            } else if key == "measures" && entry.had_measures_field {
+                emit_raw_array(entry.measures, mut out)
+                emitted_measures = true
+            } else if find_extra_field(entry.extra_fields, key) is .Some(raw) {
+                out.push_bytes(raw)
+            } else {
+                out.push_str("null")
+            }
+        }
+        if entry.had_measures_field && !emitted_measures {
+            if wrote_any { out.push_byte(',') }
+            std.json.push_str(mut out, "measures")
+            out.push_byte(':')
+            emit_raw_array(entry.measures, mut out)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn find_extra_field(fields: [(str, Vec<u8>)], key: str) -> Option<Vec<u8>> {
+    for pair in fields {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn emit_raw_array(items: [Vec<u8>], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for index in 0..items.len() {
+        if index > 0 { out.push_byte(',') }
+        out.push_bytes(items[index])
+    }
+    out.push_byte(']')
+}
+
+/// Rewrites report.json, page.json, visual.json or bookmark.json in two passes: a lightweight
+/// pre-scan to collect queryRef and visual-local renames, followed by scoped lossless JSON emission.
+priv fn rewrite_report_tree(root: std.json.DocNode, spec: RewriteMap) -> (std.bytes.Bytes, bool) {
+    let query_refs = std.BTreeMap.new<str, str>()
+    let local_renames: Vec<(str, str)> = []
+    let alias_scopes: Vec<std.BTreeMap<str, str>> = []
+    prescan_tree(root, spec, mut alias_scopes, mut query_refs, mut local_renames)
+
+    let state = TreeRewriteState { spec: spec.clone(), query_refs, local_renames, scopes: [] }
+    let out = std.bytes.Bytes.new()
+    emit_json_node(root, mut state, mut out)
+    (out, state.changed)
+}
+
+/// Collects exact old_query_ref -> new_query_ref pairs and visual-local field renames before emission.
+priv fn prescan_tree(
+    node: std.json.DocNode,
+    spec: RewriteMap,
+    mut alias_scopes: Vec<std.BTreeMap<str, str>>,
+    mut query_refs: std.BTreeMap<str, str>,
+    mut local_renames: Vec<(str, str)>,
+) {
+    if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            prescan_tree(item, spec, mut alias_scopes, mut query_refs, mut local_renames)
+        }
+        return
+    }
+    if !node.is_object() { return }
+
+    let pushed_scope = push_raw_from_scope(node, mut alias_scopes)
+    if property(node, "queryRef") is .Some(qref_node) && qref_node.is_str() {
+        record_projection_renames(node, spec, alias_scopes, mut query_refs, mut local_renames)
+    }
+
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        let key = member.key_str()
+        if key == "Select" && member.value.is_array() {
+            let items = member.value.elems()
+            while items.next(member.value) is .Some(item) {
+                if item.is_object() {
+                    record_select_renames(item, spec, alias_scopes, mut query_refs, mut local_renames)
+                }
+                prescan_tree(item, spec, mut alias_scopes, mut query_refs, mut local_renames)
+            }
+        } else {
+            prescan_tree(member.value, spec, mut alias_scopes, mut query_refs, mut local_renames)
+        }
+    }
+    if pushed_scope { let _ = alias_scopes.try_pop() }
+}
+
+priv fn push_raw_from_scope(
+    node: std.json.DocNode,
+    mut alias_scopes: Vec<std.BTreeMap<str, str>>,
+) -> bool {
+    let .Some(from) = property(node, "From") else { return false }
+    if !from.is_array() { return false }
+    let aliases = std.BTreeMap.new<str, str>()
+    let entries = from.elems()
+    while entries.next(from) is .Some(entry) {
+        let alias = loose_text(entry, "Name")
+        if !alias.is_empty() { aliases.insert(alias, loose_text(entry, "Entity")) }
+    }
+    alias_scopes.push(aliases)
+    true
+}
+
+priv fn record_projection_renames(
+    projection: std.json.DocNode,
+    spec: RewriteMap,
+    alias_scopes: [std.BTreeMap<str, str>],
+    mut query_refs: std.BTreeMap<str, str>,
+    mut local_renames: Vec<(str, str)>,
+) {
+    let old_qref = loose_text(projection, "queryRef")
+    let hint = if property(projection, "field") is .Some(field) {
+        extract_field_hint(field, spec, alias_scopes)
+    } else {
+        FieldHint {}
+    }
+    let new_qref = if !old_qref.is_empty() {
+        rewrite_query_ref_with_hint(old_qref, spec, hint)
+    } else {
+        ""
+    }
+    if !old_qref.is_empty() && new_qref != old_qref && !query_refs.contains(old_qref) {
+        query_refs.insert(old_qref.clone(), new_qref.clone())
+    }
+
+    let native_qref = loose_text(projection, "nativeQueryRef")
+    let new_native = compute_native_query_ref(native_qref, old_qref, new_qref, hint)
+    if !native_qref.is_empty() && new_native != native_qref {
+        push_local_rename(mut local_renames, native_qref, new_native)
+    }
+    if hint.has_field && !hint.old_name.is_empty() && hint.new_name != hint.old_name {
+        push_local_rename(mut local_renames, hint.old_name, hint.new_name)
+    }
+}
+
+priv fn record_select_renames(
+    item: std.json.DocNode,
+    spec: RewriteMap,
+    alias_scopes: [std.BTreeMap<str, str>],
+    mut query_refs: std.BTreeMap<str, str>,
+    mut local_renames: Vec<(str, str)>,
+) {
+    let old_name = loose_text(item, "Name")
+    if old_name.is_empty() { return }
+    let hint = extract_field_hint(item, spec, alias_scopes)
+    let new_name = rewrite_query_ref_with_hint(old_name, spec, hint)
+    if new_name != old_name && !query_refs.contains(old_name) {
+        query_refs.insert(old_name.clone(), new_name.clone())
+    }
+    let native_name = loose_text(item, "NativeReferenceName")
+    let new_native = compute_native_query_ref(native_name, old_name, new_name, hint)
+    if !native_name.is_empty() && new_native != native_name {
+        push_local_rename(mut local_renames, native_name, new_native)
+    }
+}
+
+priv fn push_local_rename(mut local_renames: Vec<(str, str)>, old_name: str, new_name: str) {
+    for pair in local_renames {
+        if bloodpbi.model.eq_ignore_ascii_case(pair.0, old_name) { return }
+    }
+    local_renames.push((old_name.clone(), new_name.clone()))
+}
+
+/// Extracts resolved field info from a field expression node using raw From scopes.
+priv fn extract_field_hint(
+    node: std.json.DocNode,
+    spec: RewriteMap,
+    alias_scopes: [std.BTreeMap<str, str>],
+) -> FieldHint {
+    if !node.is_object() { return FieldHint {} }
+    if property(node, "Aggregation") is .Some(agg) && property(agg, "Expression") is .Some(inner) {
+        return extract_field_hint(inner, spec, alias_scopes)
+    }
+    if property(node, "Column") is .Some(column) {
+        return extract_property_hint(column, .Column, spec, alias_scopes)
+    }
+    if property(node, "Measure") is .Some(measure) {
+        return extract_property_hint(measure, .Measure, spec, alias_scopes)
+    }
+    if property(node, "HierarchyLevel") is .Some(level)
+        && property(level, "Expression") is .Some(expr)
+        && property(expr, "Hierarchy") is .Some(hierarchy) {
+        return extract_hierarchy_hint(hierarchy, spec, alias_scopes)
+    }
+    if property(node, "Hierarchy") is .Some(hierarchy) {
+        return extract_hierarchy_hint(hierarchy, spec, alias_scopes)
+    }
+    FieldHint {}
+}
+
+priv fn extract_property_hint(
+    node: std.json.DocNode,
+    kind: bloodpbi.model.FieldRefKind,
+    spec: RewriteMap,
+    alias_scopes: [std.BTreeMap<str, str>],
+) -> FieldHint {
+    let .Some(expr) = property(node, "Expression") else { return FieldHint {} }
+    if property(expr, "PropertyVariationSource") is .Some(variation) {
+        let base = extract_variation_hint(variation, spec, alias_scopes)
+        return base
+    }
+    let .Some(source_ref) = property(expr, "SourceRef") else { return FieldHint {} }
+    let .Some(entity) = resolve_raw_source_ref(source_ref, alias_scopes) else { return FieldHint {} }
+    let prop = loose_text(node, "Property")
+    if prop.is_empty() { return FieldHint {} }
+    let resolved = resolve_field(spec, entity, prop, kind)
+    FieldHint {
+        has_field: true
+        kind
+        old_table: entity
+        old_name: prop
+        new_table: resolved.0
+        new_name: resolved.1
+    }
+}
+
+priv fn extract_hierarchy_hint(
+    node: std.json.DocNode,
+    spec: RewriteMap,
+    alias_scopes: [std.BTreeMap<str, str>],
+) -> FieldHint {
+    let .Some(expr) = property(node, "Expression") else { return FieldHint {} }
+    if property(expr, "PropertyVariationSource") is .Some(variation) {
+        return extract_variation_hint(variation, spec, alias_scopes)
+    }
+    let .Some(source_ref) = property(expr, "SourceRef") else { return FieldHint {} }
+    let .Some(entity) = resolve_raw_source_ref(source_ref, alias_scopes) else { return FieldHint {} }
+    let hierarchy = loose_text(node, "Hierarchy")
+    if hierarchy.is_empty() { return FieldHint {} }
+    let resolved = resolve_field(spec, entity, hierarchy, .HierarchyLevel)
+    FieldHint {
+        has_field: true
+        kind: .HierarchyLevel
+        old_table: entity
+        old_name: hierarchy
+        new_table: resolved.0
+        new_name: resolved.1
+    }
+}
+
+priv fn extract_variation_hint(
+    variation: std.json.DocNode,
+    spec: RewriteMap,
+    alias_scopes: [std.BTreeMap<str, str>],
+) -> FieldHint {
+    let .Some(base_expr) = property(variation, "Expression") else { return FieldHint {} }
+    let .Some(source_ref) = property(base_expr, "SourceRef") else { return FieldHint {} }
+    let .Some(entity) = resolve_raw_source_ref(source_ref, alias_scopes) else { return FieldHint {} }
+    let column = loose_text(variation, "Property")
+    if column.is_empty() { return FieldHint {} }
+    let resolved = resolve_field(spec, entity, column, .Column)
+    FieldHint {
+        has_field: true
+        kind: .Column
+        old_table: entity
+        old_name: column
+        new_table: resolved.0
+        new_name: resolved.1
+        is_variation: true
+    }
+}
+
+priv fn resolve_raw_source_ref(
+    source_ref: std.json.DocNode,
+    alias_scopes: [std.BTreeMap<str, str>],
+) -> Option<str> {
+    let entity = loose_text(source_ref, "Entity")
+    if !entity.is_empty() { return .Some(entity) }
+    let alias = loose_text(source_ref, "Source")
+    if alias.is_empty() { return .None }
+
+    let index = alias_scopes.len()
+    while index > 0 {
+        index -= 1
+        if alias_scopes[index].get_view(alias) is .Some(resolved) {
+            return if resolved.is_empty() { .None } else { .Some(resolved.to_owned()) }
+        }
+    }
+    .None
+}
+
+/// Plans alias updates and non-colliding split aliases for one From block before emitting its scope.
+priv fn plan_from_scope(
+    scope_node: std.json.DocNode,
+    from_array: std.json.DocNode,
+    outer_scopes: [FromScopePlan],
+    spec: RewriteMap,
+) -> FromScopePlan {
+    let entries: Vec<FromEntryPlan> = []
+    let scope_aliases = std.BTreeMap.new<str, str>()
+    let used_aliases = std.BTreeSet.new<str>()
+
+    for outer in outer_scopes {
+        for entry in outer.entries {
+            if !entry.alias.is_empty() { let _ = used_aliases.insert(bloodpbi.model.to_ascii_lower(entry.alias)) }
+        }
+        for added in outer.added_entries {
+            let _ = used_aliases.insert(bloodpbi.model.to_ascii_lower(added.0))
+        }
+    }
+    collect_subtree_aliases(scope_node, mut used_aliases)
+
+    let items = from_array.elems()
+    while items.next(from_array) is .Some(item) {
+        let alias = loose_text(item, "Name")
+        let entity = loose_text(item, "Entity")
+        let is_entity_entry = item.is_object() && !alias.is_empty() && !entity.is_empty()
+        if !alias.is_empty() {
+            scope_aliases.insert(alias.clone(), entity.clone())
+            let _ = used_aliases.insert(bloodpbi.model.to_ascii_lower(alias))
+        }
+        entries.push(FromEntryPlan {
+            alias
+            orig_entity: entity.clone()
+            primary_entity: entity
+            is_entity_entry
+        })
+    }
+
+    let targets_by_alias = std.BTreeMap.new<str, Vec<str>>()
+    let shadowed = std.BTreeSet.new<str>()
+    let fields = scope_node.fields()
+    while fields.next(scope_node) is .Some(member) {
+        if member.key_eq("From") { continue }
+        collect_alias_targets(member.value, scope_aliases, shadowed, spec, mut targets_by_alias)
+    }
+
+    let entity_to_alias = std.BTreeMap.new<str, str>()
+    for index in 0..entries.len() {
+        if !entries[index].is_entity_entry { continue }
+        let alias = entries[index].alias.clone()
+        let orig_entity = entries[index].orig_entity.clone()
+        let default_entity = lookup_table_rename(spec, orig_entity) ?? orig_entity.clone()
+        let targets = targets_by_alias.get_cloned(alias) ?? []
+
+        let primary = if targets.is_empty() {
+            default_entity
+        } else if targets.len() == 1 {
+            targets[0].clone()
+        } else {
+            find_matching_entity(targets, default_entity) ?? targets[0].clone()
+        }
+        entries[index].primary_entity = primary.clone()
+        let lower_primary = bloodpbi.model.to_ascii_lower(primary)
+        if !entity_to_alias.contains(lower_primary) {
+            entity_to_alias.insert(lower_primary, alias)
+        }
+    }
+
+    let added_entries: Vec<(str, str)> = []
+    let redirects = std.BTreeMap.new<str, str>()
+    for index in 0..entries.len() {
+        if !entries[index].is_entity_entry { continue }
+        let alias = entries[index].alias.clone()
+        let primary = entries[index].primary_entity.clone()
+        let targets = targets_by_alias.get_cloned(alias) ?? []
+        for target in targets {
+            let lower_target = bloodpbi.model.to_ascii_lower(target)
+            let redirect_key = "$alias\n$lower_target"
+            if bloodpbi.model.eq_ignore_ascii_case(target, primary) {
+                redirects.insert(redirect_key, alias.clone())
+            } else if entity_to_alias.get_cloned(lower_target) is .Some(existing) {
+                redirects.insert(redirect_key, existing)
+            } else {
+                let fresh = allocate_alias(target, mut used_aliases)
+                entity_to_alias.insert(lower_target, fresh.clone())
+                added_entries.push((fresh.clone(), target.clone()))
+                redirects.insert(redirect_key, fresh)
+            }
+        }
+    }
+
+    FromScopePlan { entries, added_entries, redirects }
+}
+
+priv fn find_matching_entity(targets: [str], wanted: str) -> Option<str> {
+    for target in targets {
+        if bloodpbi.model.eq_ignore_ascii_case(target, wanted) { return .Some(target.clone()) }
+    }
+    .None
+}
+
+priv fn allocate_alias(entity: str, mut used_aliases: std.BTreeSet<str>) -> str {
+    let base = "t"
+    for index in 0..entity.len() {
+        let byte = entity.byte(index)
+        if std.text.is_ascii_alpha(byte) {
+            let letter = entity[index..index + 1].clone()
+            base = std.text.ascii_lower_str(letter)
+            break
+        }
+    }
+    if used_aliases.insert(base.clone()) { return base }
+    let suffix: u64 = 1
+    while true {
+        let candidate = "$base$suffix"
+        if used_aliases.insert(candidate.clone()) { return candidate }
+        suffix += 1
+    }
+    base
+}
+
+priv fn collect_subtree_aliases(node: std.json.DocNode, mut used_aliases: std.BTreeSet<str>) {
+    if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            collect_subtree_aliases(item, mut used_aliases)
+        }
+        return
+    }
+    if !node.is_object() { return }
+
+    if property(node, "From") is .Some(from) && from.is_array() {
+        let entries = from.elems()
+        while entries.next(from) is .Some(entry) {
+            let alias = loose_text(entry, "Name")
+            if !alias.is_empty() { let _ = used_aliases.insert(bloodpbi.model.to_ascii_lower(alias)) }
+        }
+    }
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        collect_subtree_aliases(member.value, mut used_aliases)
+    }
+}
+
+priv fn collect_alias_targets(
+    node: std.json.DocNode,
+    scope_aliases: std.BTreeMap<str, str>,
+    shadowed: std.BTreeSet<str>,
+    spec: RewriteMap,
+    mut targets_by_alias: std.BTreeMap<str, Vec<str>>,
+) {
+    if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            collect_alias_targets(item, scope_aliases, shadowed, spec, mut targets_by_alias)
+        }
+        return
+    }
+    if !node.is_object() { return }
+
+    let next_shadowed = shadowed.clone()
+    if property(node, "From") is .Some(from) && from.is_array() {
+        let entries = from.elems()
+        while entries.next(from) is .Some(entry) {
+            let alias = loose_text(entry, "Name")
+            if !alias.is_empty() { let _ = next_shadowed.insert(alias) }
+        }
+    }
+
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        let key = member.key_str()
+        if key == "Column" && member.value.is_object() {
+            record_expr_alias_target(member.value, "Property", .Column, scope_aliases, next_shadowed, spec, mut targets_by_alias)
+        } else if key == "Measure" && member.value.is_object() {
+            record_expr_alias_target(member.value, "Property", .Measure, scope_aliases, next_shadowed, spec, mut targets_by_alias)
+        } else if key == "Hierarchy" && member.value.is_object() {
+            record_expr_alias_target(member.value, "Hierarchy", .HierarchyLevel, scope_aliases, next_shadowed, spec, mut targets_by_alias)
+        } else if key == "PropertyVariationSource" && member.value.is_object() {
+            record_expr_alias_target(member.value, "Property", .Column, scope_aliases, next_shadowed, spec, mut targets_by_alias)
+        }
+        collect_alias_targets(member.value, scope_aliases, next_shadowed, spec, mut targets_by_alias)
+    }
+}
+
+priv fn record_expr_alias_target(
+    expr_node: std.json.DocNode,
+    prop_key: str,
+    kind: bloodpbi.model.FieldRefKind,
+    scope_aliases: std.BTreeMap<str, str>,
+    shadowed: std.BTreeSet<str>,
+    spec: RewriteMap,
+    mut targets_by_alias: std.BTreeMap<str, Vec<str>>,
+) {
+    let .Some(expr) = property(expr_node, "Expression") else { return }
+    let .Some(source_ref) = property(expr, "SourceRef") else { return }
+    let alias = loose_text(source_ref, "Source")
+    if alias.is_empty() || shadowed.contains(alias) { return }
+    let .Some(orig_entity) = scope_aliases.get_cloned(alias) else { return }
+    if orig_entity.is_empty() { return }
+
+    let prop = loose_text(expr_node, prop_key)
+    let resolved = if prop.is_empty() {
+        (lookup_table_rename(spec, orig_entity) ?? orig_entity, "")
+    } else {
+        resolve_field(spec, orig_entity, prop, kind)
+    }
+    let existing = targets_by_alias.get_cloned(alias) ?? []
+    if find_matching_entity(existing, resolved.0).is_none() {
+        existing.push(resolved.0)
+        targets_by_alias.insert(alias, existing)
+    }
+}
+
+/// Emits any JSON value recursively, rewriting PBIR references and preserving unknown data verbatim.
+priv fn emit_json_node(node: std.json.DocNode, mut state: TreeRewriteState, mut out: std.bytes.Bytes) {
+    if node.is_array() {
+        out.push_byte('[')
+        let wrote_any = false
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            if wrote_any { out.push_byte(',') }
+            wrote_any = true
+            emit_json_node(item, mut state, mut out)
+        }
+        out.push_byte(']')
+        return
+    }
+    if !node.is_object() {
+        out.push_bytes(node.raw_bytes())
+        return
+    }
+    emit_json_object(node, mut state, mut out)
+}
+
+priv fn emit_json_object(node: std.json.DocNode, mut state: TreeRewriteState, mut out: std.bytes.Bytes) {
+    let has_from = property(node, "From") is .Some(from_node) && from_node.is_array()
+    if has_from {
+        let .Some(from_array) = property(node, "From") else { return }
+        let plan = plan_from_scope(node, from_array, state.scopes.view_of(), state.spec)
+        state.scopes.push(plan)
+    }
+
+    let is_projection = property(node, "queryRef") is .Some(qref_node) && qref_node.is_str()
+    let old_qref = if is_projection { loose_text(node, "queryRef") } else { "" }
+    let proj_hint = if is_projection && property(node, "field") is .Some(field) {
+        extract_field_hint_from_plans(field, state.spec, state.scopes.view_of())
+    } else {
+        FieldHint {}
+    }
+    let new_qref = if is_projection && !old_qref.is_empty() {
+        resolve_query_ref_for_state(old_qref, proj_hint, state)
+    } else {
+        ""
+    }
+
+    out.push_byte('{')
+    let wrote_any = false
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        emit_object_member(key, member.value, is_projection, old_qref, new_qref, proj_hint, mut state, mut out)
+    }
+    out.push_byte('}')
+
+    if has_from { let _ = state.scopes.try_pop() }
+}
+
+priv fn emit_object_member(
+    key: str,
+    value: std.json.DocNode,
+    is_projection: bool,
+    old_qref: str,
+    new_qref: str,
+    proj_hint: FieldHint,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    if key == "From" && value.is_array() && !state.scopes.is_empty() {
+        let plan = state.scopes[state.scopes.len() - 1].clone()
+        emit_from_array(value, plan, mut state, mut out)
+        return
+    }
+    if key == "Column" && value.is_object() {
+        emit_field_object(value, "Property", .Column, mut state, mut out)
+        return
+    }
+    if key == "Measure" && value.is_object() {
+        emit_field_object(value, "Property", .Measure, mut state, mut out)
+        return
+    }
+    if key == "Hierarchy" && value.is_object() {
+        emit_field_object(value, "Hierarchy", .HierarchyLevel, mut state, mut out)
+        return
+    }
+    if key == "PropertyVariationSource" && value.is_object() {
+        emit_field_object(value, "Property", .Column, mut state, mut out)
+        return
+    }
+    if key == "SourceRef" && value.is_object() {
+        emit_standalone_source_ref(value, mut state, mut out)
+        return
+    }
+    if key == "SelectRef" && value.is_object() {
+        emit_select_ref(value, mut state, mut out)
+        return
+    }
+    if key == "selector" && value.is_object() {
+        emit_selector(value, mut state, mut out)
+        return
+    }
+    if key == "NativeVisualCalculation" && value.is_object() {
+        emit_visual_calculation(value, mut state, mut out)
+        return
+    }
+    if key == "Select" && value.is_array() {
+        emit_select_array(value, mut state, mut out)
+        return
+    }
+    if is_projection && key == "queryRef" && value.is_str() {
+        if !old_qref.is_empty() && new_qref != old_qref {
+            state.changed = true
+            std.json.push_str(mut out, new_qref)
+        } else {
+            out.push_bytes(value.raw_bytes())
+        }
+        return
+    }
+    if is_projection && key == "nativeQueryRef" && value.as_str() is .Some(native_ref) {
+        let new_native = compute_native_query_ref(native_ref, old_qref, new_qref, proj_hint)
+        if !native_ref.is_empty() && new_native != native_ref {
+            state.changed = true
+            std.json.push_str(mut out, new_native)
+        } else {
+            out.push_bytes(value.raw_bytes())
+        }
+        return
+    }
+    if is_projection && key == "displayName" {
+        out.push_bytes(value.raw_bytes())
+        return
+    }
+    emit_json_node(value, mut state, mut out)
+}
+
+priv fn emit_from_array(
+    from_array: std.json.DocNode,
+    plan: FromScopePlan,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('[')
+    let wrote_any = false
+    let index: u64 = 0
+    let items = from_array.elems()
+    while items.next(from_array) is .Some(item) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        if index < plan.entries.len() && plan.entries[index].is_entity_entry {
+            let entry_plan = plan.entries[index]
+            emit_from_entity_entry(item, entry_plan.orig_entity, entry_plan.primary_entity, mut state, mut out)
+        } else {
+            emit_json_node(item, mut state, mut out)
+        }
+        index += 1
+    }
+    for added in plan.added_entries {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        state.changed = true
+        out.push_str("{\"Name\":")
+        std.json.push_str(mut out, added.0)
+        out.push_str(",\"Entity\":")
+        std.json.push_str(mut out, added.1)
+        out.push_str(",\"Type\":0}")
+    }
+    out.push_byte(']')
+}
+
+priv fn emit_from_entity_entry(
+    entry: std.json.DocNode,
+    orig_entity: str,
+    primary_entity: str,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('{')
+    let wrote_any = false
+    let members = entry.fields()
+    while members.next(entry) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "Entity" && primary_entity != orig_entity {
+            state.changed = true
+            std.json.push_str(mut out, primary_entity)
+        } else {
+            out.push_bytes(member.value.raw_bytes())
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Original and rewritten SourceRef entity and alias names.
+priv struct SourceRefRewrite {
+    orig_entity: str = ""
+    new_entity: str = ""
+    orig_alias: str = ""
+    new_alias: str = ""
+}
+
+/// Emits a Column, Measure, Hierarchy or PropertyVariationSource object with synchronized SourceRef
+/// and property/hierarchy name updates.
+priv fn emit_field_object(
+    node: std.json.DocNode,
+    prop_key: str,
+    kind: bloodpbi.model.FieldRefKind,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(expr) = property(node, "Expression") else {
+        emit_json_object(node, mut state, mut out)
+        return
+    }
+    let .Some(source_ref) = property(expr, "SourceRef") else {
+        emit_json_object(node, mut state, mut out)
+        return
+    }
+
+    let orig_prop = loose_text(node, prop_key)
+    let orig_entity = loose_text(source_ref, "Entity")
+    let orig_alias = loose_text(source_ref, "Source")
+
+    let new_entity = orig_entity.clone()
+    let new_alias = orig_alias.clone()
+    let new_prop = orig_prop.clone()
+
+    if !orig_entity.is_empty() {
+        let resolved = if orig_prop.is_empty() {
+            (lookup_table_rename(state.spec, orig_entity) ?? orig_entity.clone(), "")
+        } else {
+            resolve_field(state.spec, orig_entity, orig_prop, kind)
+        }
+        new_entity = resolved.0
+        new_prop = resolved.1
+    } else if !orig_alias.is_empty() {
+        if find_alias_in_plans(orig_alias, state.scopes.view_of()) is .Some(found) {
+            let scope_index = found.0
+            let scope_orig_entity = found.1
+            let resolved = if orig_prop.is_empty() {
+                (lookup_table_rename(state.spec, scope_orig_entity) ?? scope_orig_entity.clone(), "")
+            } else {
+                resolve_field(state.spec, scope_orig_entity, orig_prop, kind)
+            }
+            new_prop = resolved.1
+            let redirect_key = "$orig_alias\n${bloodpbi.model.to_ascii_lower(resolved.0)}"
+            if state.scopes[scope_index].redirects.get_cloned(redirect_key) is .Some(target_alias) {
+                new_alias = target_alias
+            }
+        }
+    }
+
+    out.push_byte('{')
+    let wrote_any = false
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "Expression" {
+            let source_rewrite = SourceRefRewrite {
+                orig_entity: orig_entity.clone()
+                new_entity: new_entity.clone()
+                orig_alias: orig_alias.clone()
+                new_alias: new_alias.clone()
+            }
+            emit_expression_with_source_ref(member.value, source_rewrite, mut state, mut out)
+        } else if key == prop_key && !orig_prop.is_empty() && new_prop != orig_prop {
+            state.changed = true
+            std.json.push_str(mut out, new_prop)
+        } else {
+            emit_json_node(member.value, mut state, mut out)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_expression_with_source_ref(
+    expr_node: std.json.DocNode,
+    source_rewrite: SourceRefRewrite,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('{')
+    let wrote_any = false
+    let members = expr_node.fields()
+    while members.next(expr_node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "SourceRef" && member.value.is_object() {
+            emit_rewritten_source_ref(member.value, source_rewrite, mut state, mut out)
+        } else {
+            emit_json_node(member.value, mut state, mut out)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_rewritten_source_ref(
+    source_ref: std.json.DocNode,
+    source_rewrite: SourceRefRewrite,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('{')
+    let wrote_any = false
+    let members = source_ref.fields()
+    while members.next(source_ref) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "Entity"
+            && !source_rewrite.orig_entity.is_empty()
+            && source_rewrite.new_entity != source_rewrite.orig_entity {
+            state.changed = true
+            std.json.push_str(mut out, source_rewrite.new_entity)
+        } else if key == "Source"
+            && !source_rewrite.orig_alias.is_empty()
+            && source_rewrite.new_alias != source_rewrite.orig_alias {
+            state.changed = true
+            std.json.push_str(mut out, source_rewrite.new_alias)
+        } else {
+            out.push_bytes(member.value.raw_bytes())
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_standalone_source_ref(
+    source_ref: std.json.DocNode,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    let orig_entity = loose_text(source_ref, "Entity")
+    let new_entity = if !orig_entity.is_empty() {
+        lookup_table_rename(state.spec, orig_entity) ?? orig_entity.clone()
+    } else {
+        ""
+    }
+    let source_rewrite = SourceRefRewrite { orig_entity, new_entity }
+    emit_rewritten_source_ref(source_ref, source_rewrite, mut state, mut out)
+}
+
+priv fn emit_select_ref(node: std.json.DocNode, mut state: TreeRewriteState, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let wrote_any = false
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "ExpressionName" && member.value.as_str() is .Some(expr_name) {
+            let rewritten = resolve_query_ref_for_state(expr_name, FieldHint {}, state)
+            if rewritten != expr_name {
+                state.changed = true
+                std.json.push_str(mut out, rewritten)
+            } else {
+                out.push_bytes(member.value.raw_bytes())
+            }
+        } else {
+            emit_json_node(member.value, mut state, mut out)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_selector(node: std.json.DocNode, mut state: TreeRewriteState, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let wrote_any = false
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "metadata" && member.value.as_str() is .Some(metadata) {
+            let rewritten = resolve_query_ref_for_state(metadata, FieldHint {}, state)
+            if rewritten != metadata {
+                state.changed = true
+                std.json.push_str(mut out, rewritten)
+            } else {
+                out.push_bytes(member.value.raw_bytes())
+            }
+        } else {
+            emit_json_node(member.value, mut state, mut out)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_visual_calculation(
+    node: std.json.DocNode,
+    mut state: TreeRewriteState,
+    mut out: std.bytes.Bytes,
+) {
+    let scope = DaxRewriteScope.VisualCalculation { local_renames: state.local_renames.clone() }
+    out.push_byte('{')
+    let wrote_any = false
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "Expression" {
+            emit_dax_json_node(member.value, state.spec, scope, mut state.changed, mut out)
+        } else {
+            emit_json_node(member.value, mut state, mut out)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn emit_select_array(array: std.json.DocNode, mut state: TreeRewriteState, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let wrote_any = false
+    let items = array.elems()
+    while items.next(array) is .Some(item) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        if item.is_object() {
+            emit_select_item(item, mut state, mut out)
+        } else {
+            emit_json_node(item, mut state, mut out)
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn emit_select_item(item: std.json.DocNode, mut state: TreeRewriteState, mut out: std.bytes.Bytes) {
+    let old_name = loose_text(item, "Name")
+    let hint = extract_field_hint_from_plans(item, state.spec, state.scopes.view_of())
+    let new_name = if !old_name.is_empty() {
+        resolve_query_ref_for_state(old_name, hint, state)
+    } else {
+        ""
+    }
+
+    out.push_byte('{')
+    let wrote_any = false
+    let members = item.fields()
+    while members.next(item) is .Some(member) {
+        if wrote_any { out.push_byte(',') }
+        wrote_any = true
+        let key = member.key_str()
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if key == "Name" && !old_name.is_empty() && new_name != old_name {
+            state.changed = true
+            std.json.push_str(mut out, new_name)
+        } else if key == "NativeReferenceName" && member.value.as_str() is .Some(native_ref) {
+            let new_native = compute_native_query_ref(native_ref, old_name, new_name, hint)
+            if !native_ref.is_empty() && new_native != native_ref {
+                state.changed = true
+                std.json.push_str(mut out, new_native)
+            } else {
+                out.push_bytes(member.value.raw_bytes())
+            }
+        } else {
+            emit_object_member(key, member.value, false, "", "", FieldHint {}, mut state, mut out)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn find_alias_in_plans(alias: str, scopes: [FromScopePlan]) -> Option<(u64, str)> {
+    let index = scopes.len()
+    while index > 0 {
+        index -= 1
+        for entry in scopes[index].entries {
+            if entry.alias == alias {
+                if entry.is_entity_entry && !entry.orig_entity.is_empty() {
+                    return .Some((index, entry.orig_entity.clone()))
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_field_hint_from_plans(
+    node: std.json.DocNode,
+    spec: RewriteMap,
+    scopes: [FromScopePlan],
+) -> FieldHint {
+    let raw_scopes: Vec<std.BTreeMap<str, str>> = []
+    for scope in scopes {
+        let map = std.BTreeMap.new<str, str>()
+        for entry in scope.entries {
+            if !entry.alias.is_empty() {
+                map.insert(entry.alias.clone(), if entry.is_entity_entry { entry.orig_entity.clone() } else { "" })
+            }
+        }
+        raw_scopes.push(map)
+    }
+    extract_field_hint(node, spec, raw_scopes.view_of())
+}
+
+priv fn resolve_query_ref_for_state(query_ref: str, hint: FieldHint, state: TreeRewriteState) -> str {
+    if state.query_refs.get_cloned(query_ref) is .Some(mapped) { return mapped }
+    rewrite_query_ref_with_hint(query_ref, state.spec, hint)
+}
+
+/// Computes the rewritten nativeQueryRef or NativeReferenceName when it matches the old field name
+/// or old queryRef, leaving user-customized labels untouched.
+priv fn compute_native_query_ref(
+    native_ref: str,
+    old_qref: str,
+    new_qref: str,
+    hint: FieldHint,
+) -> str {
+    if native_ref.is_empty() { return "" }
+    if !old_qref.is_empty()
+        && new_qref != old_qref
+        && bloodpbi.model.eq_ignore_ascii_case(native_ref, old_qref) {
+        return new_qref.clone()
+    }
+    if hint.has_field
+        && !hint.old_name.is_empty()
+        && hint.new_name != hint.old_name
+        && bloodpbi.model.eq_ignore_ascii_case(native_ref, hint.old_name) {
+        return hint.new_name.clone()
+    }
+    if !hint.has_field && !old_qref.is_empty() && new_qref != old_qref {
+        let old_leaf = query_ref_leaf(old_qref)
+        let new_leaf = query_ref_leaf(new_qref)
+        if !old_leaf.is_empty()
+            && new_leaf != old_leaf
+            && bloodpbi.model.eq_ignore_ascii_case(native_ref, old_leaf) {
+            return new_leaf
+        }
+    }
+    native_ref.clone()
+}
+
+priv fn query_ref_leaf(query_ref: str) -> str {
+    let inner = unwrap_query_ref_outer(query_ref).1
+    let dot = inner.find(".") catch { NotFound {} => return "" }
+    inner[dot + 1..].clone()
+}
+
+/// Rewrites a queryRef string (including aggregation wrappers, Table.Field, Table.Hierarchy.Level
+/// and auto-date Variation paths) using an optional exact FieldHint from the sibling expression.
+priv fn rewrite_query_ref_with_hint(query_ref: str, spec: RewriteMap, hint: FieldHint) -> str {
+    let unwrapped = unwrap_query_ref_outer(query_ref)
+    let prefix = unwrapped.0
+    let inner = unwrapped.1
+    if !prefix.is_empty() {
+        let rewritten_inner = rewrite_query_ref_with_hint(inner, spec, hint)
+        if rewritten_inner == inner { return query_ref.clone() }
+        return "$prefix($rewritten_inner)"
+    }
+
+    if hint.has_field && !hint.old_table.is_empty() && !hint.old_name.is_empty() {
+        let expected_prefix = "${hint.old_table}.${hint.old_name}"
+        if bloodpbi.model.eq_ignore_ascii_case(query_ref, expected_prefix) {
+            return "${hint.new_table}.${hint.new_name}"
+        }
+        if query_ref.len() > expected_prefix.len()
+            && bloodpbi.model.eq_ignore_ascii_case(query_ref[..expected_prefix.len()], expected_prefix)
+            && query_ref.byte(expected_prefix.len()) == '.' {
+            let tail = query_ref[expected_prefix.len() + 1..].clone()
+            return "${hint.new_table}.${hint.new_name}.$tail"
+        }
+    }
+
+    rewrite_query_ref_plain(query_ref, spec)
+}
+
+priv fn unwrap_query_ref_outer(query_ref: str) -> (str, str) {
+    if !query_ref.ends_with(")") { return ("", query_ref.clone()) }
+    let open = query_ref.find("(") catch { NotFound {} => return ("", query_ref.clone()) }
+    let prefix = query_ref[..open].clone()
+    let is_known = QUERY_REF_AGGREGATIONS.any({ agg => bloodpbi.model.eq_ignore_ascii_case(agg, prefix) })
+    if !is_known { return ("", query_ref.clone()) }
+    (prefix, query_ref[open + 1..query_ref.len() - 1].clone())
+}
+
+priv fn rewrite_query_ref_plain(query_ref: str, spec: RewriteMap) -> str {
+    let split = split_query_ref_table(query_ref, spec)
+    let table = split.0
+    let rest = split.1
+    if table.is_empty() || rest.is_empty() { return query_ref.clone() }
+
+    if has_exact_field_remap(spec, table, rest, .Unknown) {
+        let resolved = resolve_field(spec, table, rest, .Unknown)
+        return "${resolved.0}.${resolved.1}"
+    }
+
+    let next_dot = rest.find(".") catch { NotFound {} => rest.len() }
+    if next_dot < rest.len() {
+        let segment = rest[..next_dot].clone()
+        let tail = rest[next_dot + 1..].clone()
+        let is_variation = bloodpbi.model.to_ascii_lower(tail).starts_with("variation.")
+        let kind: bloodpbi.model.FieldRefKind = if is_variation { .Column } else { .HierarchyLevel }
+        let resolved = resolve_field(spec, table, segment, kind)
+        return "${resolved.0}.${resolved.1}.$tail"
+    }
+
+    let resolved = resolve_field(spec, table, rest, .Unknown)
+    "${resolved.0}.${resolved.1}"
+}
+
+priv fn split_query_ref_table(query_ref: str, spec: RewriteMap) -> (str, str) {
+    let best_len: u64 = 0
+    for pair in spec.tables {
+        let candidate = pair.0
+        if candidate.len() > best_len && starts_with_table_dot(query_ref, candidate) {
+            best_len = candidate.len()
+        }
+    }
+    for remap in spec.fields {
+        let candidate = remap.from_table
+        if candidate.len() > best_len && starts_with_table_dot(query_ref, candidate) {
+            best_len = candidate.len()
+        }
+    }
+    if best_len > 0 {
+        return (query_ref[..best_len].clone(), query_ref[best_len + 1..].clone())
+    }
+    let dot = query_ref.find(".") catch { NotFound {} => return ("", "") }
+    (query_ref[..dot].clone(), query_ref[dot + 1..].clone())
+}
+
+priv fn starts_with_table_dot(query_ref: str, table: str) -> bool {
+    query_ref.len() > table.len() + 1
+        && query_ref.byte(table.len()) == '.'
+        && bloodpbi.model.eq_ignore_ascii_case(query_ref[..table.len()], table)
+}
+
+priv fn has_exact_field_remap(
+    spec: RewriteMap,
+    entity: str,
+    property_name: str,
+    kind: bloodpbi.model.FieldRefKind,
+) -> bool {
+    spec.fields.any { remap =>
+        bloodpbi.model.eq_ignore_ascii_case(remap.from_table, entity)
+            && bloodpbi.model.eq_ignore_ascii_case(remap.from_name, property_name)
+            && remap_kind_matches(remap.kind, kind)
+    }
+}

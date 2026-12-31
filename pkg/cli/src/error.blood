@@ -26,6 +26,16 @@ priv enum Error {
     OutputExists { path: str }
     /// A table does not fit the file format.
     Export { table: str, cause: bloodpbi.export.Error }
+    /// rewrite-report requires exactly one of --out-dir or --in-place.
+    RewriteOutputMode
+    /// The JSON rewrite mapping file is invalid.
+    BadRewriteMap { path: str, cause: bloodpbi.pbir.Error }
+    /// The input path holds no PBIR report definition.
+    NoReport { path: str }
+    /// The input path holds more than one PBIR report folder.
+    AmbiguousReport { path: str, first: str, second: str }
+    /// Rewriting the PBIR report failed.
+    RewriteReport { path: str, cause: bloodpbi.pbir.Error }
 }
 
 /// The failure as one line for the terminal.
@@ -49,5 +59,10 @@ priv fn error_message(error: Error) -> str {
         .OutputExists { path } => "$path: already exists",
         .Export { table, cause: .EmptySchema } => "table $table: has no columns, which Parquet cannot store; use --format ipc",
         .Export { table, cause } => "table $table: cannot export: $cause",
+        .RewriteOutputMode => "choose exactly one of --out-dir or --in-place",
+        .BadRewriteMap { path, cause } => "$path: invalid rewrite map: $cause",
+        .NoReport { path } => "$path: holds no PBIR report definition",
+        .AmbiguousReport { path, first, second } => "$path: holds more than one PBIR report: $first and $second",
+        .RewriteReport { path, cause } => "$path: cannot rewrite report: $cause",
     }
 }

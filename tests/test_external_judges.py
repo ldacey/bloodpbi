@@ -59,6 +59,7 @@ ABI_SYMBOLS = {
     "bloodpbi_convert_bim_into",
     "bloodpbi_export_vpax_into",
     "bloodpbi_diff_bytes_into",
+    "bloodpbi_rewrite_pbir_json_into",
     "bloodpbi_table_stream_open",
     "bloodpbi_table_stream_row_count",
     "bloodpbi_table_stream_schema_ipc_into",

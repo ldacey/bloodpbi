@@ -1,0 +1,486 @@
+/// Unit tests for lossless PBIR report rewriting, DAX rewriting and rewrite map parsing.
+namespace bloodpbi.pbir
+
+priv fn parse_map_failure(text: str) -> Option<Error> {
+    (try parse_rewrite_map(text)).err()
+}
+
+priv fn find_output_file(files: [bloodpbi.model.VirtualFile], path: str) -> bloodpbi.model.VirtualFile {
+    for file in files {
+        if file.path == path { return file.clone() }
+    }
+    assert false
+    bloodpbi.model.VirtualFile { path: "", bytes: [] }
+}
+
+test "parse_rewrite_map parses tables, fields and dataset references including UTF-16LE and aliases" {
+    let raw = r#"{
+        "tables": { "LegacySales": "FactSales" },
+        "fields": [
+            {
+                "kind": "measure",
+                "from_table": "LegacySales",
+                "from_name": "TotAmt",
+                "to_table": "KeyMeasures",
+                "to_name": "Total Sales"
+            },
+            {
+                "kind": "hierarchy",
+                "from_table": "LegacyDate",
+                "from_name": "CalHier",
+                "to_name": "Calendar"
+            }
+        ],
+        "dataset_reference": { "by_path": "../Gold.SemanticModel" }
+    }"#
+    let map = parse_rewrite_map(raw)?
+    assert map.tables == [("LegacySales", "FactSales")]
+    assert map.fields == [
+        FieldRemap {
+            kind: .Some(.Measure)
+            from_table: "LegacySales"
+            from_name: "TotAmt"
+            to_table: "KeyMeasures"
+            to_name: "Total Sales"
+        },
+        FieldRemap {
+            kind: .Some(.HierarchyLevel)
+            from_table: "LegacyDate"
+            from_name: "CalHier"
+            to_table: ""
+            to_name: "Calendar"
+        },
+    ]
+    assert map.dataset == .ByPath { path: "../Gold.SemanticModel" }
+
+    let utf16_bytes = bloodpbi.model.encode_utf16le(raw)
+    assert parse_rewrite_map(utf16_bytes)? == map
+
+    let by_conn_str = parse_rewrite_map(r#"{"dataset_reference":{"by_connection":"Data Source=pbiazure://api"}}"#)?
+    assert by_conn_str.dataset == .ByConnection { connection_string: "Data Source=pbiazure://api" }
+
+    let by_conn_obj = parse_rewrite_map(
+        r#"{"dataset_reference":{"byConnection":{"connection_string":"Data Source=powerbi://ws/model"}}}"#,
+    )?
+    assert by_conn_obj.dataset == .ByConnection { connection_string: "Data Source=powerbi://ws/model" }
+
+    let by_path_camel = parse_rewrite_map(r#"{"dataset_reference":{"byPath":{"path":"../Other.SemanticModel"}}}"#)?
+    assert by_path_camel.dataset == .ByPath { path: "../Other.SemanticModel" }
+
+    let empty = parse_rewrite_map("{}")?
+    assert empty == RewriteMap {}
+}
+
+test "parse_rewrite_map fails closed on unknown keys, wrong types, blank names and dual bindings" {
+    assert parse_map_failure("[]") is .Some(Error { kind: .WrongType, .. })
+    assert parse_map_failure(r#"{"unknown":1}"#) is .Some(Error { kind: .WrongType, path: "unknown", .. })
+    assert parse_map_failure(r#"{"tables":[]}"#) is .Some(Error { kind: .WrongType, path: "tables", .. })
+    assert parse_map_failure(r#"{"tables":{"Sales":""}}"#) is .Some(Error { kind: .MissingValue, .. })
+    assert parse_map_failure(r#"{"tables":{"  ":"FactSales"}}"#) is .Some(Error { kind: .MissingValue, .. })
+    assert parse_map_failure(r#"{"fields":[{}]}"#) is .Some(Error { kind: .MissingValue, .. })
+    assert parse_map_failure(r#"{"fields":[{"from_table":"Sales","from_name":" "}]}"#)
+        is .Some(Error { kind: .MissingValue, .. })
+    assert parse_map_failure(r#"{"fields":[{"from_table":"Sales","from_name":"Amt","to_table":" "}]}"#)
+        is .Some(Error { kind: .MissingValue, .. })
+    assert parse_map_failure(r#"{"fields":[{"from_table":"Sales","from_name":"Amt","kind":"bogus"}]}"#)
+        is .Some(Error { kind: .WrongType, .. })
+    assert parse_map_failure(r#"{"fields":[{"from_table":"Sales","from_name":"Amt","extra":true}]}"#)
+        is .Some(Error { kind: .WrongType, .. })
+    assert parse_map_failure(r#"{"dataset_reference":{"by_path":"../A","by_connection":"cs"}}"#)
+        is .Some(Error { kind: .WrongType, .. })
+    assert parse_map_failure(r#"{"dataset_reference":{"by_path":""}}"#)
+        is .Some(Error { kind: .MissingValue, .. })
+    assert parse_map_failure(r#"{"dataset_reference":{"other":"x"}}"#)
+        is .Some(Error { kind: .WrongType, .. })
+}
+
+test "rewrite_dax_expression preserves comments, strings, VARs and variations while rewriting refs" {
+    let spec = RewriteMap {
+        tables: [("LegacySales", "Fact Sales"), ("Cust", "DimCustomer")].to_vec()
+        fields: [
+            FieldRemap {
+                kind: .Some(.Column)
+                from_table: "LegacySales"
+                from_name: "Amt"
+                to_name: "Amount [USD]"
+            },
+            FieldRemap {
+                kind: .Some(.Measure)
+                from_table: "LegacySales"
+                from_name: "TotAmt"
+                to_table: "KeyMeasures"
+                to_name: "Total Sales"
+            },
+        ].to_vec()
+    }
+    let expr = "VAR Cust = 1\n// keep LegacySales[Amt] comment\n-- keep [TotAmt] line comment\n/* keep ALL(LegacySales) block */\nRETURN\nCALCULATE(\n    SUM('LegacySales'[Amt]) + [TotAmt] + MAX(LegacySales[OrderDate].[Year]),\n    ALL(LegacySales),\n    FILTER(Cust, \"LegacySales[Amt]\" <> \"x\")\n) + Cust"
+    let rewritten = rewrite_dax_expression(expr, spec, .ExtensionMeasure { owner_table: "LegacySales" })
+    assert rewritten.1
+    assert rewritten.0.contains("// keep LegacySales[Amt] comment")
+    assert rewritten.0.contains("-- keep [TotAmt] line comment")
+    assert rewritten.0.contains("/* keep ALL(LegacySales) block */")
+    assert rewritten.0.contains("\"LegacySales[Amt]\"")
+    assert rewritten.0.contains("SUM('Fact Sales'[Amount [USD]]])")
+    assert rewritten.0.contains("+ [Total Sales]")
+    assert rewritten.0.contains("MAX('Fact Sales'[OrderDate].[Year])")
+    assert rewritten.0.contains("ALL('Fact Sales')")
+    assert rewritten.0.contains("FILTER(Cust,")
+    assert rewritten.0.ends_with("+ Cust")
+
+    let vc_expr = "RUNNINGSUM([TotAmt]) + [VisualOnly] + SUM(LegacySales[Amt]) + COUNTROWS(Cust)"
+    let vc_rewritten = rewrite_dax_expression(
+        vc_expr,
+        spec,
+        .VisualCalculation { local_renames: [("TotAmt", "Total Sales")].to_vec() },
+    )
+    assert vc_rewritten.1
+    assert vc_rewritten.0 == "RUNNINGSUM([Total Sales]) + [VisualOnly] + SUM('Fact Sales'[Amount [USD]]]) + COUNTROWS(DimCustomer)"
+
+    let vc_untouched = rewrite_dax_expression(
+        "RUNNINGSUM([VisualOnly])",
+        spec,
+        .VisualCalculation { local_renames: [] },
+    )
+    assert !vc_untouched.1
+    assert vc_untouched.0 == "RUNNINGSUM([VisualOnly])"
+}
+
+test "rewrite_files splits shared From aliases, syncs identifiers, preserves assets and stays idempotent" {
+    let spec = parse_rewrite_map(r#"{
+        "tables": { "LegacySales": "FactSales", "LegacyDate": "DimDate" },
+        "fields": [
+            { "kind": "column", "from_table": "LegacySales", "from_name": "Amt", "to_name": "Amount" },
+            { "kind": "measure", "from_table": "LegacySales", "from_name": "TotAmt", "to_table": "KeyMeasures", "to_name": "Total Sales" },
+            { "kind": "hierarchyLevel", "from_table": "LegacyDate", "from_name": "CalHier", "to_name": "Calendar" }
+        ],
+        "dataset_reference": { "by_path": "../Gold.SemanticModel" }
+    }"#)?
+
+    let png_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    let version_raw = "  {\"version\":\"2.0\"}  "
+    let untouched_page = "{\"name\":\"p2\",\"displayName\":\"Unchanged\"}"
+    let visual_json = r#"{
+        "name": "v1",
+        "customUnknownKey": 42,
+        "visual": {
+            "visualType": "clusteredColumnChart",
+            "query": {
+                "queryState": {
+                    "Category": {
+                        "projections": [
+                            {
+                                "field": {
+                                    "HierarchyLevel": {
+                                        "Expression": {
+                                            "Hierarchy": {
+                                                "Expression": { "SourceRef": { "Entity": "LegacyDate" } },
+                                                "Hierarchy": "CalHier"
+                                            }
+                                        },
+                                        "Level": "Year"
+                                    }
+                                },
+                                "queryRef": "LegacyDate.CalHier.Year",
+                                "nativeQueryRef": "Year"
+                            }
+                        ]
+                    },
+                    "Y": {
+                        "projections": [
+                            {
+                                "field": {
+                                    "Measure": {
+                                        "Expression": { "SourceRef": { "Entity": "LegacySales" } },
+                                        "Property": "TotAmt"
+                                    }
+                                },
+                                "queryRef": "LegacySales.TotAmt",
+                                "nativeQueryRef": "TotAmt",
+                                "displayName": "Executive Revenue"
+                            },
+                            {
+                                "field": {
+                                    "Aggregation": {
+                                        "Expression": {
+                                            "Column": {
+                                                "Expression": { "SourceRef": { "Entity": "LegacySales" } },
+                                                "Property": "Amt"
+                                            }
+                                        },
+                                        "Function": 0
+                                    }
+                                },
+                                "queryRef": "Sum(LegacySales.Amt)",
+                                "nativeQueryRef": "Amt"
+                            },
+                            {
+                                "field": {
+                                    "NativeVisualCalculation": {
+                                        "Language": "dax",
+                                        "Expression": ["RUNNINGSUM([TotAmt])", "+ [LocalOnly]"],
+                                        "Name": "Running"
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                "sortDefinition": {
+                    "sort": [
+                        { "field": { "SelectRef": { "ExpressionName": "LegacySales.TotAmt" } }, "direction": "Descending" }
+                    ]
+                }
+            },
+            "objects": {
+                "columnWidth": [
+                    { "properties": { "value": { "expr": { "Literal": { "Value": "120D" } } } }, "selector": { "metadata": "Sum(LegacySales.Amt)" } }
+                ]
+            }
+        },
+        "filterConfig": {
+            "filters": [
+                {
+                    "name": "f1",
+                    "field": { "Column": { "Expression": { "SourceRef": { "Entity": "LegacySales" } }, "Property": "Amt" } },
+                    "filter": {
+                        "Version": 2,
+                        "From": [{ "Name": "s", "Entity": "LegacySales", "Type": 0 }],
+                        "Where": [
+                            {
+                                "Condition": {
+                                    "And": {
+                                        "Left": { "Column": { "Expression": { "SourceRef": { "Source": "s" } }, "Property": "Amt" } },
+                                        "Right": { "Measure": { "Expression": { "SourceRef": { "Source": "s" } }, "Property": "TotAmt" } }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    }"#
+    let ext_json = r#"{
+        "entities": [
+            {
+                "name": "LegacySales",
+                "measures": [
+                    {
+                        "name": "TotAmt",
+                        "expression": ["// report measure", "SUM(LegacySales[Amt])"],
+                        "formatStringDefinition": { "expression": "\"$#,0\"" }
+                    }
+                ]
+            }
+        ]
+    }"#
+
+    let input: Vec<bloodpbi.model.VirtualFile> = [
+        json_file("definition.pbir", r#"{"$schema":"https://example/pbir","version":"4.0","datasetReference":{"byPath":{"path":"../Legacy.SemanticModel"}}}"#),
+        json_file("definition/version.json", version_raw),
+        json_file("definition/report.json", "{}"),
+        json_file("definition/reportExtensions.json", ext_json),
+        json_file("definition/pages/p1/page.json", "{\"name\":\"p1\",\"displayName\":\"Sales\"}"),
+        json_file("definition/pages/p1/visuals/v1/visual.json", visual_json),
+        json_file("definition/pages/p2/page.json", untouched_page),
+        bloodpbi.model.VirtualFile { path: "StaticResources/RegisteredResources/logo.png", bytes: png_bytes.clone() },
+    ].to_vec()
+
+    let rewritten = rewrite_files(input, spec)?
+    assert find_output_file(rewritten, "StaticResources/RegisteredResources/logo.png").bytes == png_bytes
+    assert find_output_file(rewritten, "definition/version.json").bytes == std.bytes.of_str(version_raw)
+    assert find_output_file(rewritten, "definition/pages/p2/page.json").bytes == std.bytes.of_str(untouched_page)
+
+    let pbir_text = find_output_file(rewritten, "definition.pbir").bytes.to_str()?
+    assert pbir_text.contains("\"path\": \"../Gold.SemanticModel\"")
+    assert pbir_text.contains(r#""$schema": "https://example/pbir""#)
+    assert pbir_text.ends_with("\n")
+
+    let vis_text = find_output_file(rewritten, "definition/pages/p1/visuals/v1/visual.json").bytes.to_str()?
+    assert vis_text.contains("\"customUnknownKey\": 42")
+    assert vis_text.contains("\"displayName\": \"Executive Revenue\"")
+    assert vis_text.contains("\"queryRef\": \"KeyMeasures.Total Sales\"")
+    assert vis_text.contains("\"nativeQueryRef\": \"Total Sales\"")
+    assert vis_text.contains("\"queryRef\": \"Sum(FactSales.Amount)\"")
+    assert vis_text.contains("\"nativeQueryRef\": \"Amount\"")
+    assert vis_text.contains("\"queryRef\": \"DimDate.Calendar.Year\"")
+    assert vis_text.contains("\"ExpressionName\": \"KeyMeasures.Total Sales\"")
+    assert vis_text.contains("\"metadata\": \"Sum(FactSales.Amount)\"")
+    assert vis_text.contains("RUNNINGSUM([Total Sales])")
+    assert vis_text.contains("+ [LocalOnly]")
+    assert vis_text.contains("\"Entity\": \"FactSales\"")
+    assert vis_text.contains("\"Entity\": \"KeyMeasures\"")
+    assert vis_text.contains("\"Source\": \"k\"")
+
+    let ext_text = find_output_file(rewritten, "definition/reportExtensions.json").bytes.to_str()?
+    assert ext_text.contains("\"name\": \"KeyMeasures\"")
+    assert ext_text.contains("\"name\": \"Total Sales\"")
+    assert ext_text.contains("SUM(FactSales[Amount])")
+    assert !ext_text.contains("LegacySales")
+
+    let parsed = parse_pbir(rewritten)?
+    assert parsed.dataset_path == "../Gold.SemanticModel"
+    assert parsed.extension_measures.len() == 1
+    assert parsed.extension_measures[0].table == "KeyMeasures"
+    assert parsed.extension_measures[0].measure.name == "Total Sales"
+
+    let second = rewrite_files(rewritten, spec)?
+    assert second == rewritten
+}
+
+test "rewrite_files fails closed when definition/report.json is missing or duplicated across roots" {
+    let empty_spec = RewriteMap {}
+    let missing = (try rewrite_files([json_file("definition.pbir", "{}")], empty_spec)).err()
+    assert missing == .Some(Error { kind: .MissingPart, path: "definition/report.json" })
+
+    let duplicate = (try rewrite_files(
+        [
+            json_file("A.Report/definition/report.json", "{}"),
+            json_file("B.Report/definition/report.json", "{}"),
+        ],
+        empty_spec,
+    )).err()
+    assert duplicate is .Some(Error { kind: .WrongType, .. })
+}
+
+test "rewrite_files reuses existing From aliases, respects nested scopes, rewrites variations and merges extension entities" {
+    let spec = parse_rewrite_map(r#"{
+        "tables": { "Sales": "FactSales" },
+        "fields": [
+            { "kind": "column", "from_table": "Sales", "from_name": "OrderDate", "to_name": "Order Date" },
+            { "kind": "measure", "from_table": "Sales", "from_name": "GrossMargin", "to_table": "KeyMeasures", "to_name": "Gross Margin" }
+        ]
+    }"#)?
+
+    let visual_json = r#"{
+        "name": "v_nested",
+        "visual": {
+            "visualType": "tableEx",
+            "query": {
+                "queryState": {
+                    "Values": {
+                        "projections": [
+                            {
+                                "field": {
+                                    "HierarchyLevel": {
+                                        "Expression": {
+                                            "Hierarchy": {
+                                                "Expression": {
+                                                    "PropertyVariationSource": {
+                                                        "Expression": { "SourceRef": { "Entity": "Sales" } },
+                                                        "Name": "Variation",
+                                                        "Property": "OrderDate"
+                                                    }
+                                                },
+                                                "Hierarchy": "Date Hierarchy"
+                                            }
+                                        },
+                                        "Level": "Year"
+                                    }
+                                },
+                                "queryRef": "Sales.OrderDate.Variation.Date Hierarchy.Year",
+                                "nativeQueryRef": "Year"
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        "filterConfig": {
+            "filters": [
+                {
+                    "name": "reuse_and_shadow",
+                    "filter": {
+                        "Version": 2,
+                        "From": [
+                            { "Name": "s", "Entity": "Sales", "Type": 0 },
+                            { "Name": "km", "Entity": "KeyMeasures", "Type": 0 }
+                        ],
+                        "Where": [
+                            {
+                                "Condition": {
+                                    "And": {
+                                        "Left": { "Column": { "Expression": { "SourceRef": { "Source": "s" } }, "Property": "OrderDate" } },
+                                        "Right": { "Measure": { "Expression": { "SourceRef": { "Source": "s" } }, "Property": "GrossMargin" } }
+                                    }
+                                }
+                            },
+                            {
+                                "Subquery": {
+                                    "Query": {
+                                        "From": [{ "Name": "s", "Entity": "OtherTable", "Type": 0 }],
+                                        "Where": [
+                                            { "Column": { "Expression": { "SourceRef": { "Source": "s" } }, "Property": "OrderDate" } }
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    }"#
+
+    let ext_json = r#"{
+        "entities": [
+            {
+                "name": "Sales",
+                "measures": [
+                    { "name": "KeepLocal", "expression": "COUNTROWS(Sales)" },
+                    { "name": "GrossMargin", "expression": "SUM(Sales[OrderDate])" }
+                ]
+            },
+            {
+                "name": "KeyMeasures",
+                "measures": [
+                    { "name": "ExistingKPI", "expression": "1" }
+                ]
+            }
+        ]
+    }"#
+
+    let files = rewrite_files(
+        [
+            json_file("definition/report.json", "{}"),
+            json_file("definition/reportExtensions.json", ext_json),
+            json_file("definition/pages/p1/page.json", r#"{"name":"p1"}"#),
+            json_file("definition/pages/p1/visuals/v_nested/visual.json", visual_json),
+        ],
+        spec,
+    )?
+
+    let vis_doc = std.json.Doc.parse_bytes(find_output_file(files, "definition/pages/p1/visuals/v_nested/visual.json").bytes)?
+    let vis_text = find_output_file(files, "definition/pages/p1/visuals/v_nested/visual.json").bytes.to_str()?
+    assert vis_text.contains("\"queryRef\": \"FactSales.Order Date.Variation.Date Hierarchy.Year\"")
+    assert vis_text.contains("\"Property\": \"Order Date\"")
+    assert vis_text.contains("\"Source\": \"km\"")
+    assert vis_text.contains("\"Entity\": \"OtherTable\"")
+
+    let .Some(fc) = vis_doc.root().get("filterConfig") else { return assert false }
+    let .Some(filters) = fc.get("filters") else { return assert false }
+    let .Some(first_filter) = filters.at(0) else { return assert false }
+    let .Some(filter_obj) = first_filter.get("filter") else { return assert false }
+    let .Some(from_node) = filter_obj.get("From") else { return assert false }
+    assert from_node.len() == 2
+    let .Some(where_node) = filter_obj.get("Where") else { return assert false }
+    let .Some(second_where) = where_node.at(1) else { return assert false }
+    let .Some(subquery) = second_where.get("Subquery") else { return assert false }
+    let .Some(query) = subquery.get("Query") else { return assert false }
+    let .Some(inner_where) = query.get("Where") else { return assert false }
+    let .Some(inner_first) = inner_where.at(0) else { return assert false }
+    let .Some(inner_col) = inner_first.get("Column") else { return assert false }
+    assert loose_text(inner_col, "Property") == "OrderDate"
+
+    let ext_doc = std.json.Doc.parse_bytes(find_output_file(files, "definition/reportExtensions.json").bytes)?
+    let .Some(entities) = ext_doc.root().get("entities") else { return assert false }
+    assert entities.len() == 2
+    let .Some(first_entity) = entities.at(0) else { return assert false }
+    let .Some(first_measures) = first_entity.get("measures") else { return assert false }
+    assert loose_text(first_entity, "name") == "FactSales"
+    assert first_measures.len() == 1
+    let .Some(second_entity) = entities.at(1) else { return assert false }
+    let .Some(second_measures) = second_entity.get("measures") else { return assert false }
+    assert loose_text(second_entity, "name") == "KeyMeasures"
+    assert second_measures.len() == 2
+}

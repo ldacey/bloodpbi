@@ -73,6 +73,10 @@ test "every command parses" {
     assert cli.parse<Command>(["convert-bim", "--out", "m.bim", "a"])? == .ConvertBim { out: "m.bim", path: "a" }
     assert cli.parse<Command>(["convert-bim", "--out", "-", "a"])? == .ConvertBim { out: "-", path: "a" }
     assert cli.parse<Command>(["diff", "a", "b"])? == .Diff { before_path: "a", after_path: "b" }
+    assert cli.parse<Command>(["rewrite-report", "--map", "m.json", "--out-dir", "out", "Sales.Report"])?
+        == .RewriteReport { map: "m.json", out_dir: .Some("out"), in_place: false, path: "Sales.Report" }
+    assert cli.parse<Command>(["rewrite-report", "--map", "m.json", "--in-place", "Sales.pbip"])?
+        == .RewriteReport { map: "m.json", out_dir: .None, in_place: true, path: "Sales.pbip" }
 }
 
 test "a refused command line has status 2 and help and version have status 0" {
@@ -539,4 +543,45 @@ test "host path helpers support POSIX paths" {
     assert resolve_host_relative(posix, "/work/Sales.Report", "../Sales.SemanticModel") == "/work/Sales.SemanticModel"
     assert resolve_host_relative(posix, "/work/Sales.Report", "..\\Sales.SemanticModel") == "/work/Sales.SemanticModel"
     assert resolve_host_relative(posix, "/work/a", "reports\\Weekly.Report") == "/work/a/reports/Weekly.Report"
+}
+
+test "rewrite-report validates flags, rewrites to out-dir and rewrites in-place idempotently" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_project("/work", "Retail", "FactSales")?
+        let visual = r#"{"name":"v1","visual":{"visualType":"card","query":{"queryState":{"Values":{"projections":[{"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Amt"}},"queryRef":"Sales.Amt","nativeQueryRef":"Amt"}]}}}}}"#
+        put("/work/Retail.Report/definition/pages/p1/visuals/v1/visual.json", visual)?
+        put(
+            "/work/map.json",
+            r#"{"tables":{"Sales":"FactSales"},"fields":[{"kind":"column","from_table":"Sales","from_name":"Amt","to_name":"Amount"}],"dataset_reference":{"by_path":"../Gold.SemanticModel"}}"#,
+        )?
+
+        assert run(["rewrite-report", "--map", "/work/map.json", "/work/Retail.pbip"]) == STATUS_REFUSED
+        assert run(["rewrite-report", "--map", "/work/map.json", "--in-place", "--out-dir", "/out", "/work/Retail.pbip"])
+            == STATUS_REFUSED
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["rewrite-report", "--map", "/work/map.json", "--out-dir", "/out/report", "/work/Retail.pbip"])
+            == STATUS_OK
+        assert std.sys.Fs.read_text("/out/report/definition.pbir")?.contains("../Gold.SemanticModel")
+        assert std.sys.Fs.read_text("/out/report/definition/pages/p1/visuals/v1/visual.json")?.contains("FactSales.Amount")
+
+        assert run(["rewrite-report", "--map", "/work/map.json", "--out-dir", "/out/report", "/work/Retail.pbip"])
+            == STATUS_REFUSED
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["rewrite-report", "--map", "/work/map.json", "--in-place", "/work/Retail.pbip"]) == STATUS_OK
+        let first_lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert first_lines.len() == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["rewrite-report", "--map", "/work/map.json", "--in-place", "/work/Retail.pbip"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["rewrite-report", "--map", "/work/map.json", "--out-dir", "/out/from-project-dir", "/work"])
+            == STATUS_OK
+        assert std.sys.Fs.read_text("/out/from-project-dir/definition.pbir")?.contains("../Gold.SemanticModel")
+    }
 }

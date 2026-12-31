@@ -1,0 +1,261 @@
+/// Declarative mapping schema and field resolution rules for lossless PBIR rewriting.
+namespace bloodpbi.pbir
+
+/// One column, measure or hierarchy remap from an old table and field name to a new target.
+@derive(Eq, Show)
+pub struct FieldRemap {
+    pub kind: Option<bloodpbi.model.FieldRefKind> = .None
+    pub from_table: str
+    pub from_name: str
+    pub to_table: str = ""
+    pub to_name: str = ""
+}
+
+/// How definition.pbir datasetReference should be updated when rewriting a PBIR report.
+@derive(Eq, Show)
+pub enum DatasetBinding {
+    Unchanged
+    ByPath { path: str }
+    ByConnection { connection_string: str }
+}
+
+/// Table renames, field remaps and an optional semantic model binding for PBIR rewriting.
+@derive(Eq, Show)
+pub struct RewriteMap {
+    pub tables: Vec<(str, str)> = []
+    pub fields: Vec<FieldRemap> = []
+    pub dataset: DatasetBinding = .Unchanged
+}
+
+/// Parses a UTF-8 or UTF-16LE JSON rewrite mapping document, failing closed on unknown keys or
+/// invalid values.
+pub fn parse_rewrite_map(bytes: [u8]) -> RewriteMap fails { Error } {
+    let document = std.json.Doc.new()
+    load_encoded_document(bytes, "", mut document)?
+    let root = document.root()
+    require_object(root, "")?
+
+    let tables: Vec<(str, str)> = []
+    let fields: Vec<FieldRemap> = []
+    let dataset = DatasetBinding.Unchanged
+
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        let key = member.key_str()
+        if member.value.is_null() {
+            if key != "tables" && key != "fields" && key != "dataset_reference" {
+                fail Error { kind: .WrongType, path: key }
+            }
+            continue
+        }
+        match key {
+            "tables" => parse_table_renames(member.value, mut tables)?,
+            "fields" => parse_field_remaps(member.value, mut fields)?,
+            "dataset_reference" => dataset = parse_dataset_reference(member.value)?,
+            _ => fail Error { kind: .WrongType, path: key },
+        }
+    }
+    RewriteMap { tables, fields, dataset }
+}
+
+priv fn parse_table_renames(node: std.json.DocNode, mut tables: Vec<(str, str)>) fails { Error } {
+    require_object(node, "tables")?
+    let entries = node.fields()
+    while entries.next(node) is .Some(entry) {
+        let from_table = entry.key_str()
+        if from_table.trim().is_empty() { fail Error { kind: .MissingValue, path: "tables" } }
+        let entry_path = "tables.$from_table"
+        let .Some(to_table) = entry.value.as_str() else { fail Error { kind: .WrongType, path: entry_path } }
+        if to_table.trim().is_empty() { fail Error { kind: .MissingValue, path: entry_path } }
+        tables.push((from_table, to_table))
+    }
+}
+
+priv fn parse_field_remaps(node: std.json.DocNode, mut fields: Vec<FieldRemap>) fails { Error } {
+    if !node.is_array() { fail Error { kind: .WrongType, path: "fields" } }
+    let index: u64 = 0
+    let entries = node.elems()
+    while entries.next(node) is .Some(entry) {
+        fields.push(parse_field_remap(entry, "fields[$index]")?)
+        index += 1
+    }
+}
+
+priv fn parse_field_remap(node: std.json.DocNode, path: str) -> FieldRemap fails { Error } {
+    require_object(node, path)?
+    let kind: Option<bloodpbi.model.FieldRefKind> = .None
+    let from_table = ""
+    let from_name = ""
+    let to_table = ""
+    let to_name = ""
+
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        let key = member.key_str()
+        let field_path = join_path(path, key)
+        match key {
+            "kind" => {
+                if !member.value.is_null() {
+                    let .Some(text) = member.value.as_str() else { fail Error { kind: .WrongType, path: field_path } }
+                    kind = .Some(parse_remap_kind(text, field_path)?)
+                }
+            }
+            "from_table" => from_table = require_non_blank_str(member.value, field_path)?,
+            "from_name" => from_name = require_non_blank_str(member.value, field_path)?,
+            "to_table" => {
+                if !member.value.is_null() { to_table = require_non_blank_str(member.value, field_path)? }
+            }
+            "to_name" => {
+                if !member.value.is_null() { to_name = require_non_blank_str(member.value, field_path)? }
+            }
+            _ => fail Error { kind: .WrongType, path: field_path },
+        }
+    }
+    if from_table.is_empty() { fail property_error(.MissingValue, "from_table", path) }
+    if from_name.is_empty() { fail property_error(.MissingValue, "from_name", path) }
+    FieldRemap { kind, from_table, from_name, to_table, to_name }
+}
+
+priv fn parse_remap_kind(text: str, path: str) -> bloodpbi.model.FieldRefKind fails { Error } {
+    if bloodpbi.model.eq_ignore_ascii_case(text, "column") { return .Column }
+    if bloodpbi.model.eq_ignore_ascii_case(text, "measure") { return .Measure }
+    if bloodpbi.model.eq_ignore_ascii_case(text, "hierarchyLevel")
+        || bloodpbi.model.eq_ignore_ascii_case(text, "hierarchy") {
+        return .HierarchyLevel
+    }
+    fail Error { kind: .WrongType, path: path.clone() }
+}
+
+priv fn parse_dataset_reference(node: std.json.DocNode) -> DatasetBinding fails { Error } {
+    require_object(node, "dataset_reference")?
+    let by_path: Option<str> = .None
+    let by_connection: Option<str> = .None
+
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        let key = member.key_str()
+        let field_path = "dataset_reference.$key"
+        match key {
+            "by_path" | "byPath" => {
+                if !member.value.is_null() {
+                    if by_path.is_some() { fail Error { kind: .WrongType, path: "dataset_reference" } }
+                    by_path = .Some(parse_binding_target(member.value, field_path, "path", "")?)
+                }
+            }
+            "by_connection" | "byConnection" => {
+                if !member.value.is_null() {
+                    if by_connection.is_some() { fail Error { kind: .WrongType, path: "dataset_reference" } }
+                    by_connection = .Some(
+                        parse_binding_target(member.value, field_path, "connection_string", "connectionString")?,
+                    )
+                }
+            }
+            _ => fail Error { kind: .WrongType, path: field_path },
+        }
+    }
+    if by_path.is_some() && by_connection.is_some() {
+        fail Error { kind: .WrongType, path: "dataset_reference" }
+    }
+    if by_path is .Some(path) { return .ByPath { path } }
+    if by_connection is .Some(connection_string) { return .ByConnection { connection_string } }
+    .Unchanged
+}
+
+priv fn parse_binding_target(
+    node: std.json.DocNode,
+    path: str,
+    primary_key: str,
+    alt_key: str,
+) -> str fails { Error } {
+    if node.is_str() { return require_non_blank_str(node, path)? }
+    if !node.is_object() { fail Error { kind: .WrongType, path: path.clone() } }
+
+    let value: Option<str> = .None
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
+        let key = member.key_str()
+        let nested_path = join_path(path, key)
+        let allowed = key == primary_key || (!alt_key.is_empty() && key == alt_key)
+        if !allowed { fail Error { kind: .WrongType, path: nested_path } }
+        if !member.value.is_null() {
+            if value.is_some() { fail Error { kind: .WrongType, path: path.clone() } }
+            value = .Some(require_non_blank_str(member.value, nested_path)?)
+        }
+    }
+    let .Some(found) = value else { fail Error { kind: .MissingValue, path: path.clone() } }
+    found
+}
+
+priv fn require_non_blank_str(node: std.json.DocNode, path: str) -> str fails { Error } {
+    if node.is_null() { fail Error { kind: .MissingValue, path: path.clone() } }
+    let .Some(text) = node.as_str() else { fail Error { kind: .WrongType, path: path.clone() } }
+    if text.trim().is_empty() { fail Error { kind: .MissingValue, path: path.clone() } }
+    text
+}
+
+/// The renamed table for an original table name, matching ASCII case-insensitively.
+priv fn lookup_table_rename(spec: RewriteMap, table: str) -> Option<str> {
+    for pair in spec.tables {
+        if bloodpbi.model.eq_ignore_ascii_case(pair.0, table) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Resolves an original table and field pair through field remaps first and table renames second.
+priv fn resolve_field(
+    spec: RewriteMap,
+    entity: str,
+    property_name: str,
+    kind: bloodpbi.model.FieldRefKind,
+) -> (str, str) {
+    for remap in spec.fields {
+        if !bloodpbi.model.eq_ignore_ascii_case(remap.from_table, entity) { continue }
+        if !bloodpbi.model.eq_ignore_ascii_case(remap.from_name, property_name) { continue }
+        if !remap_kind_matches(remap.kind, kind) { continue }
+        let new_name = if remap.to_name.is_empty() { property_name.clone() } else { remap.to_name.clone() }
+        let new_table = if !remap.to_table.is_empty() {
+            remap.to_table.clone()
+        } else {
+            lookup_table_rename(spec, entity) ?? entity.clone()
+        }
+        return (new_table, new_name)
+    }
+    if lookup_table_rename(spec, entity) is .Some(new_table) {
+        return (new_table, property_name.clone())
+    }
+    (entity.clone(), property_name.clone())
+}
+
+/// Whether a remap's optional kind filter applies to a reference of the given kind.
+priv fn remap_kind_matches(
+    filter: Option<bloodpbi.model.FieldRefKind>,
+    kind: bloodpbi.model.FieldRefKind,
+) -> bool {
+    let .Some(expected) = filter else { return true }
+    match kind {
+        .Column | .Aggregation => expected is .Column,
+        .Measure => expected is .Measure,
+        .HierarchyLevel => expected is .HierarchyLevel,
+        .Unknown => !(expected is .HierarchyLevel),
+    }
+}
+
+/// Resolves an unqualified measure name when every matching measure remap agrees on one target name.
+priv fn resolve_unambiguous_measure(spec: RewriteMap, name: str) -> Option<str> {
+    let target: Option<str> = .None
+    for remap in spec.fields {
+        if !bloodpbi.model.eq_ignore_ascii_case(remap.from_name, name) { continue }
+        let is_measure_remap = match remap.kind {
+            .None => true,
+            .Some(.Measure) => true,
+            .Some(_) => false,
+        }
+        if !is_measure_remap || remap.to_name.is_empty() { continue }
+        if target is .Some(existing) {
+            if !bloodpbi.model.eq_ignore_ascii_case(existing, remap.to_name) { return .None }
+        } else {
+            target = .Some(remap.to_name.clone())
+        }
+    }
+    target
+}
