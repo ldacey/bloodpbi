@@ -8,6 +8,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import duckdb
+import fixture_builders
 import polars
 import pytest
 from cabi_harness import (
@@ -19,6 +21,7 @@ from cabi_harness import (
 )
 from test_external_judges import (
     read_program_json,
+    run_program,
     run_webassembly_host,
 )
 
@@ -505,3 +508,266 @@ def test_diff_detects_visual_z_assets_calculations_and_extension_measures(
             "changed_properties": ["image_path", "text_preview", "z", "calculations"],
         },
     ]
+
+
+def test_pages_catalog_captures_blank_pages_and_non_additive_page_bytes(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Verifies blank 0-visual pages, navigation targets, backgrounds and non-additive page bytes in pages.parquet.
+
+    Args:
+        library: Open C11 shared library.
+        command_line_path: Compiled CLI binary path.
+        tmp_path: Pytest temporary directory.
+    """
+    database = fixture_builders.build_database_definition()
+    data_model = fixture_builders.build_abf(fixture_builders.DataModelBuilder(database).build_files())
+
+    sales_entity = {"Name": "s", "Entity": "Sales", "Type": 0}
+    net_amount_field = fixture_builders.build_field("Column", {"Source": "s"}, "Net Amount")
+    first_visual = {
+        "name": "v1",
+        "layouts": [{"id": 0, "position": {"x": 20, "y": 40, "z": 0, "width": 300, "height": 200}}],
+        "singleVisual": {
+            "visualType": "card",
+            "projections": {"Values": [{"queryRef": "Sales.Net Amount"}]},
+            "prototypeQuery": {
+                "Version": 2,
+                "From": [sales_entity],
+                "Select": [net_amount_field | {"Name": "Sales.Net Amount"}],
+            },
+            "vcObjects": {
+                "visualLink": [
+                    {
+                        "properties": {
+                            "show": {"expr": {"Literal": {"Value": "true"}}},
+                            "type": {"expr": {"Literal": {"Value": "'PageNavigation'"}}},
+                            "navigationSection": {"expr": {"Literal": {"Value": "'PageBlank'"}}},
+                        }
+                    }
+                ]
+            },
+        },
+    }
+    second_visual = {
+        "name": "v2",
+        "layouts": [{"id": 0, "position": {"x": 360, "y": 40, "z": 1, "width": 300, "height": 200}}],
+        "singleVisual": {
+            "visualType": "tableEx",
+            "projections": {"Values": [{"queryRef": "Sales.Net Amount"}]},
+            "prototypeQuery": {
+                "Version": 2,
+                "From": [sales_entity],
+                "Select": [net_amount_field | {"Name": "Sales.Net Amount"}],
+            },
+        },
+    }
+    shared_page_config = {
+        "objects": {
+            "background": [
+                {
+                    "properties": {
+                        "color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#FFFFFF'"}}}}},
+                        "image": {
+                            "image": {
+                                "url": {
+                                    "expr": {
+                                        "ResourcePackageItem": {
+                                            "PackageName": "RegisteredResources",
+                                            "ItemName": "canvas.png",
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            ]
+        }
+    }
+    blank_page_config = {
+        "visibility": 1,
+        "objects": {
+            "background": [
+                {
+                    "properties": {
+                        "color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#0F172A'"}}}}},
+                        "image": {
+                            "image": {
+                                "url": {
+                                    "expr": {
+                                        "ResourcePackageItem": {
+                                            "PackageName": "RegisteredResources",
+                                            "ItemName": "blank.png",
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            ]
+        },
+    }
+    layout = {
+        "id": 0,
+        "reportId": 0,
+        "config": fixture_builders.encode_json({"version": "5.59", "activeSectionIndex": 0, "objects": {}}),
+        "filters": "[]",
+        "layoutOptimization": 0,
+        "resourcePackages": [{"resourcePackage": {"name": "RegisteredResources", "type": 1, "items": []}}],
+        "sections": [
+            {
+                "id": 0,
+                "name": "PageShared",
+                "displayName": "Shared Visuals",
+                "ordinal": 0,
+                "width": 1280,
+                "height": 720,
+                "config": fixture_builders.encode_json(shared_page_config),
+                "filters": "[]",
+                "visualContainers": [
+                    visual["layouts"][0]["position"]
+                    | {"config": fixture_builders.encode_json(visual), "filters": "[]"}
+                    for visual in (first_visual, second_visual)
+                ],
+            },
+            {
+                "id": 1,
+                "name": "PageBlank",
+                "displayName": "Blank Target",
+                "ordinal": 1,
+                "width": 640,
+                "height": 360,
+                "config": fixture_builders.encode_json(blank_page_config),
+                "filters": "[]",
+                "visualContainers": [],
+            },
+        ],
+    }
+
+    parts = fixture_builders.build_package_parts(has_broken_visual=False)
+    parts["Report/Layout"] = fixture_builders.encode_json(layout).encode("utf-16-le")
+    parts["DataModel"] = data_model
+    pbix_path = tmp_path / "pages_attribution.pbix"
+    pbix_path.write_bytes(fixture_builders.build_archive(parts, stored_names=("DataModel",)))
+
+    out_dir = tmp_path / "catalog"
+    cli_result = run_program(command_line_path, "export-catalog", "--out-dir", out_dir, pbix_path)
+    assert cli_result.returncode == 0, cli_result.stderr
+
+    pages_parquet = out_dir / "pages.parquet"
+    visuals_parquet = out_dir / "visuals.parquet"
+    storage_parquet = out_dir / "storage_footprints.parquet"
+    assert pages_parquet.is_file()
+
+    storage_dataframe = polars.scan_parquet(storage_parquet).collect()
+    net_amount_bytes = (
+        storage_dataframe.filter(
+            (polars.col("table_name") == "Sales") & (polars.col("column_name") == "Net Amount")
+        )["total_bytes"].item()
+    )
+    assert net_amount_bytes > 0
+
+    pages_dataframe = polars.scan_parquet(pages_parquet).collect()
+    visuals_dataframe = polars.scan_parquet(visuals_parquet).collect()
+    streams = export_catalog(library, pbix_path, "ipc")
+    pages_ipc_dataframe = polars.read_ipc_stream(streams["pages"])
+    assert pages_dataframe.equals(pages_ipc_dataframe)
+
+    expected_columns = [
+        "artifact_name",
+        "page_id",
+        "page_name",
+        "page_ordinal",
+        "page_type",
+        "width",
+        "height",
+        "is_hidden",
+        "is_navigation_target",
+        "background_color",
+        "background_image",
+        "visual_count",
+        "field_ref_count",
+        "footprint_bytes",
+        "exclusive_bytes",
+    ]
+    assert pages_dataframe.columns == expected_columns
+
+    pages_by_id = {row["page_id"]: row for row in pages_dataframe.iter_rows(named=True)}
+    assert set(pages_by_id) == {"PageShared", "PageBlank"}
+
+    shared_row = pages_by_id["PageShared"]
+    assert shared_row["artifact_name"] == "pages_attribution.pbix"
+    assert shared_row["page_name"] == "Shared Visuals"
+    assert shared_row["page_ordinal"] == 0
+    assert shared_row["width"] == 1280.0
+    assert shared_row["height"] == 720.0
+    assert shared_row["is_hidden"] is False
+    assert shared_row["is_navigation_target"] is False
+    assert shared_row["background_color"] == "#FFFFFF"
+    assert shared_row["background_image"] == "StaticResources/RegisteredResources/canvas.png"
+    assert shared_row["visual_count"] == 2
+    assert shared_row["field_ref_count"] == 0
+    assert shared_row["footprint_bytes"] == net_amount_bytes
+    assert shared_row["exclusive_bytes"] == net_amount_bytes
+
+    blank_row = pages_by_id["PageBlank"]
+    assert blank_row["page_name"] == "Blank Target"
+    assert blank_row["page_ordinal"] == 1
+    assert blank_row["width"] == 640.0
+    assert blank_row["height"] == 360.0
+    assert blank_row["is_hidden"] is True
+    assert blank_row["is_navigation_target"] is True
+    assert blank_row["background_color"] == "#0F172A"
+    assert blank_row["background_image"] == "StaticResources/RegisteredResources/blank.png"
+    assert blank_row["visual_count"] == 0
+    assert blank_row["field_ref_count"] == 0
+    assert blank_row["footprint_bytes"] == 0
+    assert blank_row["exclusive_bytes"] == 0
+
+    visuals_by_id = {row["visual_id"]: row for row in visuals_dataframe.iter_rows(named=True)}
+    assert set(visuals_by_id) == {"v1", "v2"}
+    assert visuals_by_id["v1"]["footprint_bytes"] == net_amount_bytes
+    assert visuals_by_id["v2"]["footprint_bytes"] == net_amount_bytes
+    assert visuals_by_id["v1"]["exclusive_bytes"] == 0
+    assert visuals_by_id["v2"]["exclusive_bytes"] == 0
+
+    with duckdb.connect() as connection:
+        duckdb_pages = connection.execute(
+            """
+            SELECT page_id, visual_count, is_navigation_target, background_color, background_image,
+                   footprint_bytes, exclusive_bytes
+            FROM read_parquet(?)
+            ORDER BY page_ordinal
+            """,
+            [str(pages_parquet)],
+        ).fetchall()
+        duckdb_visual_exclusive_sum = connection.execute(
+            "SELECT SUM(exclusive_bytes) FROM read_parquet(?)",
+            [str(visuals_parquet)],
+        ).fetchone()[0]
+
+    assert duckdb_pages == [
+        (
+            "PageShared",
+            2,
+            False,
+            "#FFFFFF",
+            "StaticResources/RegisteredResources/canvas.png",
+            net_amount_bytes,
+            net_amount_bytes,
+        ),
+        (
+            "PageBlank",
+            0,
+            True,
+            "#0F172A",
+            "StaticResources/RegisteredResources/blank.png",
+            0,
+            0,
+        ),
+    ]
+    assert duckdb_visual_exclusive_sum == 0

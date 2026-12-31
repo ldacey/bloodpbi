@@ -312,7 +312,7 @@ def benchmark_workload_metadata(
         return output_bytes
 
     def run_cabi_catalog_ipc() -> int:
-        """Exports all twelve catalog tables as Arrow IPC over mmap."""
+        """Exports all thirteen catalog tables as Arrow IPC over mmap."""
         output_bytes = 0
         for sample_path in sample_paths:
             with open_artifact(sample_path) as artifact:

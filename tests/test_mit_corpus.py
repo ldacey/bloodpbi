@@ -32,7 +32,7 @@ SAMPLES_DIRECTORY = Path(__file__).resolve().parents[1] / "fixtures" / "mit-samp
 MANIFEST = json.loads((SAMPLES_DIRECTORY / "manifest.json").read_text(encoding="utf-8"))
 SAMPLES = MANIFEST["samples"]
 SAMPLE_COUNT = 12
-CATALOG_TABLE_COUNT = 12
+CATALOG_TABLE_COUNT = 13
 MISSING_MODEL_CODE = -5
 OBJECT_TYPE_COLLECTIONS = {
     1: "model",
@@ -117,6 +117,7 @@ def test_sample_catalog_reads_alike_in_both_formats(file_name: str, library: Blo
         library: The open library.
     """
     sample_path = SAMPLES_DIRECTORY / file_name
+    inspected = inspect_artifact(library, sample_path)
     streams = export_catalog(library, sample_path, "ipc")
     files = export_catalog(library, sample_path, "parquet")
 
@@ -126,6 +127,36 @@ def test_sample_catalog_reads_alike_in_both_formats(file_name: str, library: Blo
         table = read_ipc(stream)
         assert_same_rows(files[table_name], table)
         assert sum(column.null_count for column in table.columns) == 0, table_name
+
+    pages_rows = read_ipc(streams["pages"]).to_pylist()
+    expected_pages = inspected["report"]["pages"] if inspected["report"] is not None else []
+    assert len(pages_rows) == len(expected_pages)
+    storage_pages = inspected["storage"]["pages"] if inspected["storage"] is not None else []
+    if inspected["storage"] is not None:
+        assert len(storage_pages) == len(expected_pages)
+
+    for index, (page_row, expected_page) in enumerate(zip(pages_rows, expected_pages, strict=True)):
+        assert page_row["artifact_name"] == file_name
+        assert page_row["page_id"] == expected_page["id"]
+        assert page_row["page_name"] == expected_page["display_name"]
+        assert page_row["page_ordinal"] == expected_page["ordinal"]
+        assert page_row["page_type"] == expected_page["page_type"]
+        assert page_row["width"] == expected_page["width"]
+        assert page_row["height"] == expected_page["height"]
+        assert page_row["is_hidden"] == expected_page["is_hidden"]
+        assert page_row["is_navigation_target"] == expected_page["is_navigation_target"]
+        assert page_row["background_color"] == expected_page["background_color"]
+        assert page_row["background_image"] == expected_page["background_image"]
+        assert page_row["visual_count"] == len(expected_page["visuals"])
+        assert page_row["field_ref_count"] == len(expected_page["field_refs"])
+        if inspected["storage"] is not None:
+            storage_page = storage_pages[index]
+            assert storage_page["page_id"] == expected_page["id"]
+            assert page_row["footprint_bytes"] == storage_page["footprint_bytes"]
+            assert page_row["exclusive_bytes"] == storage_page["exclusive_bytes"]
+        else:
+            assert page_row["footprint_bytes"] == 0
+            assert page_row["exclusive_bytes"] == 0
 
 
 @pytest.mark.parametrize("file_name", FILE_NAMES_WITH_MODEL)

@@ -2,9 +2,9 @@
 namespace bloodpbi.export
 
 /// The catalog tables, in the order a full export writes them.
-pub const CATALOG_TABLE_NAMES: [str; 12] = [
-    "tables", "columns", "measures", "relationships", "partitions", "roles", "mashup_queries", "visuals", "field_refs",
-    "storage_footprints", "audit_findings", "expressions",
+pub const CATALOG_TABLE_NAMES: [str; 13] = [
+    "tables", "columns", "measures", "relationships", "partitions", "roles", "mashup_queries", "pages", "visuals",
+    "field_refs", "storage_footprints", "audit_findings", "expressions",
 ]
 
 /// The values of one column. No value is null: text the source does not set is empty.
@@ -41,6 +41,26 @@ priv fn build_catalog_table(
     report: bloodpbi.audit.Report,
     table_name: str,
 ) -> CatalogTable fails { Error } {
+    build_catalog_table_with_attribution(artifact, report, bloodpbi.audit.ReportAttribution {}, table_name)?
+}
+
+priv fn attribution_matches(
+    report: bloodpbi.model.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+) -> bool {
+    if attribution.pages.len() != report.pages.len() { return false }
+    for index in 0..report.pages.len() {
+        if attribution.pages[index].visuals.len() != report.pages[index].visuals.len() { return false }
+    }
+    true
+}
+
+priv fn build_catalog_table_with_attribution(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+    table_name: str,
+) -> CatalogTable fails { Error } {
     let source = artifact.name
     match table_name {
         "tables" => with_model(artifact) { model => tables_catalog(source, model) },
@@ -51,12 +71,23 @@ priv fn build_catalog_table(
         "roles" => with_model(artifact) { model => roles_catalog(source, model) },
         "mashup_queries" => mashup_queries_catalog(artifact),
         "visuals" => with_report(artifact) { report =>
-            visuals_catalog(source, report, bloodpbi.audit.attribute_report(artifact))
+            if attribution_matches(report, attribution) {
+                visuals_catalog(source, report, attribution)
+            } else {
+                visuals_catalog(source, report, bloodpbi.audit.attribute_report(artifact))
+            }
         },
         "field_refs" => with_report(artifact) { pages => field_refs_catalog(source, pages) },
         "storage_footprints" => storage_catalog(artifact),
         "audit_findings" => findings_catalog(report),
         "expressions" => expressions_catalog(artifact),
+        "pages" => with_report(artifact) { report =>
+            if attribution_matches(report, attribution) {
+                pages_catalog(source, report, attribution)
+            } else {
+                pages_catalog(source, report, bloodpbi.audit.attribute_report(artifact))
+            }
+        },
         _ => fail .UnknownTable { name: table_name.clone() },
     }
 }
@@ -295,30 +326,24 @@ priv fn visuals_catalog(
         columns: [
             text_column("artifact_name", rows, { _ => source.clone() }),
             text_column("page_id", rows, { row => pages[row.owner].id.clone() }),
-            text_column("page_name", rows, { row => pages[row.owner].display_name.clone() }),
-            count_column("page_ordinal", rows, { row => pages[row.owner].ordinal }),
-            flag_column("is_page_hidden", rows, { row => pages[row.owner].is_hidden }),
             text_column("visual_id", rows, { row => pages[row.owner].visuals[row.item].id.clone() }),
             text_column("visual_type", rows, { row => pages[row.owner].visuals[row.item].visual_type.clone() }),
             text_column("title", rows, { row => pages[row.owner].visuals[row.item].title.clone() }),
             text_column("parent_group", rows, { row => pages[row.owner].visuals[row.item].parent_group.clone() }),
             real_column("x", rows, { row => pages[row.owner].visuals[row.item].x }),
             real_column("y", rows, { row => pages[row.owner].visuals[row.item].y }),
+            real_column("page_x", rows, { row => attribution.pages[row.owner].visuals[row.item].page_x }),
+            real_column("page_y", rows, { row => attribution.pages[row.owner].visuals[row.item].page_y }),
             real_column("width", rows, { row => pages[row.owner].visuals[row.item].width }),
             real_column("height", rows, { row => pages[row.owner].visuals[row.item].height }),
             real_column("z", rows, { row => pages[row.owner].visuals[row.item].z }),
             flag_column("is_hidden", rows, { row => pages[row.owner].visuals[row.item].is_hidden }),
-            count_column("field_ref_count", rows, { row => pages[row.owner].visuals[row.item].field_refs.len() }),
-            text_column("page_type", rows, { row => pages[row.owner].page_type.clone() }),
-            real_column("page_width", rows, { row => pages[row.owner].width }),
-            real_column("page_height", rows, { row => pages[row.owner].height }),
-            real_column("page_x", rows, { row => attribution.pages[row.owner].visuals[row.item].page_x }),
-            real_column("page_y", rows, { row => attribution.pages[row.owner].visuals[row.item].page_y }),
             flag_column("is_effectively_hidden", rows, { row =>
                 attribution.pages[row.owner].visuals[row.item].is_effectively_hidden
             }),
             text_column("image_path", rows, { row => pages[row.owner].visuals[row.item].image_path.clone() }),
             text_column("text_preview", rows, { row => pages[row.owner].visuals[row.item].text_preview.clone() }),
+            count_column("field_ref_count", rows, { row => pages[row.owner].visuals[row.item].field_refs.len() }),
             count_column("footprint_bytes", rows, { row =>
                 attribution.pages[row.owner].visuals[row.item].footprint_bytes
             }),
@@ -337,7 +362,6 @@ priv fn field_refs_catalog(source: str, report: bloodpbi.model.Report) -> Catalo
             text_column("artifact_name", rows, { _ => source.clone() }),
             text_column("path", rows, { row => row.path.clone() }),
             text_column("page_id", rows, { row => row.page_id.clone() }),
-            text_column("page_name", rows, { row => row.page_name.clone() }),
             text_column("visual_id", rows, { row => row.visual_id.clone() }),
             text_column("origin", rows, { row => row.reference.origin.as_str() }),
             text_column("role", rows, { row => row.reference.role.clone() }),
@@ -437,6 +461,35 @@ priv fn expressions_catalog(artifact: bloodpbi.model.Artifact) -> CatalogTable {
             text_column("path", rows, { row => row.path.clone() }),
             text_column("expression", rows, { row => row.expression.clone() }),
             flag_column("is_mode_decided", rows, { row => row.is_mode_decided }),
+        ]
+    }
+}
+
+priv fn pages_catalog(
+    source: str,
+    report: bloodpbi.model.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+) -> CatalogTable {
+    let pages = report.pages
+    let rows: Vec<u64> = [index for index in 0..pages.len()]
+    CatalogTable {
+        row_count: rows.len()
+        columns: [
+            text_column("artifact_name", rows, { _ => source.clone() }),
+            text_column("page_id", rows, { index => pages[index].id.clone() }),
+            text_column("page_name", rows, { index => pages[index].display_name.clone() }),
+            count_column("page_ordinal", rows, { index => pages[index].ordinal }),
+            text_column("page_type", rows, { index => pages[index].page_type.clone() }),
+            real_column("width", rows, { index => pages[index].width }),
+            real_column("height", rows, { index => pages[index].height }),
+            flag_column("is_hidden", rows, { index => pages[index].is_hidden }),
+            flag_column("is_navigation_target", rows, { index => pages[index].is_navigation_target }),
+            text_column("background_color", rows, { index => pages[index].background_color.clone() }),
+            text_column("background_image", rows, { index => pages[index].background_image.clone() }),
+            count_column("visual_count", rows, { index => pages[index].visuals.len() }),
+            count_column("field_ref_count", rows, { index => pages[index].field_refs.len() }),
+            count_column("footprint_bytes", rows, { index => attribution.pages[index].footprint_bytes }),
+            count_column("exclusive_bytes", rows, { index => attribution.pages[index].exclusive_bytes }),
         ]
     }
 }

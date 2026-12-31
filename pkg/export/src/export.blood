@@ -47,13 +47,34 @@ pub fn export_table_ipc(
     encode_batch_stream(move batch) catch { cause => fail .Arrow { cause } }
 }
 
-/// Encodes one catalog table as an uncompressed Parquet file.
+/// Encodes one catalog table as an Arrow IPC stream reusing precomputed report attribution.
+pub fn export_table_ipc_with_attribution(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+    table_name: str,
+) -> Vec<u8> fails { Error } {
+    let table = build_catalog_table_with_attribution(artifact, report, attribution, table_name)?
+    encode_arrow_stream(table) catch { cause => fail .Arrow { cause } }
+}
+
+/// Encodes one catalog table as a Parquet file.
 pub fn export_table_parquet(
     artifact: bloodpbi.model.Artifact,
     report: bloodpbi.audit.Report,
     table_name: str,
 ) -> Vec<u8> fails { Error } {
     encode_parquet(build_catalog_table(artifact, report, table_name)?)?
+}
+
+/// Encodes one catalog table as a Parquet file reusing precomputed report attribution.
+pub fn export_table_parquet_with_attribution(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+    table_name: str,
+) -> Vec<u8> fails { Error } {
+    encode_parquet(build_catalog_table_with_attribution(artifact, report, attribution, table_name)?)?
 }
 
 priv fn encode_arrow_stream(table: CatalogTable) -> Vec<u8> fails { arrow.Error } {

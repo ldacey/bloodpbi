@@ -164,6 +164,7 @@ test "catalog tables hold one row for each object" {
     assert row_count_of("partitions")? == 2
     assert row_count_of("roles")? == 2
     assert row_count_of("mashup_queries")? == 1
+    assert row_count_of("pages")? == 1
     assert row_count_of("visuals")? == 2
     assert row_count_of("field_refs")? == 3
     assert row_count_of("storage_footprints")? == 3
@@ -563,15 +564,22 @@ test "visuals catalog exports z coordinate and measures catalog merges extension
 
     let audit = bloodpbi.audit.run(artifact)
     let visuals = build_catalog_table(artifact, audit, "visuals")?
-    assert visuals.columns.len() == 26
-    assert visuals.columns[12].name == "height"
-    assert visuals.columns[13].name == "z"
-    assert visuals.columns[13].values == .Real([1500.0, 2000.5])
-    assert visuals.columns[16].name == "page_type"
-    assert visuals.columns[19].name == "page_x"
-    assert visuals.columns[21].name == "is_effectively_hidden"
-    assert visuals.columns[24].name == "footprint_bytes"
-    assert visuals.columns[25].name == "exclusive_bytes"
+    assert visuals.columns.len() == 20
+    assert [column.name.clone() for column in visuals.columns] == [
+        "artifact_name", "page_id", "visual_id", "visual_type", "title", "parent_group", "x", "y", "page_x", "page_y",
+        "width", "height", "z", "is_hidden", "is_effectively_hidden", "image_path", "text_preview", "field_ref_count",
+        "footprint_bytes", "exclusive_bytes",
+    ]
+    assert visuals.columns[11].name == "height"
+    assert visuals.columns[12].name == "z"
+    assert visuals.columns[12].values == .Real([1500.0, 2000.5])
+
+    let refs = build_catalog_table(artifact, audit, "field_refs")?
+    assert refs.columns.len() == 10
+    assert [column.name.clone() for column in refs.columns] == [
+        "artifact_name", "path", "page_id", "visual_id", "origin", "role", "kind", "table_name", "hierarchy_name",
+        "field_name",
+    ]
 
     let measures = build_catalog_table(artifact, audit, "measures")?
     assert measures.row_count == 2
@@ -582,6 +590,144 @@ test "visuals catalog exports z coordinate and measures catalog merges extension
     let thin = bloodpbi.model.Artifact { kind: .Pbir, name: "thin.pbip", report: artifact.report.clone() }
     let thin_measures = build_catalog_table(thin, bloodpbi.audit.run(thin), "measures")?
     assert thin_measures.row_count == 2
+}
+
+test "pages catalog emits all 15 columns including blank pages and non-additive page bytes" {
+    let shared_ref = bloodpbi.model.FieldRef {
+        kind: .Column
+        origin: .Projection
+        table: "Sales"
+        name: "SharedOnPage"
+        role: "Values"
+    }
+    let cross_ref = bloodpbi.model.FieldRef {
+        kind: .Column
+        origin: .PageFilter
+        table: "Sales"
+        name: "CrossPage"
+    }
+    let cross_visual_ref = bloodpbi.model.FieldRef {
+        kind: .Column
+        origin: .Projection
+        table: "Sales"
+        name: "CrossPage"
+        role: "Values"
+    }
+    let artifact = bloodpbi.model.Artifact {
+        kind: .Pbix
+        name: "pages.pbix"
+        semantic_model: .Some(bloodpbi.model.SemanticModel {
+            name: "PagesModel"
+            tables: [bloodpbi.model.Table {
+                name: "Sales"
+                columns: [
+                    bloodpbi.model.Column { name: "SharedOnPage", data_type: .Decimal },
+                    bloodpbi.model.Column { name: "CrossPage", data_type: .Int64 },
+                ]
+            }]
+        })
+        report: .Some(bloodpbi.model.Report {
+            name: "PagesReport"
+            pages: [
+                bloodpbi.model.ReportPage {
+                    id: "p_shared"
+                    display_name: "Shared Visuals"
+                    ordinal: 0
+                    page_type: "standard"
+                    width: 1280.0
+                    height: 720.0
+                    is_hidden: false
+                    is_navigation_target: false
+                    background_color: "#FFFFFF"
+                    background_image: "StaticResources/RegisteredResources/bg.png"
+                    field_refs: [cross_ref]
+                    visuals: [
+                        bloodpbi.model.Visual { id: "v1", visual_type: "card", field_refs: [shared_ref.clone()] },
+                        bloodpbi.model.Visual { id: "v2", visual_type: "tableEx", field_refs: [shared_ref] },
+                    ]
+                },
+                bloodpbi.model.ReportPage {
+                    id: "p_blank"
+                    display_name: "Blank Target"
+                    ordinal: 1
+                    page_type: "tooltip"
+                    width: 320.0
+                    height: 240.0
+                    is_hidden: true
+                    is_navigation_target: true
+                    background_color: "#0F172A"
+                    background_image: "StaticResources/RegisteredResources/tip.svg"
+                    visuals: []
+                    field_refs: []
+                },
+                bloodpbi.model.ReportPage {
+                    id: "p_other"
+                    display_name: "Other"
+                    ordinal: 2
+                    page_type: "drillthrough"
+                    width: 1280.0
+                    height: 720.0
+                    is_hidden: false
+                    is_navigation_target: false
+                    visuals: [
+                        bloodpbi.model.Visual { id: "v3", visual_type: "card", field_refs: [cross_visual_ref] },
+                    ]
+                },
+            ]
+        })
+        storage: .Some(bloodpbi.model.StorageSummary {
+            compression: "xpress9"
+            tables: [bloodpbi.model.TableFootprint {
+                table: "Sales"
+                row_count: 500
+                columns: [
+                    bloodpbi.model.ColumnFootprint { column: "SharedOnPage", data_bytes: 200, dictionary_bytes: 50 },
+                    bloodpbi.model.ColumnFootprint { column: "CrossPage", data_bytes: 80, dictionary_bytes: 20 },
+                ]
+            }]
+        })
+    }
+
+    let report = bloodpbi.audit.run(artifact)
+    let attribution = bloodpbi.audit.attribute_report(artifact)
+    let pages = build_catalog_table(artifact, report, "pages")?
+    assert pages.row_count == 3
+    assert pages.columns.len() == 15
+    assert [column.name.clone() for column in pages.columns] == [
+        "artifact_name", "page_id", "page_name", "page_ordinal", "page_type", "width", "height", "is_hidden",
+        "is_navigation_target", "background_color", "background_image", "visual_count", "field_ref_count",
+        "footprint_bytes", "exclusive_bytes",
+    ]
+    assert pages.columns[0].values == .Text(["pages.pbix", "pages.pbix", "pages.pbix"])
+    assert pages.columns[1].values == .Text(["p_shared", "p_blank", "p_other"])
+    assert pages.columns[2].values == .Text(["Shared Visuals", "Blank Target", "Other"])
+    assert pages.columns[3].values == .Integer([0, 1, 2])
+    assert pages.columns[4].values == .Text(["standard", "tooltip", "drillthrough"])
+    assert pages.columns[5].values == .Real([1280.0, 320.0, 1280.0])
+    assert pages.columns[6].values == .Real([720.0, 240.0, 720.0])
+    assert pages.columns[7].values == .Flag([false, true, false])
+    assert pages.columns[8].values == .Flag([false, true, false])
+    assert pages.columns[9].values == .Text(["#FFFFFF", "#0F172A", ""])
+    assert pages.columns[10].values == .Text([
+        "StaticResources/RegisteredResources/bg.png",
+        "StaticResources/RegisteredResources/tip.svg",
+        "",
+    ])
+    assert pages.columns[11].values == .Integer([2, 0, 1])
+    assert pages.columns[12].values == .Integer([1, 0, 0])
+    assert pages.columns[13].values == .Integer([350, 0, 100])
+    assert pages.columns[14].values == .Integer([250, 0, 0])
+
+    let visuals = build_catalog_table(artifact, report, "visuals")?
+    assert visuals.columns[2].values == .Text(["v1", "v2", "v3"])
+    assert visuals.columns[18].values == .Integer([250, 250, 100])
+    assert visuals.columns[19].values == .Integer([0, 0, 100])
+
+    assert export_table_ipc_with_attribution(artifact, report, attribution, "pages")?
+        == export_table_ipc(artifact, report, "pages")?
+    assert export_table_parquet_with_attribution(artifact, report, attribution, "pages")?
+        == export_table_parquet(artifact, report, "pages")?
+    check_round_trip(artifact, "pages") catch { _ => assert false }
 }
 
 test "dictionary hash index bounds collision probes and grows across table capacities" {

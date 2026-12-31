@@ -191,12 +191,13 @@ priv fn export_catalog(
     format: TableFormat,
 ) -> Vec<bloodpbi.model.VirtualFile> fails { Error } {
     let report = bloodpbi.audit.run(artifact)
+    let attribution = bloodpbi.audit.attribute_report(artifact)
     let files: Vec<bloodpbi.model.VirtualFile> = []
     for table in bloodpbi.export.CATALOG_TABLE_NAMES {
         let bytes = try {
             match format {
-                .Parquet => bloodpbi.export.export_table_parquet(artifact, report, table)?,
-                .Ipc => bloodpbi.export.export_table_ipc(artifact, report, table)?,
+                .Parquet => bloodpbi.export.export_table_parquet_with_attribution(artifact, report, attribution, table)?,
+                .Ipc => bloodpbi.export.export_table_ipc_with_attribution(artifact, report, attribution, table)?,
             }
         } catch {
             cause => fail .Export { table: table.clone(), cause }

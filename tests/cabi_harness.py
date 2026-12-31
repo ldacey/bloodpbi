@@ -34,6 +34,7 @@ CATALOG_TABLE_NAMES = (
     "partitions",
     "roles",
     "mashup_queries",
+    "pages",
     "visuals",
     "field_refs",
     "storage_footprints",

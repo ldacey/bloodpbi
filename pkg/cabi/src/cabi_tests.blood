@@ -102,7 +102,7 @@ test "all catalog tables are written at once in both formats" {
             assert export_all_catalog_into("a", case.0, case.1, format, mut out) == out.len().to_i64()
 
             let tables = split_tables(out)
-            assert tables.len() == 12
+            assert tables.len() == 13
             for index in 0..tables.len() {
                 let table = bloodpbi.export.CATALOG_TABLE_NAMES[index]
                 let expected = if format == "ipc" {

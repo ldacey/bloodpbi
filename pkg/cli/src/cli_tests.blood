@@ -151,10 +151,13 @@ test "export-catalog writes every table in the chosen format" {
 
         let artifact = bloodpbi.frontend.decode("sales.bim", SALES_MODEL)?
         let report = bloodpbi.audit.run(artifact)
+        assert bloodpbi.export.CATALOG_TABLE_NAMES.len() == 13
         for table in bloodpbi.export.CATALOG_TABLE_NAMES {
             assert std.sys.Fs.read("/out/a/$table.parquet")? == bloodpbi.export.export_table_parquet(artifact, report, table)?
             assert std.sys.Fs.read("/out/a/$table.ipc")? == bloodpbi.export.export_table_ipc(artifact, report, table)?
         }
+        assert std.sys.Fs.exists("/out/a/pages.parquet")?
+        assert std.sys.Fs.exists("/out/a/pages.ipc")?
         let printed = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
         assert printed.len() == 2 * bloodpbi.export.CATALOG_TABLE_NAMES.len()
         assert printed[0] == join_host_relative(std.path.host_flavor(), "/out/a", "tables.parquet")

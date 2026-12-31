@@ -207,10 +207,11 @@ priv fn export_all_tables(
     }
     let artifact = decode_input(name, kind_hint, input)?
     let report = bloodpbi.audit.run(artifact)
+    let attribution = bloodpbi.audit.attribute_report(artifact)
 
     let framed: Vec<u8> = []
     for table in bloodpbi.export.CATALOG_TABLE_NAMES {
-        let bytes = encode_table(artifact, report, table, table_format)?
+        let bytes = encode_table_with_attribution(artifact, report, attribution, table, table_format)?
         framed.push_u64_le(bytes.len())
         framed.push_bytes(bytes)
     }
@@ -227,6 +228,24 @@ priv fn encode_table(
         match format {
             .Ipc => bloodpbi.export.export_table_ipc(artifact, report, table)?,
             .Parquet => bloodpbi.export.export_table_parquet(artifact, report, table)?,
+        }
+    } catch {
+        bloodpbi.export.Error.UnknownTable { .. } => fail .UnknownTable,
+        _ => fail .Export,
+    }
+}
+
+priv fn encode_table_with_attribution(
+    artifact: bloodpbi.model.Artifact,
+    report: bloodpbi.audit.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+    table: str,
+    format: TableFormat,
+) -> Vec<u8> fails { Failure } {
+    try {
+        match format {
+            .Ipc => bloodpbi.export.export_table_ipc_with_attribution(artifact, report, attribution, table)?,
+            .Parquet => bloodpbi.export.export_table_parquet_with_attribution(artifact, report, attribution, table)?,
         }
     } catch {
         bloodpbi.export.Error.UnknownTable { .. } => fail .UnknownTable,

@@ -606,7 +606,7 @@ def test_program_exports_the_catalog(
     library: BloodPbiLibrary,
     tmp_path: Path,
 ) -> None:
-    """The export-catalog command writes the twelve tables that the C ABI returns.
+    """The export-catalog command writes the thirteen tables that the C ABI returns.
 
     Args:
         file_format: The format of the files.
@@ -806,7 +806,7 @@ def test_exported_catalog_matches_the_program(
     library: BloodPbiLibrary,
     tmp_path: Path,
 ) -> None:
-    """One library call gives the twelve files that the export-catalog command writes.
+    """One library call gives the thirteen files that the export-catalog command writes.
 
     Args:
         kind: The container format.

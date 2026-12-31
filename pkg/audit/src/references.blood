@@ -7,7 +7,6 @@ namespace bloodpbi.audit
 pub struct LocatedFieldRef {
     pub path: str
     pub page_id: str = ""
-    pub page_name: str = ""
     pub visual_id: str = ""
     pub reference: bloodpbi.model.FieldRef
 }
@@ -22,7 +21,6 @@ pub fn locate_field_refs(report: bloodpbi.model.Report) -> Vec<LocatedFieldRef> 
             located.push(LocatedFieldRef {
                 path: page_path(page)
                 page_id: page.id.clone()
-                page_name: page.display_name.clone()
                 reference: reference.clone()
             })
         }
@@ -31,7 +29,6 @@ pub fn locate_field_refs(report: bloodpbi.model.Report) -> Vec<LocatedFieldRef> 
                 located.push(LocatedFieldRef {
                     path: visual_path(page, visual)
                     page_id: page.id.clone()
-                    page_name: page.display_name.clone()
                     visual_id: visual.id.clone()
                     reference: reference.clone()
                 })
