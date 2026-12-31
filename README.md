@@ -135,11 +135,11 @@ Measured across the 11 model-bearing sample `.pbix` files (`91` tables, `891,795
 
 | Workload | `bloodpbi` | `pbixray` `0.15.6` |
 |---|---|---|
-| Read metadata across 11 `.pbix` files | `116.8 ms` (12-table Arrow catalog) / `138.0 ms` (CLI `inspect`) | `174.1 ms` (9 metadata properties) |
-| Read all 91 tables (`891,795` rows) into Arrow / Polars | `143.7 ms` to PyArrow / `151.6 ms` to Polars | `1,303.1 ms` to PyArrow (`892.8 ms` to pandas) |
-| Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `38.8 ms` to Polars (`34.1 ms` reading 1 column) | `337.2 ms` to pandas |
-| Peak memory across all 91 sample tables | `93.3 MiB` to `112.4 MiB` | `299.5 MiB` |
-| Stream a 10 GiB `.pbix` archive under a 512 MiB memory limit | `22.0` to `22.7 MiB` CLI peak memory (`1.1` to `29.7 ms`) | `MemoryError` (unless `on_disk=True` writes a 10 GiB temp file) |
+| Read metadata across 11 `.pbix` files | `120.4 ms` (JSON) / `123.3 ms` (12-table catalog) / `138.9 ms` (CLI) | `181.6 ms` (9 metadata properties) |
+| Read all 91 tables (`891,795` rows) into Arrow / Polars | `148.5 ms` to PyArrow / `155.9 ms` to Polars | `1,266.0 ms` to PyArrow (`869.3 ms` to pandas) |
+| Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `38.2 ms` to Polars (`33.5 ms` reading 1 column) | `318.5 ms` to pandas |
+| Peak memory across all 91 sample tables | `95.1 MiB` to `115.5 MiB` | `301.9 MiB` |
+| Stream a 10 GiB `.pbix` archive under a 512 MiB memory limit | `22.5` to `22.8 MiB` CLI peak memory (`0.9` to `24.8 ms`) | `MemoryError` (unless `on_disk=True` writes a 10 GiB temp file) |
 
 Full methodology, column-projection timings, and trade-offs (including when `pip install pbixray` is simpler) are in [docs/benchmarks-and-pbixray.md](docs/benchmarks-and-pbixray.md).
 

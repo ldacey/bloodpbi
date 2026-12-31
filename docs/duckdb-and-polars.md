@@ -491,6 +491,120 @@ def inspect_vertipaq_encoding(catalog_directory: Path) -> polars.DataFrame:
     )
 ```
 
+### 5. Rank Visuals by VertiPaq Byte Attribution and Visibility
+
+Query `visuals.parquet` to see each visual's composed page coordinates (`page_x`, `page_y`), page role (`page_type`), effective visibility (`is_effectively_hidden`), total reachable column bytes (`footprint_bytes`), and bytes pinned solely by that visual (`exclusive_bytes`).
+
+DuckDB SQL:
+
+```sql
+SELECT
+    page_name,
+    page_type,
+    visual_id,
+    visual_type,
+    page_x,
+    page_y,
+    is_effectively_hidden,
+    footprint_bytes,
+    exclusive_bytes
+FROM read_parquet('catalog/visuals.parquet')
+WHERE footprint_bytes > 0
+ORDER BY exclusive_bytes DESC, footprint_bytes DESC, page_ordinal, visual_id;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def rank_visual_byte_attribution(catalog_directory: Path) -> polars.DataFrame:
+    """Ranks visuals by exclusive and total reachable VertiPaq column bytes.
+
+    Args:
+        catalog_directory: Directory holding the twelve Parquet catalog files.
+    """
+    return (
+        polars.scan_parquet(catalog_directory / "visuals.parquet")
+        .filter(polars.col("footprint_bytes") > 0)
+        .select(
+            "page_name",
+            "page_type",
+            "visual_id",
+            "visual_type",
+            "page_x",
+            "page_y",
+            "is_effectively_hidden",
+            "footprint_bytes",
+            "exclusive_bytes",
+        )
+        .sort(
+            ["exclusive_bytes", "footprint_bytes", "page_name", "visual_id"],
+            descending=[True, True, False, False],
+        )
+        .collect()
+    )
+```
+
+### 6. Review Broken DAX References, Unused Measures, and Hidden-Only Columns
+
+Filter `audit_findings.parquet` to inspect broken DAX references (`broken-dax-ref`), measures unreachable from any visual or live model root (`unused-measure`), and columns used solely by hidden visuals or unreachable hidden pages (`hidden-only-column`).
+
+DuckDB SQL:
+
+```sql
+SELECT
+    artifact_name,
+    rule_id,
+    severity,
+    object_type,
+    object_name,
+    wasted_bytes,
+    message
+FROM read_parquet('catalog/audit_findings.parquet')
+WHERE rule_id IN ('broken-dax-ref', 'unused-measure', 'hidden-only-column')
+ORDER BY
+    CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,
+    wasted_bytes DESC,
+    object_name;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def inspect_dax_and_visibility_findings(catalog_directory: Path) -> polars.DataFrame:
+    """Lists broken DAX references, unused measures, and hidden-only column findings.
+
+    Args:
+        catalog_directory: Directory holding the twelve Parquet catalog files.
+    """
+    target_rules = ["broken-dax-ref", "unused-measure", "hidden-only-column"]
+
+    return (
+        polars.scan_parquet(catalog_directory / "audit_findings.parquet")
+        .filter(polars.col("rule_id").is_in(target_rules))
+        .select(
+            "artifact_name",
+            "rule_id",
+            "severity",
+            "object_type",
+            "object_name",
+            "wasted_bytes",
+            "message",
+        )
+        .sort(["severity", "wasted_bytes", "object_name"], descending=[False, True, False])
+        .collect()
+    )
+```
+
 ## In-Process Embedding (Optional)
 
 For applications that embed `libbloodpbi.so` directly via C11, Python `ctypes` (`mmap` and `ArrowArrayStream`), or `bloodpbi.wasm` in Node.js and browsers, see [C Library and WebAssembly](cabi-and-wasm.md).
