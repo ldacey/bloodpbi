@@ -37,9 +37,9 @@ bloodpbi diff Before.pbix After.pbip
 - `inspect` prints the semantic model, report pages and visuals, Power Query definitions, and table storage sizes as JSON.
 - `audit` checks 14 model, DAX formula, visual, relationship, row-level security, and storage rules (`--fail-on-error` exits with status `1` when any broken reference or error-level finding is found).
 - `export-table` and `export-tables` write embedded table rows to Parquet or Arrow IPC files, or stream Arrow IPC to standard output when `--out -` is passed.
-- `export-catalog` writes 12 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
+- `export-catalog` writes 13 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
 - `expressions` extracts every Power Query M, DAX, and native SQL formula as JSON Lines ready to pipe into `bloodglot batch`.
-- `convert-tmdl` and `convert-bim` convert semantic models bidirectionally between `.pbix`, `.pbit`, `.pbip`, `definition/*.tmdl`, Tabular Editor `database.json` folders, and `model.bim`, `export-vpax` writes row-free `.vpax` archives (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`) offline, and `diff` compares models, visuals, and storage sizes across any two supported formats.
+- `convert-tmdl` and `convert-bim` convert semantic models bidirectionally between `.pbix`, `.pbit`, `.pbip`, `definition/*.tmdl`, Tabular Editor `database.json` folders, and `model.bim`, `export-vpax` writes row-free `.vpax` archives (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`) offline, and `diff` compares models, report pages and visuals, and storage sizes across any two supported formats.
 
 ## DuckDB and Polars
 
@@ -135,7 +135,7 @@ Measured across the 11 model-bearing sample `.pbix` files (`91` tables, `891,795
 
 | Workload | `bloodpbi` | `pbixray` `0.15.6` |
 |---|---|---|
-| Read metadata across 11 `.pbix` files | `120.4 ms` (JSON) / `123.3 ms` (12-table catalog) / `138.9 ms` (CLI) | `181.6 ms` (9 metadata properties) |
+| Read metadata across 11 `.pbix` files | `120.4 ms` (JSON) / `123.3 ms` (13-table catalog) / `138.9 ms` (CLI) | `181.6 ms` (9 metadata properties) |
 | Read all 91 tables (`891,795` rows) into Arrow / Polars | `148.5 ms` to PyArrow / `155.9 ms` to Polars | `1,266.0 ms` to PyArrow (`869.3 ms` to pandas) |
 | Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `38.2 ms` to Polars (`33.5 ms` reading 1 column) | `318.5 ms` to pandas |
 | Peak memory across all 91 sample tables | `95.1 MiB` to `115.5 MiB` | `301.9 MiB` |
@@ -163,7 +163,7 @@ just check
 |---|---|
 | [Getting Started](docs/getting-started.md) | Install options, runnable CLI walkthroughs (including Tabular Editor and DAX Studio workflows), flags, exit codes, and supported file types |
 | [DuckDB and Polars](docs/duckdb-and-polars.md) | Exporting Parquet and Arrow IPC streams, `--out -` Python pipes, and SQL/Polars queries for storage bloat, physical VertiPaq encoding, visual lineage, and RLS |
-| [Catalog and Audit Reference](docs/catalog-and-audit-reference.md) | Column schemas for all 12 catalog tables, data type mappings, the 14 audit rules, expression IDs, and diff rules |
+| [Catalog and Audit Reference](docs/catalog-and-audit-reference.md) | Column schemas for all 13 catalog tables, data type mappings, the 14 audit rules, expression IDs, and diff rules |
 | [Benchmarks vs `pbixray`](docs/benchmarks-and-pbixray.md) | Row-by-row parity checks, speed, column projection, memory usage, and feature comparison with `pbixray` |
 | [C Library and WebAssembly](docs/cabi-and-wasm.md) | Embedding `libbloodpbi` (`ctypes`, `ArrowArrayStream`, C11) and `bloodpbi.wasm` (Node.js and browsers) |
 | [Architecture](docs/architecture.md) | Internal package layout, Blood capability boundaries, streaming decoders, and clean-room license notes |

@@ -9,7 +9,7 @@
 | `bloodpbi export-table --out sales.parquet` | One Parquet file on disk | Querying a single large table repeatedly with DuckDB SQL or `polars.scan_parquet` |
 | `bloodpbi export-table --out -` | Arrow IPC stream on `stdout` | Loading one table straight into Python (`polars.read_ipc_stream`) without writing temporary files |
 | `bloodpbi export-tables --out-dir tables/` | One Parquet or `.ipc` file per table | Exporting every table in a `.pbix` file in one pass |
-| `bloodpbi export-catalog --out-dir catalog/` | 12 Parquet or `.ipc` metadata tables | Querying columns, measures, visuals, lineage, RLS, and storage sizes across one or many reports |
+| `bloodpbi export-catalog --out-dir catalog/` | 13 Parquet or `.ipc` metadata tables | Querying columns, measures, pages, visuals, lineage, RLS, and storage sizes across one or many reports |
 
 ## Exporting Data Tables
 
@@ -181,9 +181,9 @@ def query_sales_with_duckdb(parquet_path: Path) -> polars.DataFrame:
         return connection.sql(query, params=[str(parquet_path)]).pl()
 ```
 
-## Querying the 12-Table Report Catalog
+## Querying the 13-Table Report Catalog
 
-`export-catalog` writes twelve flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into one folder. Unset text columns hold `""` instead of `NULL`, and every table starts with `artifact_name` so you can export dozens of reports into `catalog/<report_slug>/` and query `catalog/*/audit_findings.parquet` across all of them at once.
+`export-catalog` writes thirteen flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into one folder. Unset text columns hold `""` instead of `NULL`, and every table starts with `artifact_name` so you can export dozens of reports into `catalog/<report_slug>/` and query `catalog/*/audit_findings.parquet` across all of them at once.
 
 ```bash
 bloodpbi export-catalog \
@@ -232,7 +232,7 @@ def rank_reclaimable_columns(catalog_directory: Path) -> polars.DataFrame:
     """Joins audit_findings and storage_footprints to rank reclaimable column bytes.
 
     Args:
-        catalog_directory: Directory holding the twelve Parquet catalog files.
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
     """
     findings = (
         polars.scan_parquet(catalog_directory / "audit_findings.parquet")
@@ -269,7 +269,7 @@ def rank_reclaimable_columns(catalog_directory: Path) -> polars.DataFrame:
 
 ### 2. Trace DAX Measures to Report Pages and Visuals
 
-Join `measures.parquet`, `field_refs.parquet`, and `visuals.parquet` to see every visual that displays or filters on each DAX measure.
+Join `measures.parquet`, `field_refs.parquet`, `visuals.parquet`, and `pages.parquet` to see every visual that displays or filters on each DAX measure.
 
 DuckDB SQL:
 
@@ -277,7 +277,7 @@ DuckDB SQL:
 SELECT
     measures.table_name,
     measures.measure_name,
-    visuals.page_name,
+    pages.page_name,
     visuals.visual_id,
     visuals.visual_type,
     field_references.origin,
@@ -292,8 +292,11 @@ INNER JOIN read_parquet('catalog/visuals.parquet') AS visuals
     ON field_references.artifact_name = visuals.artifact_name
     AND field_references.page_id = visuals.page_id
     AND field_references.visual_id = visuals.visual_id
+INNER JOIN read_parquet('catalog/pages.parquet') AS pages
+    ON visuals.artifact_name = pages.artifact_name
+    AND visuals.page_id = pages.page_id
 WHERE field_references.kind = 'measure'
-ORDER BY measures.table_name, measures.measure_name, visuals.page_ordinal, visuals.visual_id;
+ORDER BY measures.table_name, measures.measure_name, pages.page_ordinal, visuals.visual_id;
 ```
 
 Polars:
@@ -308,7 +311,7 @@ def trace_measure_visual_lineage(catalog_directory: Path) -> polars.DataFrame:
     """Traces which report pages and visuals depend on each DAX measure.
 
     Args:
-        catalog_directory: Directory holding the twelve Parquet catalog files.
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
     """
     measures = polars.scan_parquet(catalog_directory / "measures.parquet").select(
         "artifact_name",
@@ -334,15 +337,21 @@ def trace_measure_visual_lineage(catalog_directory: Path) -> polars.DataFrame:
     visuals = polars.scan_parquet(catalog_directory / "visuals.parquet").select(
         "artifact_name",
         "page_id",
-        "page_name",
-        "page_ordinal",
         "visual_id",
         "visual_type",
+    )
+
+    pages = polars.scan_parquet(catalog_directory / "pages.parquet").select(
+        "artifact_name",
+        "page_id",
+        "page_name",
+        "page_ordinal",
     )
 
     return (
         measures.join(references, on=["artifact_name", "table_name", "measure_name"], how="inner")
         .join(visuals, on=["artifact_name", "page_id", "visual_id"], how="inner")
+        .join(pages, on=["artifact_name", "page_id"], how="inner")
         .select(
             "table_name",
             "measure_name",
@@ -392,7 +401,7 @@ def inspect_row_level_security(catalog_directory: Path) -> polars.DataFrame:
     """Joins roles and tables to inspect Row-Level Security filter expressions.
 
     Args:
-        catalog_directory: Directory holding the twelve Parquet catalog files.
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
     """
     roles = polars.scan_parquet(catalog_directory / "roles.parquet").select(
         "artifact_name",
@@ -465,7 +474,7 @@ def inspect_vertipaq_encoding(catalog_directory: Path) -> polars.DataFrame:
     """Ranks stored columns by byte footprint with physical VALUE/HASH encoding and segment metrics.
 
     Args:
-        catalog_directory: Directory holding the twelve Parquet catalog files.
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
     """
     return (
         polars.scan_parquet(catalog_directory / "storage_footprints.parquet")
@@ -493,24 +502,27 @@ def inspect_vertipaq_encoding(catalog_directory: Path) -> polars.DataFrame:
 
 ### 5. Rank Visuals by VertiPaq Byte Attribution and Visibility
 
-Query `visuals.parquet` to see each visual's composed page coordinates (`page_x`, `page_y`), page role (`page_type`), effective visibility (`is_effectively_hidden`), total reachable column bytes (`footprint_bytes`), and bytes pinned solely by that visual (`exclusive_bytes`).
+Join `visuals.parquet` with `pages.parquet` on `(artifact_name, page_id)` to see each visual's composed page coordinates (`page_x`, `page_y`), page role (`page_type`), effective visibility (`is_effectively_hidden`), total reachable column bytes (`footprint_bytes`), and bytes pinned solely by that visual (`exclusive_bytes`).
 
 DuckDB SQL:
 
 ```sql
 SELECT
-    page_name,
-    page_type,
-    visual_id,
-    visual_type,
-    page_x,
-    page_y,
-    is_effectively_hidden,
-    footprint_bytes,
-    exclusive_bytes
-FROM read_parquet('catalog/visuals.parquet')
-WHERE footprint_bytes > 0
-ORDER BY exclusive_bytes DESC, footprint_bytes DESC, page_ordinal, visual_id;
+    pages.page_name,
+    pages.page_type,
+    visuals.visual_id,
+    visuals.visual_type,
+    visuals.page_x,
+    visuals.page_y,
+    visuals.is_effectively_hidden,
+    visuals.footprint_bytes,
+    visuals.exclusive_bytes
+FROM read_parquet('catalog/visuals.parquet') AS visuals
+INNER JOIN read_parquet('catalog/pages.parquet') AS pages
+    ON visuals.artifact_name = pages.artifact_name
+    AND visuals.page_id = pages.page_id
+WHERE visuals.footprint_bytes > 0
+ORDER BY visuals.exclusive_bytes DESC, visuals.footprint_bytes DESC, pages.page_ordinal, visuals.visual_id;
 ```
 
 Polars:
@@ -525,11 +537,20 @@ def rank_visual_byte_attribution(catalog_directory: Path) -> polars.DataFrame:
     """Ranks visuals by exclusive and total reachable VertiPaq column bytes.
 
     Args:
-        catalog_directory: Directory holding the twelve Parquet catalog files.
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
     """
+    visuals = polars.scan_parquet(catalog_directory / "visuals.parquet").filter(
+        polars.col("footprint_bytes") > 0
+    )
+    pages = polars.scan_parquet(catalog_directory / "pages.parquet").select(
+        "artifact_name",
+        "page_id",
+        "page_name",
+        "page_type",
+    )
+
     return (
-        polars.scan_parquet(catalog_directory / "visuals.parquet")
-        .filter(polars.col("footprint_bytes") > 0)
+        visuals.join(pages, on=["artifact_name", "page_id"], how="inner")
         .select(
             "page_name",
             "page_type",
@@ -584,7 +605,7 @@ def inspect_dax_and_visibility_findings(catalog_directory: Path) -> polars.DataF
     """Lists broken DAX references, unused measures, and hidden-only column findings.
 
     Args:
-        catalog_directory: Directory holding the twelve Parquet catalog files.
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
     """
     target_rules = ["broken-dax-ref", "unused-measure", "hidden-only-column"]
 
@@ -603,6 +624,78 @@ def inspect_dax_and_visibility_findings(catalog_directory: Path) -> polars.DataF
         .sort(["severity", "wasted_bytes", "object_name"], descending=[False, True, False])
         .collect()
     )
+```
+
+### 7. Inventory Report Pages, Unreachable Hidden Pages, and Page Byte Attribution
+
+Query `pages.parquet` to inventory every report page (including zero-visual blank pages), identify unreachable hidden pages (`is_hidden` with `page_type = ''` and `NOT is_navigation_target`), and rank pages by exclusive and total reachable VertiPaq bytes (`exclusive_bytes` and `footprint_bytes`). Because columns shared across visuals on the same page count once at page grain, `pages.exclusive_bytes` captures page-only column weight even when every visual on that page reports `exclusive_bytes = 0`.
+
+DuckDB SQL:
+
+```sql
+SELECT
+    page_ordinal,
+    page_id,
+    page_name,
+    page_type,
+    visual_count,
+    field_ref_count,
+    is_hidden,
+    is_navigation_target,
+    (visual_count = 0) AS is_blank_page,
+    (is_hidden AND page_type = '' AND NOT is_navigation_target) AS is_unreachable_hidden,
+    footprint_bytes,
+    exclusive_bytes
+FROM read_parquet('catalog/pages.parquet')
+ORDER BY exclusive_bytes DESC, footprint_bytes DESC, page_ordinal;
+```
+
+Polars:
+
+```python
+from pathlib import Path
+
+import polars
+
+
+def inspect_report_pages(catalog_directory: Path) -> polars.DataFrame:
+    """Inventories blank and unreachable hidden pages and ranks pages by exclusive bytes.
+
+    Args:
+        catalog_directory: Directory holding the thirteen Parquet catalog files.
+    """
+    dataframe = (
+        polars.scan_parquet(catalog_directory / "pages.parquet")
+        .with_columns(
+            (polars.col("visual_count") == 0).alias("is_blank_page"),
+            (
+                polars.col("is_hidden")
+                & (polars.col("page_type") == "")
+                & (~polars.col("is_navigation_target"))
+            ).alias("is_unreachable_hidden"),
+        )
+        .select(
+            "page_ordinal",
+            "page_id",
+            "page_name",
+            "page_type",
+            "visual_count",
+            "field_ref_count",
+            "is_hidden",
+            "is_navigation_target",
+            "is_blank_page",
+            "is_unreachable_hidden",
+            "footprint_bytes",
+            "exclusive_bytes",
+        )
+        .sort(
+            ["exclusive_bytes", "footprint_bytes", "page_ordinal"],
+            descending=[True, True, False],
+        )
+        .collect()
+    )
+
+    return dataframe
 ```
 
 ## In-Process Embedding (Optional)

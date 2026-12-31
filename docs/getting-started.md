@@ -139,7 +139,7 @@ bloodpbi export-tables \
 
 ### `export-catalog`
 
-`export-catalog` writes twelve flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into `--out-dir` and prints each written file path.
+`export-catalog` writes thirteen flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into `--out-dir` and prints each written file path.
 
 The default format is Zstd-compressed Parquet (`--format parquet`):
 
@@ -153,7 +153,7 @@ Pass `--format ipc` to write Apache Arrow IPC stream files instead:
 bloodpbi export-catalog --out-dir /tmp/bloodpbi-quickstart/catalog-ipc --format ipc fixtures/mit-samples/rls_sample_report.pbix
 ```
 
-For SQL and Polars join queries across these twelve tables, see [DuckDB and Polars](duckdb-and-polars.md) and [Catalog and Audit Reference](catalog-and-audit-reference.md).
+For SQL and Polars join queries across these thirteen tables, see [DuckDB and Polars](duckdb-and-polars.md) and [Catalog and Audit Reference](catalog-and-audit-reference.md).
 
 ### `expressions`
 
@@ -208,7 +208,7 @@ bloodpbi convert-bim --out - fixtures/mit-samples/Adventure_Works_DW_2020.pbix |
 
 ### `diff`
 
-`diff` compares semantic models, report visuals, and storage sizes across any pair of supported input formats. When comparing a report-bearing `.pbix` file against a model-only `definition/` folder or `model.bim`, `summary.table`, `column`, `measure`, `relationship`, and `role` are all `0` (only `summary.visual.removed` reflects report visuals absent from model-only formats), and comparing two model-only formats directly returns `changes: []`:
+`diff` compares semantic models, report pages and visuals, and storage sizes across any pair of supported input formats. When comparing a report-bearing `.pbix` file against a model-only `definition/` folder or `model.bim`, `summary.table`, `column`, `measure`, `relationship`, and `role` are all `0` (only `summary.page.removed` and `summary.visual.removed` reflect report pages and visuals absent from model-only formats), and comparing two model-only formats directly returns `changes: []`:
 
 ```bash
 bloodpbi diff fixtures/mit-samples/Adventure_Works_DW_2020.pbix /tmp/bloodpbi-quickstart/aw-tmdl/definition
@@ -241,7 +241,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and
 | `inspect` | `<PATH>` | `-h`, `--help` | Prints one JSON object describing the artifact to standard output |
 | `audit` | `<PATH>` | `--jsonl` (default `false`), `--fail-on-error` (default `false`), `-h`, `--help` | Prints one audit summary JSON object, or one finding JSON object per line with `--jsonl` |
 | `expressions` | `<PATH>` | `-h`, `--help` | Prints one extracted expression JSON object per line (empty output when no expressions exist) |
-| `export-catalog` | `<PATH>` | `--out-dir <DIR>` (required), `--format <parquet\|ipc>` (default `parquet`), `-h`, `--help` | Writes all twelve catalog tables into `<DIR>` and prints each written path |
+| `export-catalog` | `<PATH>` | `--out-dir <DIR>` (required), `--format <parquet\|ipc>` (default `parquet`), `-h`, `--help` | Writes all thirteen catalog tables into `<DIR>` and prints each written path |
 | `export-table` | `<PATH>` | `--table <TABLE>` (required), `--out <FILE\|->` (required), `--column <COLUMN>` (repeatable, or omit for all non-`rowNumber` columns), `--batch-rows <ROWS>` (default `65536`, minimum `1`), `--format <parquet\|ipc>` (default `ipc` for `-`, `.ipc`, and `.arrow`, else `parquet`), `-h`, `--help` | Writes table rows to `<FILE>` and prints the path, or streams Arrow IPC / Parquet bytes to standard output when `--out -` is given |
 | `export-tables` | `<PATH>` | `--out-dir <DIR>` (required), `--table <TABLE>` (repeatable, or omit for all visible data-bearing tables), `--batch-rows <ROWS>` (default `65536`, minimum `1`), `--format <parquet\|ipc>` (default `parquet`), `-h`, `--help` | Opens the `DataModel` once, validates requested tables before writing, writes `<DIR>/<unique_stem>.<parquet\|ipc>`, and prints each written path |
 | `export-vpax` | `<PATH>` | `--out <FILE\|->` (required), `-h`, `--help` | Writes an offline, row-free `.vpax` OPC ZIP archive (`[Content_Types].xml`, `DaxModel.json`, `DaxVpaView.json`, plus `Model.bim` when a semantic model is present and `CompatabilityMode.txt` for Power BI files) to `<FILE>` and prints the path, or streams raw archive bytes to standard output when `--out -` is given |
@@ -312,6 +312,6 @@ blood build --target x86_64-pc-windows-msvc bloodpbi.cabi --emit cdylib --emit-h
 ## See Also
 
 - [DuckDB and Polars](duckdb-and-polars.md): Parquet, Arrow IPC, `--out -` pipes, and SQL/Polars catalog queries.
-- [Catalog and Audit Reference](catalog-and-audit-reference.md): schemas for the 12 catalog tables, type mappings, audit rules, expression IDs, and diff rules.
+- [Catalog and Audit Reference](catalog-and-audit-reference.md): schemas for the 13 catalog tables, type mappings, audit rules, expression IDs, and diff rules.
 - [Benchmarks vs `pbixray`](benchmarks-and-pbixray.md): speed, memory usage, and feature comparison with `pbixray`.
 - [C Library and WebAssembly](cabi-and-wasm.md): embedding `libbloodpbi` and `bloodpbi.wasm`.

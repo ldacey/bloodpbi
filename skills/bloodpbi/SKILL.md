@@ -30,15 +30,15 @@ Check `command -v bloodpbi` first (or `./build/bloodpbi` inside a `bloodpbi` che
 
 ## 2. Catalog Audits and Lineage in Order
 
-For any multi-question analysis or multi-report estate, export the 12-table Parquet catalog once per artifact:
+For any multi-question analysis or multi-report estate, export the 13-table Parquet catalog once per artifact:
 
 ```bash
 bloodpbi export-catalog --out-dir /tmp/pbi-catalog/sales --format parquet Sales.pbix
 ```
 
-`export-catalog` writes 12 non-null tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, `expressions`). Every table carries `artifact_name` at column 0, and unset strings encode as `""` rather than SQL `NULL`.
+`export-catalog` writes 13 non-null tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, `expressions`). Every table carries `artifact_name` at column 0, and unset strings encode as `""` rather than SQL `NULL`.
 
-Keep four schema rules straight when writing SQL or Polars joins:
+Keep five schema rules straight when writing SQL or Polars joins:
 
 1. **`storage_footprints` dual grain**: Each table emits one summary row (`column_name = ''`, carrying `relationship_bytes` and `user_hierarchy_bytes`) plus one row per stored column (`column_name <> ''`, carrying `data_bytes`, `dictionary_bytes`, and `hierarchy_bytes`). `SUM(total_bytes)` across all rows equals total model bytes without double counting, while column rankings must filter `WHERE column_name <> ''`.
 2. **Joining `audit_findings` to `storage_footprints`**: Column-level findings format `object_name` as `table_name || '[' || column_name || ']'`:
@@ -62,8 +62,9 @@ WHERE findings.object_type = 'column'
 ORDER BY findings.wasted_bytes DESC;
 ```
 
-3. **Visual-to-model field lineage and layout attribution**: Join `field_refs` to `visuals` on `(artifact_name, page_id, visual_id)` and to `measures` (when `field_refs.kind = 'measure'` and `measure_name = field_name`) or `columns` (when `field_refs.kind = 'column'` and `column_name = field_name`). `visuals.parquet` also carries resolved `page_x`, `page_y`, `page_type` (`tooltip`, `drillthrough`, or `''`), `is_effectively_hidden`, `footprint_bytes`, and `exclusive_bytes` per visual. Report-level filters have `page_id = ''` and `visual_id = ''`, while page-level filters have `visual_id = ''`.
-4. **Empty RLS roles**: A role with zero table permissions still emits one row in `roles.parquet` with `table_name = ''` and `filter_expression = ''`.
+3. **Normalized page, visual, and field lineage**: `pages`, `visuals`, and `field_refs` are normalized without duplicated page attributes. Join `field_refs` to `visuals` on `(artifact_name, page_id, visual_id)`, join `visuals` (or `field_refs`) to `pages` on `(artifact_name, page_id)` for `page_name`, `page_type` (`tooltip`, `drillthrough`, or `''`), `is_hidden`, and `is_navigation_target`, and join `field_refs` to `measures` (when `field_refs.kind = 'measure'` and `measure_name = field_name`) or `columns` (when `field_refs.kind = 'column'` and `column_name = field_name`). `visuals.parquet` carries each visual's own composed canvas coordinates (`page_x`, `page_y`), `is_effectively_hidden`, `footprint_bytes`, and `exclusive_bytes`. Report-level filters have `page_id = ''` and `visual_id = ''`, while page-level filters have `visual_id = ''`.
+4. **Page inventory and non-additive page bytes (`pages.parquet`)**: Query `pages.parquet` rather than `COUNT(DISTINCT page_id)` on `visuals.parquet` for accurate page counts and page metadata, because `pages.parquet` includes zero-visual pages and reports `is_navigation_target`. Page-level `footprint_bytes` and `exclusive_bytes` are non-additive across visuals on the same page. Columns shared by multiple visuals or by a visual and a page filter count once in `pages.footprint_bytes` and count toward `pages.exclusive_bytes`, even when every individual visual row in `visuals.parquet` reports `exclusive_bytes = 0`.
+5. **Empty RLS roles**: A role with zero table permissions still emits one row in `roles.parquet` with `table_name = ''` and `filter_expression = ''`.
 
 ## 3. Stored VertiPaq Row Extraction in Order
 

@@ -2,7 +2,7 @@
 
 In addition to the `bloodpbi` CLI, `just release` (and every GitHub Release archive) ships two embeddable library targets:
 
-- **C11 shared library (`libbloodpbi.so` on Linux, `libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows, and `bloodpbi.h`)**: exports 25 `bloodpbi_*` functions for JSON inspection, 12-table catalog export, offline `.vpax` export, TMDL and TMSL `model.bim` conversion, semantic model diffing, streaming table cursors, and zero-copy Apache Arrow C Streams (`struct ArrowArrayStream`).
+- **C11 shared library (`libbloodpbi.so` on Linux, `libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows, and `bloodpbi.h`)**: exports 25 `bloodpbi_*` functions for JSON inspection, 13-table catalog export, offline `.vpax` export, TMDL and TMSL `model.bim` conversion, semantic model diffing, streaming table cursors, and zero-copy Apache Arrow C Streams (`struct ArrowArrayStream`).
 - **WebAssembly module (`bloodpbi.wasm`)**: compiled for `wasm32-unknown-unknown` with zero host imports so browser apps, Web Workers, and Node.js services can decode Power BI files in memory and feed `duckdb-wasm` or Arrow JS.
 
 For standard CLI, Parquet, DuckDB, and Polars usage without FFI code, see [DuckDB and Polars](duckdb-and-polars.md).
@@ -11,7 +11,7 @@ For standard CLI, Parquet, DuckDB, and Polars usage without FFI code, see [DuckD
 
 Calling `./build/libbloodpbi.so` through `ctypes` and read-only `mmap` reads `.pbix` archives without temporary files or copying archive bytes into Python `bytes`. Because `ctypes.c_char.from_buffer` rejects read-only `mmap` views, the helper borrows the raw pointer through the Python C buffer protocol (`PyObject_GetBuffer` and `PyBuffer_Release`).
 
-The following self-contained helper registers the calling thread with `blood_thread_enter()`, verifies `bloodpbi_abi_version() == 1`, streams VertiPaq tables directly into Polars or DuckDB, unpacks all 12 catalog tables in a single decode pass via `bloodpbi_export_all_catalog_into`, and calls `blood_thread_leave()` on exit:
+The following self-contained helper registers the calling thread with `blood_thread_enter()`, verifies `bloodpbi_abi_version() == 1`, streams VertiPaq tables directly into Polars or DuckDB, unpacks all 13 catalog tables in a single decode pass via `bloodpbi_export_all_catalog_into`, and calls `blood_thread_leave()` on exit:
 
 ```python
 from __future__ import annotations
@@ -29,7 +29,7 @@ import polars
 
 CATALOG_TABLE_NAMES = (
     "tables", "columns", "measures", "relationships", "partitions", "roles",
-    "mashup_queries", "visuals", "field_refs", "storage_footprints", "audit_findings", "expressions",
+    "mashup_queries", "pages", "visuals", "field_refs", "storage_footprints", "audit_findings", "expressions",
 )
 RESIZE_OFFSET = 1000
 HANDLE_BYTES = 8
@@ -178,7 +178,7 @@ class BloodPbiSession:
         return polars.read_ipc_stream(ipc_stream)
 
     def read_catalog_polars(self, artifact_path: Path) -> dict[str, polars.DataFrame]:
-        """Exports all twelve catalog tables in one decode pass into Polars DataFrames.
+        """Exports all thirteen catalog tables in one decode pass into Polars DataFrames.
 
         Args:
             artifact_path: Path to the Power BI artifact file.
@@ -237,7 +237,7 @@ class BloodPbiSession:
 
 ### Arrow IPC Streams
 
-With `BloodPbiSession`, stream a projected VertiPaq table directly into Polars via `format="ipc"`, process batch-by-batch Arrow IPC chunks via `format="ipc_batches"` into `polars.read_ipc_stream` or `pyarrow.ipc.open_stream` and DuckDB, or register all twelve catalog tables in DuckDB from one decode pass:
+With `BloodPbiSession`, stream a projected VertiPaq table directly into Polars via `format="ipc"`, process batch-by-batch Arrow IPC chunks via `format="ipc_batches"` into `polars.read_ipc_stream` or `pyarrow.ipc.open_stream` and DuckDB, or register all thirteen catalog tables in DuckDB from one decode pass:
 
 ```python
 from pathlib import Path
@@ -253,7 +253,7 @@ def query_in_memory_table_and_catalog(
     sales_artifact_path: Path,
     rls_artifact_path: Path,
 ) -> tuple[polars.DataFrame, polars.DataFrame, polars.DataFrame]:
-    """Loads a projected table into Polars, reads ipc_batches into DuckDB, and registers all 12 catalog tables.
+    """Loads a projected table into Polars, reads ipc_batches into DuckDB, and registers all 13 catalog tables.
 
     Args:
         session: Open BloodPbiSession bound to the current thread.
@@ -326,7 +326,7 @@ def query_in_memory_table_and_catalog(
 
 To skip even the in-memory Arrow IPC byte serialization buffer, `libbloodpbi.so` exports three functions conforming to the official Apache Arrow C Data Interface and C Stream Interface (`struct ArrowSchema`, `struct ArrowArray`, and `struct ArrowArrayStream`, 40 bytes on 64-bit targets):
 
-- `bloodpbi_catalog_arrow_stream_open`: opens any of the 12 catalog tables as an `ArrowArrayStream`.
+- `bloodpbi_catalog_arrow_stream_open`: opens any of the 13 catalog tables as an `ArrowArrayStream`.
 - `bloodpbi_table_arrow_stream_open`: opens one projected VertiPaq table over a pinned `input` slice.
 - `bloodpbi_model_arrow_stream_open`: opens one projected VertiPaq table on a shared `ModelSession` handle (`bloodpbi_model_open`).
 
@@ -510,7 +510,7 @@ Every byte-slice parameter is passed as a `(pointer, length)` pair.
 | `int64_t bloodpbi_expressions_jsonl_into(name, kind_hint, input, out)` | Writes all extracted M, DAX, and native SQL expressions as JSON Lines (empty output when none exist). |
 | `int64_t bloodpbi_export_ipc_into(name, kind_hint, input, table_name, out)` | Writes one catalog table from `CATALOG_TABLE_NAMES` as an Arrow IPC stream. |
 | `int64_t bloodpbi_export_parquet_into(name, kind_hint, input, table_name, out)` | Writes one catalog table from `CATALOG_TABLE_NAMES` as a Zstd-compressed Parquet V2 file. |
-| `int64_t bloodpbi_export_all_catalog_into(name, kind_hint, input, format, out)` | Decodes the artifact once and writes all 12 catalog tables in `CATALOG_TABLE_NAMES` order (`format` is `"ipc"` or `"parquet"`), each prefixed by its little-endian `uint64_t` byte length. |
+| `int64_t bloodpbi_export_all_catalog_into(name, kind_hint, input, format, out)` | Decodes the artifact once and writes all 13 catalog tables in `CATALOG_TABLE_NAMES` order (`format` is `"ipc"` or `"parquet"`), each prefixed by its little-endian `uint64_t` byte length. |
 | `int64_t bloodpbi_catalog_arrow_stream_open(name, kind_hint, input, table_name, uint8_t *out_stream)` | Populates a caller-allocated `struct ArrowArrayStream` (`out_stream`) for one catalog table (`0` on success, `-1` to `-6` with `out_stream->release == NULL` on failure). |
 | `int64_t bloodpbi_convert_tmdl_json_into(name, kind_hint, input, out)` | Converts the semantic model to a JSON array of `{"path", "text"}` TMDL file entries, returning `-5` when no semantic model exists. |
 | `int64_t bloodpbi_convert_bim_into(name, kind_hint, input, out)` | Converts the semantic model to a canonical 2-space-indented TMSL `model.bim` JSON document, returning `-5` when no semantic model exists. |

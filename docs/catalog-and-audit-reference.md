@@ -4,7 +4,7 @@ Schemas, type mappings, Parquet V2 layout, audit rules, expression identifiers, 
 
 ## Catalog Tables
 
-`bloodpbi export-catalog` and the C ABI catalog entry points (`bloodpbi_export_parquet_into`, `bloodpbi_export_ipc_into`, `bloodpbi_export_all_catalog_into`, and `bloodpbi_catalog_arrow_stream_open`) emit twelve flat tables in fixed `CATALOG_TABLE_NAMES` order:
+`bloodpbi export-catalog` and the C ABI catalog entry points (`bloodpbi_export_parquet_into`, `bloodpbi_export_ipc_into`, `bloodpbi_export_all_catalog_into`, and `bloodpbi_catalog_arrow_stream_open`) emit thirteen flat tables in fixed `CATALOG_TABLE_NAMES` order:
 
 1. `tables`
 2. `columns`
@@ -13,17 +13,18 @@ Schemas, type mappings, Parquet V2 layout, audit rules, expression identifiers, 
 5. `partitions`
 6. `roles`
 7. `mashup_queries`
-8. `visuals`
-9. `field_refs`
-10. `storage_footprints`
-11. `audit_findings`
-12. `expressions`
+8. `pages`
+9. `visuals`
+10. `field_refs`
+11. `storage_footprints`
+12. `audit_findings`
+13. `expressions`
 
-`bloodpbi_export_all_catalog_into` decodes the input once and returns all twelve tables concatenated in the order above, with each table preceded by its byte length as a little-endian `u64`.
+`bloodpbi_export_all_catalog_into` decodes the input once and returns all thirteen tables concatenated in the order above, with each table preceded by its byte length as a little-endian `u64`.
 
 ### Types
 
-Every column across all twelve catalog tables is non-nullable (`nullable = false` in Arrow IPC and Arrow C Stream, and `REQUIRED` repetition in Parquet V2).
+Every column across all thirteen catalog tables is non-nullable (`nullable = false` in Arrow IPC and Arrow C Stream, and `REQUIRED` repetition in Parquet V2).
 
 | Catalog Type | Arrow IPC / C Stream Type | Parquet V2 Physical and Logical Type | Encoding Details |
 |---|---|---|---|
@@ -160,40 +161,58 @@ Row grain: one row per Power Query item in `mashup.queries` from `DataMashup` (`
 | 5 | `result_type` | `Utf8` | Result type metadata (`""` if unset) |
 | 6 | `is_load_enabled` | `Boolean` | Whether the query loads into the semantic model |
 
-### 8. `visuals`
+### 8. `pages`
 
-Row grain: one row per visual in `report.pages[].visuals` (`0` rows when no report is present).
+Row grain: one row per page in `report.pages` (`0` rows when no report is present, including zero-visual pages).
 
 | Ordinal | Column | Type | Description |
 |---:|---|---|---|
 | 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
 | 1 | `page_id` | `Utf8` | Report page identifier |
-| 2 | `page_name` | `Utf8` | Report page display name |
-| 3 | `page_ordinal` | `Int64` | Page order index |
-| 4 | `is_page_hidden` | `Boolean` | Whether the owning page is hidden |
-| 5 | `visual_id` | `Utf8` | Visual identifier |
-| 6 | `visual_type` | `Utf8` | Visual type name such as `clusteredColumnChart` |
-| 7 | `title` | `Utf8` | Visual title text (`""` if unset) |
-| 8 | `parent_group` | `Utf8` | Parent visual group identifier (`""` if ungrouped) |
-| 9 | `x` | `Float64` | Horizontal canvas coordinate |
-| 10 | `y` | `Float64` | Vertical canvas coordinate |
-| 11 | `width` | `Float64` | Visual width |
-| 12 | `height` | `Float64` | Visual height |
-| 13 | `z` | `Float64` | Visual layer order coordinate |
-| 14 | `is_hidden` | `Boolean` | Whether the visual itself is marked hidden |
-| 15 | `field_ref_count` | `Int64` | Number of field references attached to this visual |
-| 16 | `page_type` | `Utf8` | Page role (`"tooltip"`, `"drillthrough"`, or `""` for standard pages) |
-| 17 | `page_width` | `Float64` | Owning page canvas width (`0.0` if unset) |
-| 18 | `page_height` | `Float64` | Owning page canvas height (`0.0` if unset) |
-| 19 | `page_x` | `Float64` | Composed horizontal page coordinate after walking `parent_group` ancestors |
-| 20 | `page_y` | `Float64` | Composed vertical page coordinate after walking `parent_group` ancestors |
-| 21 | `is_effectively_hidden` | `Boolean` | `true` when `is_hidden` is set on the visual or any ancestor `parent_group` |
-| 22 | `image_path` | `Utf8` | Archive- or project-relative static resource image path (`""` if none or inline data URI) |
-| 23 | `text_preview` | `Utf8` | Plain-text preview extracted from textbox paragraphs or button labels (`""` if unset) |
-| 24 | `footprint_bytes` | `Int64` | Stored VertiPaq column bytes transitively reached by this visual (`0` without storage) |
-| 25 | `exclusive_bytes` | `Int64` | Stored VertiPaq column bytes reached solely by this visual and pinned by no other visual, filter, or model root (`0` without storage) |
+| 2 | `page_name` | `Utf8` | Report page display name (`""` if unset) |
+| 3 | `page_ordinal` | `Int64` | Zero-based page order index |
+| 4 | `page_type` | `Utf8` | Page role (`"tooltip"`, `"drillthrough"`, or `""` for standard pages) |
+| 5 | `width` | `Float64` | Page canvas width (`0.0` if unset) |
+| 6 | `height` | `Float64` | Page canvas height (`0.0` if unset) |
+| 7 | `is_hidden` | `Boolean` | Whether the page is marked hidden |
+| 8 | `is_navigation_target` | `Boolean` | `true` when targeted by an active `PageNavigation` link, `pageNavigator` visual, or bookmark `activeSection` |
+| 9 | `background_color` | `Utf8` | Page background color (`""` if unset) |
+| 10 | `background_image` | `Utf8` | Archive- or project-relative static resource background image path (`""` if none or inline data URI) |
+| 11 | `visual_count` | `Int64` | Number of visuals on this page |
+| 12 | `field_ref_count` | `Int64` | Number of page-level field references (page filters, `pageBinding`, and page formatting) |
+| 13 | `footprint_bytes` | `Int64` | Stored VertiPaq column bytes transitively reached by this page's filters and visuals (`0` without storage) |
+| 14 | `exclusive_bytes` | `Int64` | Stored VertiPaq column bytes reached solely by this page and pinned by no other page, report filter, or model root (`0` without storage) |
 
-### 9. `field_refs`
+Per-page `footprint_bytes` and `exclusive_bytes` are non-additive across visuals. Columns shared by multiple visuals on the same page, or shared between a visual and a page filter, count once in `pages.footprint_bytes` and count toward `pages.exclusive_bytes` even when every individual visual row on that page reports `exclusive_bytes = 0`.
+
+### 9. `visuals`
+
+Row grain: one row per visual in `report.pages[].visuals` (`0` rows when no report is present). Join to `pages` on `(artifact_name, page_id)` for owning page metadata (`page_name`, `page_ordinal`, `page_type`, `width`, `height`, `is_hidden`, `is_navigation_target`).
+
+| Ordinal | Column | Type | Description |
+|---:|---|---|---|
+| 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
+| 1 | `page_id` | `Utf8` | Owning report page identifier (`pages.page_id`) |
+| 2 | `visual_id` | `Utf8` | Visual identifier |
+| 3 | `visual_type` | `Utf8` | Visual type name such as `clusteredColumnChart` |
+| 4 | `title` | `Utf8` | Visual title text (`""` if unset) |
+| 5 | `parent_group` | `Utf8` | Parent visual group identifier (`""` if ungrouped) |
+| 6 | `x` | `Float64` | Local horizontal coordinate (relative to `parent_group` when grouped) |
+| 7 | `y` | `Float64` | Local vertical coordinate (relative to `parent_group` when grouped) |
+| 8 | `page_x` | `Float64` | Composed horizontal page canvas coordinate after walking `parent_group` ancestors |
+| 9 | `page_y` | `Float64` | Composed vertical page canvas coordinate after walking `parent_group` ancestors |
+| 10 | `width` | `Float64` | Visual width |
+| 11 | `height` | `Float64` | Visual height |
+| 12 | `z` | `Float64` | Visual layer order coordinate |
+| 13 | `is_hidden` | `Boolean` | Whether the visual itself is marked hidden |
+| 14 | `is_effectively_hidden` | `Boolean` | `true` when `is_hidden` is set on the visual or any ancestor `parent_group` |
+| 15 | `image_path` | `Utf8` | Archive- or project-relative static resource image path (`""` if none or inline data URI) |
+| 16 | `text_preview` | `Utf8` | Plain-text preview extracted from textbox paragraphs or button labels (`""` if unset) |
+| 17 | `field_ref_count` | `Int64` | Number of field references attached to this visual |
+| 18 | `footprint_bytes` | `Int64` | Stored VertiPaq column bytes transitively reached by this visual (`0` without storage) |
+| 19 | `exclusive_bytes` | `Int64` | Stored VertiPaq column bytes reached solely by this visual and pinned by no other visual, filter, or model root (`0` without storage) |
+
+### 10. `field_refs`
 
 Row grain: one row per located field reference across report-level filters (`page_id == ""`, `visual_id == ""`), page-level filters (`visual_id == ""`), and visual projections, sorts, filters, formatting, and bookmarks.
 
@@ -202,16 +221,15 @@ Row grain: one row per located field reference across report-level filters (`pag
 | 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
 | 1 | `path` | `Utf8` | `report`, `report/pages/<page_id>`, or `report/pages/<page_id>/visuals/<visual_id>` |
 | 2 | `page_id` | `Utf8` | Page identifier (`""` for report-level references) |
-| 3 | `page_name` | `Utf8` | Page display name (`""` for report-level references) |
-| 4 | `visual_id` | `Utf8` | Visual identifier (`""` for report-level and page-level references) |
-| 5 | `origin` | `Utf8` | `projection`, `sort`, `visualFilter`, `pageFilter`, `reportFilter`, `formatting`, or `bookmark` |
-| 6 | `role` | `Utf8` | Visual data role such as `Category` or `Y` (`""` if unset) |
-| 7 | `kind` | `Utf8` | `column`, `measure`, `hierarchyLevel`, `aggregation`, or `unknown` |
-| 8 | `table_name` | `Utf8` | Referenced table name |
-| 9 | `hierarchy_name` | `Utf8` | Referenced hierarchy name (`""` if not a hierarchy reference) |
-| 10 | `field_name` | `Utf8` | Referenced column, measure, or hierarchy level name |
+| 3 | `visual_id` | `Utf8` | Visual identifier (`""` for report-level and page-level references) |
+| 4 | `origin` | `Utf8` | `projection`, `sort`, `visualFilter`, `pageFilter`, `reportFilter`, `formatting`, or `bookmark` |
+| 5 | `role` | `Utf8` | Visual data role such as `Category` or `Y` (`""` if unset) |
+| 6 | `kind` | `Utf8` | `column`, `measure`, `hierarchyLevel`, `aggregation`, or `unknown` |
+| 7 | `table_name` | `Utf8` | Referenced table name |
+| 8 | `hierarchy_name` | `Utf8` | Referenced hierarchy name (`""` if not a hierarchy reference) |
+| 9 | `field_name` | `Utf8` | Referenced column, measure, or hierarchy level name |
 
-### 10. `storage_footprints`
+### 11. `storage_footprints`
 
 Row grain: for each table in `storage.tables`, one table-summary row with `column_name == ""` followed by one row per stored column (`0` rows when the artifact has no VertiPaq storage).
 
@@ -241,7 +259,7 @@ Row grain: for each table in `storage.tables`, one table-summary row with `colum
 | 17 | `rle_row_count` | `Int64` | Total run-length-encoded rows across segments (`0` on table-summary rows) |
 | 18 | `has_nulls` | `Boolean` | Whether any segment records NULL values (`false` on table-summary rows) |
 
-### 11. `audit_findings`
+### 12. `audit_findings`
 
 Row grain: one row per finding in `audit.Report.findings`, in `Rule.ALL` declaration order (and descending `wasted_bytes` within each storage rule).
 
@@ -257,7 +275,7 @@ Row grain: one row per finding in `audit.Report.findings`, in `Rule.ALL` declara
 | 7 | `wasted_bytes` | `Int64` | Estimated wasted bytes for storage rules (`0` for non-storage rules) |
 | 8 | `message` | `Utf8` | Diagnostic message |
 
-### 12. `expressions`
+### 13. `expressions`
 
 Row grain: one row per non-blank extracted expression from `audit.extract_expressions(artifact)`.
 
@@ -421,7 +439,7 @@ Each expression receives a stable identifier derived solely from its `(kind, tab
 |---|---|---|
 | `before_name` | `string` | Basename of the older artifact |
 | `after_name` | `string` | Basename of the newer artifact |
-| `summary` | `object` | Per-object counts keyed by `table`, `column`, `measure`, `relationship`, `role`, and `visual`, each holding `{ "added", "removed", "modified" }` |
+| `summary` | `object` | Per-object counts keyed by `table`, `column`, `measure`, `relationship`, `role`, `page`, and `visual`, each holding `{ "added", "removed", "modified" }` |
 | `changes` | `array` | Ordered list of `ModelChange` objects: `{ "kind", "object_type", "object_name", "path", "changed_properties" }` |
 | `storage` | `object` | Byte-footprint comparison: `{ "before_bytes", "after_bytes", "delta_bytes", "deltas" }` |
 
@@ -429,7 +447,7 @@ Each change `kind` is one of `added`, `removed`, or `modified`. Only `modified` 
 
 ### Compared Objects
 
-Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`, `relationship`, `role`, `visual`). Pairing keys match ASCII case-insensitively, and when duplicate keys appear on a side, occurrence `N` pairs with occurrence `N` on the other side.
+Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`, `relationship`, `role`, `page`, `visual`). Pairing keys match ASCII case-insensitively, and when duplicate keys appear on a side, occurrence `N` pairs with occurrence `N` on the other side.
 
 | `object_type` | Pairing Key | `object_name` Format | Compared Properties (`changed_properties`) |
 |---|---|---|---|
@@ -438,15 +456,17 @@ Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`
 | `measure` | `measure.name` (matched across tables, including non-duplicate `report.extension_measures`) | `<table>[<measure>]` | `name`, `table`, `expression`, `description`, `format_string`, `format_string_expression`, `display_folder`, `data_type`, `is_hidden` |
 | `relationship` | `from_table[from_column] -> to_table[to_column]` | `from_table[from_column] -> to_table[to_column]` | `from_cardinality`, `to_cardinality`, `cross_filter`, `is_active`, `relies_on_referential_integrity` |
 | `role` | `role.name` | `<role_name>` | `name`, `description`, `model_permission`, `table_permissions`, `column_permissions`, `members` |
+| `page` | `page.id` | `<page_id>` | `display_name`, `page_type`, `background_image`, `background_color`, `size`, `is_hidden`, `is_navigation_target`, `field_refs` |
 | `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `image_path`, `text_preview`, `position`, `size`, `z`, `is_hidden`, `is_unhidden_by_bookmark`, `field_refs`, `calculations` |
 
 Because measures pair by `measure.name` across tables, moving a measure to a different display table reports one `modified` measure with `changed_properties: ["table"]` rather than a deletion and addition.
 
 ### Normalization
 
-To avoid false positives when comparing `.pbix`, `.pbit`, `.pbip`, `model.bim`, `model.json`, and `definition/*.tmdl` exports of the same model, `diff_artifacts` applies six normalization rules:
+To avoid false positives when comparing `.pbix`, `.pbit`, `.pbip`, `model.bim`, `model.json`, and `definition/*.tmdl` exports of the same model, `diff_artifacts` applies seven normalization rules:
 
-- **Order independence**: top-level tables, columns, measures, relationships, roles, visuals, and nested table partitions, hierarchies, calculation items, role table permissions, and role members are matched by key rather than declaration order.
+- **Order independence**: top-level tables, columns, measures, relationships, roles, pages, visuals, and nested table partitions, hierarchies, calculation items, role table permissions, and role members are matched by key rather than declaration order.
+- **Page tab order ignored**: page tab order (`ordinal`) is excluded from page property comparisons so inserting, removing, or reordering tabs does not mark unchanged pages as modified.
 - **`lineage_tag` ignored**: `lineage_tag` fields on tables, columns, measures, and hierarchies are excluded from property comparisons.
 - **Auto-generated relationship names ignored**: relationships pair by their `from` and `to` table/column endpoints, so regenerated GUID names never trigger spurious diffs.
 - **Internal `rowNumber` columns excluded**: columns with `kind == rowNumber` (written only by the VertiPaq engine inside `.pbix` / ABF models) are skipped.

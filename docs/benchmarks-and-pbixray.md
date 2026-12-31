@@ -19,7 +19,7 @@ Decodes all 11 model-bearing `.pbix` files (26.61 MB on disk). `bloodpbi` reads 
 | Runner | Median (ms) | Throughput (MB/s) | Speedup vs `pbixray` |
 | --- | ---: | ---: | ---: |
 | `bloodpbi` (C library, JSON metadata) | 120.35 | 221.13 | 1.51x |
-| `bloodpbi` (C library, 12-table Arrow catalog) | 123.26 | 215.90 | 1.47x |
+| `bloodpbi` (C library, 13-table Arrow catalog) | 123.26 | 215.90 | 1.47x |
 | `bloodpbi` (CLI `inspect`, 11 runs) | 138.89 | 191.61 | 1.31x |
 | `pbixray` (9 metadata properties) | 181.57 | 146.57 | 1.00x |
 
@@ -102,7 +102,7 @@ The test fixture places a 10.00 GiB sparse zero hole inside the uncompressed `Da
 | Cross-Format Semantic Diffing | `diff` across `.pbix`, `.pbit`, `.pbip`, `model.bim`, and TMDL | No |
 | Table Row Output Formats | `ArrowArrayStream`, Arrow IPC (`ipc`, `ipc_batches`, `--out -`), and Parquet V2 | pandas DataFrames (`get_table`) |
 | Column Projection Before Decode | `--column` CLI flag and `columns` C ABI parameter | No (decodes full table first) |
-| Metadata Output Formats | JSON, JSONL, `ArrowArrayStream`, and 12-table Arrow IPC / Parquet catalog | pandas DataFrames and numpy arrays |
+| Metadata Output Formats | JSON, JSONL, `ArrowArrayStream`, and 13-table Arrow IPC / Parquet catalog | pandas DataFrames and numpy arrays |
 | Targets | Native CLI (`bloodpbi`), C11 shared library (`libbloodpbi.so`), WebAssembly (`bloodpbi.wasm`) | Prebuilt Python wheel (`pip` / `uv`) |
 
 ### Trade-offs
