@@ -275,7 +275,7 @@ bloodpbi audit --fail-on-error Sales.pbip
 
 ## CLI Reference
 
-Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and `bloodpbi --version` (or `-V`) to print the release version (`bloodpbi 0.3.0`). Subcommands write data or output paths to standard output and write errors prefixed with `bloodpbi:` to standard error.
+Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and `bloodpbi --version` (or `-V`) to print the release version (`bloodpbi 0.4.0`). Subcommands write data or output paths to standard output and write errors prefixed with `bloodpbi:` to standard error.
 
 ### Subcommands
 

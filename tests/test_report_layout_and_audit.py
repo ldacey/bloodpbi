@@ -386,7 +386,7 @@ def test_cli_version_flags_print_release_version(command_line_path: Path) -> Non
             check=False,
         )
         assert completed.returncode == 0
-        assert completed.stdout == "bloodpbi 0.3.0\n"
+        assert completed.stdout == "bloodpbi 0.4.0\n"
         assert completed.stderr == ""
 
 

@@ -20,7 +20,7 @@ priv fn format_extension(format: TableFormat) -> str {
 
 /// Inspects, audits and converts Power BI files and projects.
 @derive(cli.Command, Eq, Show)
-@cli.Command(name: "bloodpbi", version: "bloodpbi 0.3.0")
+@cli.Command(name: "bloodpbi", version: "bloodpbi 0.4.0")
 pub enum Command {
     /// Print everything an artifact holds as JSON
     Inspect {
