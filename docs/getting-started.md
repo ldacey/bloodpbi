@@ -157,7 +157,7 @@ For SQL and Polars join queries across these thirteen tables, see [DuckDB and Po
 
 ### `expressions`
 
-`expressions` extracts every non-blank Power Query M, DAX, and native SQL formula as JSON Lines with stable IDs. Each line includes both `expression` and `text` keys so the stream pipes straight into `bloodglot batch`:
+`expressions` extracts every non-blank Power Query M, DAX, native SQL, and MDX formula as JSON Lines with stable IDs. Each line includes both `expression` and `text` keys so the stream pipes straight into `bloodglot batch`:
 
 ```bash
 bloodpbi expressions fixtures/mit-samples/rls_sample_report.pbix
@@ -217,6 +217,49 @@ bloodpbi diff /tmp/bloodpbi-quickstart/model.bim /tmp/bloodpbi-quickstart/from-t
 rm -rf /tmp/bloodpbi-quickstart
 ```
 
+### `rewrite-report`
+
+`rewrite-report` applies a declarative JSON rename map to a PBIR report folder (or a `.pbip` project referencing one) without disturbing unrelated visual formatting, untouched files, or static resources. Write a `remap.json` specifying any combination of `tables`, `fields`, and `dataset_reference`:
+
+```json
+{
+  "tables": {
+    "FactSales": "Sales"
+  },
+  "fields": [
+    {
+      "kind": "column",
+      "from_table": "FactSales",
+      "from_name": "RevAmt",
+      "to_table": "Sales",
+      "to_name": "Sales Amount"
+    },
+    {
+      "kind": "measure",
+      "from_table": "LegacyMetrics",
+      "from_name": "Gross Rev",
+      "to_table": "Sales",
+      "to_name": "Total Sales"
+    }
+  ],
+  "dataset_reference": {
+    "by_path": "../Gold.SemanticModel"
+  }
+}
+```
+
+Write the rewritten report into a new folder with `--out-dir`, or modify only changed files directly with `--in-place`, then verify zero broken visual or DAX references with `bloodpbi audit --fail-on-error`:
+
+```bash
+bloodpbi rewrite-report --map remap.json --out-dir Refactored.Report/ Sales.Report/
+bloodpbi audit --fail-on-error Refactored.Report/
+
+bloodpbi rewrite-report --map remap.json --in-place Sales.pbip
+bloodpbi audit --fail-on-error Sales.pbip
+```
+
+`rewrite-report` exits with status `2` when neither or both of `--out-dir` and `--in-place` are supplied, when `<out-dir>/definition` already exists, or when the mapping JSON contains unknown keys.
+
 ## Tabular Editor and DAX Studio Workflows
 
 ### Tabular Editor (`model.bim`, `SaveToFolder`, and TMDL)
@@ -248,6 +291,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and
 | `convert-tmdl` | `<PATH>` | `--out-dir <DIR>` (required), `-h`, `--help` | Writes `definition/*.tmdl` under `<DIR>` if `<DIR>/definition` does not already exist, and prints each written path |
 | `convert-bim` | `<PATH>` | `--out <FILE\|->` (required), `-h`, `--help` | Writes a canonical 2-space-indented TMSL `model.bim` JSON file to `<FILE>` and prints the path, or writes the JSON directly to standard output when `--out -` is given |
 | `diff` | `<BEFORE_PATH>` `<AFTER_PATH>` | `-h`, `--help` | Prints one semantic and storage diff JSON object to standard output |
+| `rewrite-report` | `<PATH>` | `--map <FILE>` (required), `--out-dir <DIR>` or `--in-place` (exactly one required), `-h`, `--help` | Applies a JSON table, field, and `dataset_reference` rename map losslessly to a PBIR report folder or `.pbip` project, writing the full report to `<DIR>` (refusing an existing `<DIR>/definition`) or rewriting only changed files in place, and prints each written path |
 
 ### Exit Codes
 
@@ -255,7 +299,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and
 |---|---|---|
 | `0` | Success | Command completed normally, `--help` or `--version` was printed, `audit --fail-on-error` found zero `error`-severity findings (even with warnings or info findings), or standard output was closed early by a downstream reader such as `head` |
 | `1` | Audit error gate triggered | `audit --fail-on-error` completed with `counts.errors > 0` |
-| `2` | Invalid invocation, input, or output | Unknown flag or subcommand, missing or unreadable file, file exceeding size limits, unrecognized or ambiguous Power BI input, damaged archive, missing semantic model on `convert-tmdl` or `convert-bim`, missing row storage on `export-table`, unknown table or column name, `--batch-rows 0`, existing `<out-dir>/definition` directory, or Parquet export on a 0-column measure-only table |
+| `2` | Invalid invocation, input, or output | Unknown flag or subcommand, missing or unreadable file, file exceeding size limits, unrecognized or ambiguous Power BI input, damaged archive, missing semantic model on `convert-tmdl` or `convert-bim`, missing row storage on `export-table`, unknown table or column name, `--batch-rows 0`, existing `<out-dir>/definition` directory, invalid `rewrite-report` output mode or mapping JSON, or Parquet export on a 0-column measure-only table |
 
 ## Supported Input Formats
 
@@ -271,6 +315,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and
 | TMDL folder or standalone `.tmdl` file (`definition/*.tmdl`) | `tmdl` | Semantic model |
 | Standalone PBIR report folder (`definition/report.json`) | `pbir` | Report pages, visuals, filters, and field references |
 | Legacy report layout (`Report/Layout` or standalone `report.json`) | `reportLayout` | Report pages, visuals, filters, and field references |
+| Power BI Paginated Report (`.rdl`) | `rdl` | `[MS-RDL]` XML datasources, datasets, T-SQL / `EVALUATE` DAX / MDX query extraction, parameters, 96-DPI visual layout, and `Fields!` audit and lineage |
 | Power Query package (`DataMashup`, `*.mashup`) | `dataMashup` | Mashup package metadata and `Formulas/Section1.m` queries |
 | Analysis Services backup (`DataModel`, `*.abf`) | `abf` | Semantic model, VertiPaq storage sizes, and stored table rows |
 | Standalone VertiPaq SQLite catalog (`metadata.sqlitedb`) | `metadataSqlite` | Semantic model and row/distinct counts (plus byte sizes when unpacked storage files sit beside it) |

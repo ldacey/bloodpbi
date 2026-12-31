@@ -14,11 +14,12 @@ In Blood, `caps` in `package.blood` lists the host operating-system permissions 
 | `pkg/dataflow` | Power BI Dataflow `model.json` (Common Data Model + `pbi:mashup`), Fabric Gen2 `*.Dataflow`, and `.pq` section decoder | `caps: []` |
 | `pkg/tmsl` | Tabular `model.bim`, `DataModelSchema`, and Tabular Editor `SaveToFolder` (`database.json`) decoder and canonical `model.bim` emitter | `caps: []` |
 | `pkg/tmdl` | Tabular Model Definition Language (`definition/*.tmdl`) parser and emitter | `caps: []` |
-| `pkg/pbir` | Double-encoded UTF-16LE `Report/Layout` and PBIR `visual.json` decoder | `caps: []` |
+| `pkg/pbir` | Double-encoded UTF-16LE `Report/Layout` and PBIR `visual.json` decoder, and lossless PBIR JSON report rewriter | `caps: []` |
+| `pkg/rdl` | Power BI Paginated Report (`.rdl`) `[MS-RDL]` XML datasources, datasets, parameters, 96-DPI visual layout, and VB.NET `Fields!` decoder | `caps: []` |
 | `pkg/xpress9` | ESE XPress9 single-threaded and multithreaded block decoder and stream cursor | `caps: []` |
 | `pkg/abf` | Analysis Services ABF virtual directory catalog, forward cursor, and `[MS-XCA]` LZ77 decoder | `caps: []` |
 | `pkg/vertipaq` | In-memory SQLite 3 B-tree `metadata.sqlitedb` reader, `.idfmeta` and inline `.idfx` physical encoding and segment footprint mapper, and chunked VertiPaq `.idf` / `.idfx` / Huffman row decoder | `caps: []` |
-| `pkg/audit` | DAX lexical scanner, 14 model and report health rules, spatial visual attribution, and M/DAX/SQL expression extractor | `caps: []` |
+| `pkg/audit` | DAX lexical scanner, 14 model and report health rules, spatial visual attribution, and M/DAX/SQL/MDX expression extractor | `caps: []` |
 | `pkg/export` | RFC 8259 JSON/JSONL, 13-table catalog writers, offline `.vpax` exporter, streaming Parquet V2 and Arrow IPC table writers, and semantic model differ | `caps: []` |
 | `pkg/frontend` | ZIP and ZIP64 central-directory reader, format auto-detection, `.vpax` decoder, and `.pbip` / `SaveToFolder` project loader | `caps: []` |
 | `pkg/cabi` | C11 shared library (`libbloodpbi.so` and `bloodpbi.h`) and `bloodpbi.wasm` exports (`ffi: bloodpbi_*`) | `caps: []` |
@@ -27,7 +28,7 @@ In Blood, `caps` in `package.blood` lists the host operating-system permissions 
 
 ## Design Notes
 
-- **Canonical representation**: All input formats (`.pbix`, `.pbit`, `.pbip`, `model.bim`, Tabular Editor `SaveToFolder` `database.json` folders, `definition/*.tmdl`, `.vpax`, `Report/Layout`, PBIR `visual.json`, `DataMashup`, Power BI Dataflow `model.json`, Fabric Gen2 `*.Dataflow`, `.pq`, `.abf`, and `metadata.sqlitedb`) decode into `bloodpbi.model.Artifact` before auditing, diffing, converting, or exporting.
+- **Canonical representation**: All input formats (`.pbix`, `.pbit`, `.pbip`, `model.bim`, Tabular Editor `SaveToFolder` `database.json` folders, `definition/*.tmdl`, `.vpax`, `Report/Layout`, PBIR `visual.json`, `.rdl`, `DataMashup`, Power BI Dataflow `model.json`, Fabric Gen2 `*.Dataflow`, `.pq`, `.abf`, and `metadata.sqlitedb`) decode into `bloodpbi.model.Artifact` before auditing, diffing, converting, or exporting.
 - **Double-encoded report layouts**: Legacy `Report/Layout` files store `config`, `filters`, `query`, and `dataTransforms` as JSON strings nested inside UTF-16LE JSON (often without a byte-order mark). `pkg/model` detects text encoding and `pkg/pbir` unescapes and parses the nested payloads.
 - **In-memory SQLite B-tree reader**: `metadata.sqlitedb` inside decompressed ABF streams is read by an in-memory SQLite 3 B-tree scanner in `pkg/vertipaq` instead of `pkg/bsqlite` (which requires `[.Clock, .Fs, .Stdio]`), keeping `pkg/vertipaq` compatible with `wasm32-unknown-unknown`.
 - **Storage footprints without row decoding**: VertiPaq storage auditing computes per-column and per-table `data_bytes`, `dictionary_bytes`, `hierarchy_bytes`, and `relationship_bytes`, actual physical `VALUE` versus `HASH` encoding, and `.idfmeta` / inline `.idfx` segment metrics (`segment_count`, `partition_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, and `has_nulls`) from ABF `VirtualDirectory` file sizes, `metadata.sqlitedb` catalog tables, `.idfmeta` headers, and bounded `.idfx` tail reads without decoding row segments.

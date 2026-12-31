@@ -283,8 +283,8 @@ Row grain: one row per non-blank extracted expression from `audit.extract_expres
 |---:|---|---|---|
 | 0 | `artifact_name` | `Utf8` | Basename of the decoded input artifact |
 | 1 | `id` | `Utf8` | Deterministic BLAKE3 identifier (`<kind>-<32-hex>`, suffixed `-2`, `-3` on collisions) |
-| 2 | `source_lang` | `Utf8` | `m_query`, `dax`, or `tsql` |
-| 3 | `mode` | `Utf8` | `stmt` (native T-SQL and relational M queries or partitions) or `expr` (DAX and scalar M expressions), see [M Result Types](#m-result-types) |
+| 2 | `source_lang` | `Utf8` | `m_query`, `dax`, `tsql`, or `mdx` |
+| 3 | `mode` | `Utf8` | `stmt` (native T-SQL, DAX, or MDX dataset queries and relational M queries or partitions) or `expr` (DAX formulas and scalar M expressions), see [M Result Types](#m-result-types) |
 | 4 | `kind` | `Utf8` | One of the 13 expression kinds (see [Extracted Expressions](#extracted-expressions)) |
 | 5 | `table_name` | `Utf8` | Owning table name (`""` for shared expressions, DAX functions, mashup queries, and visual calculations) |
 | 6 | `name` | `Utf8` | Object name (partition, column, measure, calculation item, calculation group selection property, refresh policy property, DAX function, role, shared expression, mashup query, or visual calculation) |
@@ -369,14 +369,14 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 
 ## Extracted Expressions
 
-`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, and native T-SQL expression in deterministic order: table partitions, calculated columns, measures, calculation items, calculation group selection expressions, table refresh policy expressions, shared model expressions, DAX user-defined functions, RLS table filter expressions, `DataMashup` queries, report extension measures, and visual calculations. Whitespace-only expressions are skipped.
+`bloodpbi expressions` and the `expressions` catalog table extract every non-blank M, DAX, native T-SQL, and MDX expression in deterministic order: table partitions, calculated columns, measures, calculation items, calculation group selection expressions, table refresh policy expressions, shared model expressions, DAX user-defined functions, RLS table filter expressions, `DataMashup` queries, report extension measures, and visual calculations. Whitespace-only expressions are skipped.
 
 ### Expression Kinds
 
 | `kind` | `source_lang` | `mode` | Source in Canonical Model | `path` Pattern |
 |---|---|---|---|---|
 | `partition` | `m_query` | `stmt` | Table partitions with `kind` of `m` or `policyRange` | `tables/<table>/partitions/<partition>` |
-| `nativeQuery` | `tsql` | `stmt` | Table partitions with `kind` of `query` | `tables/<table>/partitions/<partition>` |
+| `nativeQuery` | `tsql`, `dax`, or `mdx` | `stmt` | Table partitions with `kind` of `query` (excluding `.rdl` `StoredProcedure` and `TableDirect` datasets) | `tables/<table>/partitions/<partition>` |
 | `sharedExpression` | `m_query` | `expr` or `stmt` | `semantic_model.expressions[]` (see [M Result Types](#m-result-types)) | `expressions/<name>` |
 | `mashupQuery` | `m_query` | `stmt` or `expr` | `mashup.queries[]` (see [M Result Types](#m-result-types)) | `mashup/queries/<name>` |
 | `measure` | `dax` | `expr` | `semantic_model.tables[].measures[]` and non-duplicate `report.extension_measures[]` | `tables/<table>/measures/<measure>` or `report/extensions/tables/<table>/measures/<measure>` |
@@ -389,7 +389,7 @@ With `--jsonl`, each line is one finding JSON object containing `artifact_name` 
 | `rlsFilter` | `dax` | `expr` | `semantic_model.roles[].table_permissions[]` with non-blank `filter_expression` | `roles/<role>/tables/<table>` |
 | `visualCalculation` | `dax` | `expr` | `report.pages[].visuals[].calculations[]` (`NativeVisualCalculation`) | `report/pages/<page_id>/visuals/<visual_id>/calculations/<name>` |
 
-Partitions with `kind` of `none`, `entity`, `calculationGroup`, or `inferred` are not extracted.
+Partitions with `kind` of `none`, `entity`, `calculationGroup`, or `inferred` are not extracted. For Power BI Paginated Reports (`.rdl`), dataset queries emit `kind = "nativeQuery"` with `mode = "stmt"` and `source_lang` classified as `tsql`, `dax` (for `EVALUATE` or `DEFINE` queries), or `mdx`. Paginated Report datasets using `CommandType` of `StoredProcedure` or `TableDirect` populate `partitions` and are omitted from `expressions`, and SSRS VB.NET `=Fields!...` UI bindings populate `field_refs` rather than `expressions`.
 
 ### M Result Types
 

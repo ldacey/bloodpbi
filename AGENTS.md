@@ -6,10 +6,10 @@
 
 1. **License Firewall (`MIT` only):**
    - Check `docs/license_audit.json` before consulting any external specification or repository, and never open, read, copy, vendor, or link GPL, LGPL, AGPL, MPL, or SSPL code (`coderforlife/ms-compress` is GPLv3).
-   - Implement XPress9 strictly from Microsoft's MIT `microsoft/Extensible-Storage-Engine` (`dev/ese/src/_xpress9`) and `[MS-XCA]` specifications, and DataMashup from `[MS-QDEFF]`.
+   - Implement XPress9 strictly from Microsoft's MIT `microsoft/Extensible-Storage-Engine` (`dev/ese/src/_xpress9`) and `[MS-XCA]` specifications, DataMashup from `[MS-QDEFF]`, and Paginated Reports from `[MS-RDL]`.
 
 2. **Capability and Freestanding Wasm Purity (`caps: []`):**
-   - Every core package (`pkg/model`, `pkg/mquery`, `pkg/mashup`, `pkg/dataflow`, `pkg/tmsl`, `pkg/tmdl`, `pkg/pbir`, `pkg/xpress9`, `pkg/abf`, `pkg/vertipaq`, `pkg/audit`, `pkg/export`, `pkg/frontend`) MUST declare `caps: []` and `test_caps: []` with no `ffi:` block (`pkg/vertipaq` must not depend on `bsqlite`, which requires host capabilities, whereas `zip`, `xml`, and `arrow` declare `caps: []`).
+   - Every core package (`pkg/model`, `pkg/mquery`, `pkg/mashup`, `pkg/dataflow`, `pkg/tmsl`, `pkg/tmdl`, `pkg/pbir`, `pkg/rdl`, `pkg/xpress9`, `pkg/abf`, `pkg/vertipaq`, `pkg/audit`, `pkg/export`, `pkg/frontend`) MUST declare `caps: []` and `test_caps: []` with no `ffi:` block (`pkg/vertipaq` must not depend on `bsqlite`, which requires host capabilities, whereas `zip`, `xml`, and `arrow` declare `caps: []`).
    - Only `pkg/cabi` declares `ffi: Ffi { symbols: ["bloodpbi_*", "bpbi_arrow_cb_*"], common: Link { c_sources: ["src/arrow_c_abi.c"] } }` while keeping `caps: []`, freestanding C11 (`<stddef.h>` and `<stdint.h>` only), and zero `std.Unsafe`.
    - Only `pkg/cli` declares host capabilities (`caps: [.Fs, .Stdio, .Env]`), and `just wasm` must always succeed with zero WebAssembly imports.
 

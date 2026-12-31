@@ -1,11 +1,11 @@
 ---
 name: bloodpbi
 description: >-
-  Inspect, audit, diff, convert, and extract metadata, expressions, VPAX metrics, and stored VertiPaq
-  table rows from Power BI files and project folders (.pbix, .pbit, .pbip, model.bim, Tabular Editor
-  database.json folders, definition/*.tmdl, .vpax, Report/Layout, PBIR visual.json, DataMashup, Dataflow
-  model.json, *.Dataflow, .pq, .abf, metadata.sqlitedb) using bloodpbi, DuckDB, and Polars. Use whenever a
-  task touches Power BI artifacts, dataflows, or VertiPaq models.
+  Inspect, audit, diff, convert, rewrite PBIR reports, and extract metadata, expressions, VPAX metrics,
+  and stored VertiPaq table rows from Power BI files and project folders (.pbix, .pbit, .pbip, model.bim,
+  Tabular Editor database.json folders, definition/*.tmdl, .vpax, Report/Layout, PBIR visual.json, .rdl,
+  DataMashup, Dataflow model.json, *.Dataflow, .pq, .abf, metadata.sqlitedb) using bloodpbi, DuckDB, and
+  Polars. Use whenever a task touches Power BI artifacts, paginated reports, dataflows, or VertiPaq models.
 ---
 
 # bloodpbi Workflow Guide
@@ -22,11 +22,12 @@ Check `command -v bloodpbi` first (or `./build/bloodpbi` inside a `bloodpbi` che
 | Query tables, columns, measures, visuals, lineage, RLS, or storage across one or many reports | `bloodpbi export-catalog --out-dir <dir>/<slug> --format parquet <path>` once per artifact, then query `<dir>/*/*.parquet` in DuckDB or `polars.scan_parquet` | Loading multi-megabyte `inspect` JSON into the prompt or re-decoding the `.pbix` for each question |
 | Read stored rows of **one** table | `bloodpbi export-table --table <t> --column <c1> --column <c2> --out <out.parquet> <path>` (or `--out -` for an Arrow IPC pipe) | Decoding all columns when a query only needs two or three (`--column` skips untouched `.dictionary` and `.idf` segments before decode) |
 | Read stored rows of **two or more** tables from one `.pbix` or `.abf` | `bloodpbi export-tables --out-dir <dir> --format parquet <path>` (pass repeatable `--table <t>` for a subset) | Looping `bloodpbi export-table` per table, which re-opens ZIP/ABF/XPress9 and re-parses `metadata.sqlitedb` every time |
-| Extract M, DAX, and native SQL for translation or lineage in `bloodglot` | `bloodpbi expressions <path> \| bloodglot batch --to <dialect>` (or `catalog/expressions.ipc` into `bloodglot batch --ipc`) | Scraping expressions from `inspect` JSON or `.tmdl` files with regex |
+| Extract M, DAX, native SQL, and MDX (including `.rdl` dataset queries) for translation or lineage in `bloodglot` | `bloodpbi expressions <path> \| bloodglot batch --to <dialect>` (or `catalog/expressions.ipc` into `bloodglot batch --ipc`) | Scraping expressions from `inspect` JSON, `.rdl` XML, or `.tmdl` files with regex |
 | Convert `.pbix`, `.pbit`, `database.json`, or `model.bim` to Git-tracked TMDL and verify parity | `bloodpbi convert-tmdl --out-dir <dir> <path>` then `bloodpbi diff <path> <dir>/definition` | Pointing `--out-dir` at a folder that already contains `definition/` (`convert-tmdl` exits `2` to prevent mixed files) |
 | Compile `definition/*.tmdl`, Tabular Editor `database.json` folders, or `.pbix` into a single `model.bim` | `bloodpbi convert-bim --out <out.bim\|-> <path>` then `bloodpbi diff <path> <out.bim>` | Hand-merging split Tabular Editor JSON files or stripping lossless TOM fields (`calculationGroup`, `refreshPolicy`, `dataSources`, `perspectives`, `cultures`, `functions`) |
 | Share row-free VertiPaq metrics and model schema for DAX Studio, Bravo, or Tabular Editor offline | `bloodpbi export-vpax --out <out.vpax\|-> <path>` | Sharing raw `.pbix` or `.abf` files containing confidential table rows when only column sizes, `VALUE` vs `HASH` encoding, and `.idfmeta` segment metrics are needed |
 | Compare two report versions across formats (`.pbix` vs `.pbip`, `.pbit`, `model.bim`, or TMDL) | `bloodpbi diff <before> <after>` | Text-diffing raw `model.bim`, TMDL, or `inspect` JSON (which produces false diffs on `rowNumber` columns, `lineage_tag`, relationship GUIDs, and CRLF) |
+| Rewrite PBIR report table, column, measure, or `datasetReference` bindings for a model refactor | `bloodpbi rewrite-report --map <map.json> (--out-dir <dir> \| --in-place) <path>` then `bloodpbi audit --fail-on-error <path>` | Search-and-replacing raw `visual.json` files with regex, which breaks escaped DAX strings, query state keys, or binary assets |
 
 ## 2. Catalog Audits and Lineage in Order
 

@@ -1,6 +1,6 @@
 # bloodpbi
 
-`bloodpbi` reads Power BI files, project folders, Tabular Editor folders, VertiPaq Analyzer `.vpax` archives, and Dataflows on Linux, macOS, and Windows without Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, and SQL formulas, convert models bidirectionally between TMDL and `model.bim`, export row-free `.vpax` storage metrics, and diff two versions of a report.
+`bloodpbi` reads Power BI files, project folders, Tabular Editor folders, VertiPaq Analyzer `.vpax` archives, Paginated Reports (`.rdl`), and Dataflows on Linux, macOS, and Windows without Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, SQL, and MDX formulas, convert models bidirectionally between TMDL and `model.bim`, export row-free `.vpax` storage metrics, rewrite PBIR report references losslessly, and diff two versions of a report.
 
 ## Install
 
@@ -31,6 +31,7 @@ bloodpbi expressions Sales.pbix | bloodglot batch --to duckdb > compiled.jsonl
 bloodpbi convert-tmdl --out-dir Sales.SemanticModel/ Sales.pbix
 bloodpbi convert-bim --out model.bim Sales.SemanticModel/
 bloodpbi export-vpax --out Sales.vpax Sales.pbix
+bloodpbi rewrite-report --map remap.json --out-dir Refactored.Report/ Sales.Report/
 bloodpbi diff Before.pbix After.pbip
 ```
 
@@ -38,8 +39,8 @@ bloodpbi diff Before.pbix After.pbip
 - `audit` checks 14 model, DAX formula, visual, relationship, row-level security, and storage rules (`--fail-on-error` exits with status `1` when any broken reference or error-level finding is found).
 - `export-table` and `export-tables` write embedded table rows to Parquet or Arrow IPC files, or stream Arrow IPC to standard output when `--out -` is passed.
 - `export-catalog` writes 13 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
-- `expressions` extracts every Power Query M, DAX, and native SQL formula as JSON Lines ready to pipe into `bloodglot batch`.
-- `convert-tmdl` and `convert-bim` convert semantic models bidirectionally between `.pbix`, `.pbit`, `.pbip`, `definition/*.tmdl`, Tabular Editor `database.json` folders, and `model.bim`, `export-vpax` writes row-free `.vpax` archives (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`) offline, and `diff` compares models, report pages and visuals, and storage sizes across any two supported formats.
+- `expressions` extracts every Power Query M, DAX, native SQL, and MDX formula as JSON Lines ready to pipe into `bloodglot batch`.
+- `convert-tmdl` and `convert-bim` convert semantic models bidirectionally between `.pbix`, `.pbit`, `.pbip`, `definition/*.tmdl`, Tabular Editor `database.json` folders, and `model.bim`, `export-vpax` writes row-free `.vpax` archives (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`) offline, `rewrite-report` applies a JSON table, field, and `dataset_reference` remap to PBIR report folders (`--out-dir` or `--in-place`) for verification with `bloodpbi audit --fail-on-error`, and `diff` compares models, report pages and visuals, and storage sizes across any two supported formats.
 
 ## DuckDB and Polars
 
@@ -126,6 +127,7 @@ The archive follows the `Dax.Vpax` layout that DAX Studio (`Advanced -> Import M
 - **Power BI Desktop reports (`.pbix`)**: embedded data tables, semantic model, report visuals (legacy `Report/Layout` and PBIR), and Power Query M definitions, including multi-gigabyte ZIP64 files up to 64 GiB.
 - **Power BI templates (`.pbit`)**: `DataModelSchema` JSON, report visuals, and Power Query M queries.
 - **Power BI Projects (`.pbip`)**: Git-tracked `definition/*.tmdl`, `model.bim`, or Tabular Editor `database.json` semantic models paired with PBIR `visual.json` or `report.json` report folders.
+- **Power BI Paginated Reports (`.rdl`)**: `[MS-RDL]` XML datasources, datasets, T-SQL / `EVALUATE` DAX / MDX query extraction, report parameters, 96-DPI visual layout, and `Fields!` audit and lineage.
 - **Power BI and Fabric Dataflows**: Gen1 `model.json` schemas and queries, Gen2 `*.Dataflow` folders (`mashup.pq` and `queryMetadata.json`), and standalone `.pq` files.
 - **Standalone tabular files**: `model.bim`, Tabular Editor `SaveToFolder` (`database.json`) directories, `definition/*.tmdl` folders, VertiPaq Analyzer `.vpax` archives, `DataMashup` packages, Analysis Services `.abf` backups, and `metadata.sqlitedb` catalogs.
 
