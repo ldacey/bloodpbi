@@ -439,30 +439,41 @@ def test_storage_matches_every_file(compression: str, library: BloodPbiLibrary) 
 
 
 def test_audit_finds_the_planted_problems(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
-    """The audit reports the broken card, the unused 5 MB column and the auto date table, and nothing else.
+    """The audit reports the broken card, unused measures, unused 5 MB column and auto date table, and nothing else.
 
     Args:
         artifact_paths: The artifact of each format.
         library: The open library.
     """
     report = audit_artifact(library, artifact_paths["pbix"])
-    findings = {finding["rule_id"]: finding for finding in report["findings"]}
     unused_bytes = 5 * 1024 * 1024
+    margin_bytes = sum(
+        entry.data_bytes + entry.dictionary_bytes + entry.hierarchy_bytes
+        for entry in COLUMN_STORAGES
+        if entry.table_name == "Sales" and entry.column_name == "Margin"
+    )
+    order_key_bytes = sum(
+        entry.data_bytes + entry.dictionary_bytes + entry.hierarchy_bytes
+        for entry in COLUMN_STORAGES
+        if entry.table_name == "Sales" and entry.column_name == "Order Key"
+    )
     date_table_bytes = sum(
         entry.data_bytes + entry.dictionary_bytes + entry.hierarchy_bytes
         for entry in COLUMN_STORAGES
         if entry.table_name == DATE_TABLE_NAME
     )
 
-    assert {rule_id: (finding["object_name"], finding["wasted_bytes"]) for rule_id, finding in findings.items()} == {
-        "broken-visual-ref": (f"Sales[{BROKEN_MEASURE_NAME}]", 0),
-        "unused-column": ("Sales[Order Comment]", unused_bytes),
-        "high-cardinality-column": ("Sales[Order Comment]", UNUSED_COLUMN_STORAGE.dictionary_bytes),
-        "auto-date-table-bloat": (DATE_TABLE_NAME, date_table_bytes),
-    }
-    assert len(report["findings"]) == len(findings)
-    assert findings["broken-visual-ref"]["path"] == "report/pages/Page1/visuals/v2"
+    assert [(finding["rule_id"], finding["object_name"], finding["wasted_bytes"]) for finding in report["findings"]] == [
+        ("broken-visual-ref", f"Sales[{BROKEN_MEASURE_NAME}]", 0),
+        ("unused-column", "Sales[Order Comment]", unused_bytes),
+        ("unused-measure", "Sales[Margin %]", margin_bytes),
+        ("unused-measure", "Sales[Order Count]", order_key_bytes),
+        ("high-cardinality-column", "Sales[Order Comment]", UNUSED_COLUMN_STORAGE.dictionary_bytes),
+        ("auto-date-table-bloat", DATE_TABLE_NAME, date_table_bytes),
+    ]
+    assert report["findings"][0]["path"] == "report/pages/Page1/visuals/v2"
     assert report["counts"]["errors"] == 1
+    assert report["counts"]["unused_measures"] == 2
     assert report["reclaimable_bytes"] == unused_bytes + date_table_bytes
 
 

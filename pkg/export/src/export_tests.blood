@@ -563,9 +563,15 @@ test "visuals catalog exports z coordinate and measures catalog merges extension
 
     let audit = bloodpbi.audit.run(artifact)
     let visuals = build_catalog_table(artifact, audit, "visuals")?
+    assert visuals.columns.len() == 26
     assert visuals.columns[12].name == "height"
     assert visuals.columns[13].name == "z"
     assert visuals.columns[13].values == .Real([1500.0, 2000.5])
+    assert visuals.columns[16].name == "page_type"
+    assert visuals.columns[19].name == "page_x"
+    assert visuals.columns[21].name == "is_effectively_hidden"
+    assert visuals.columns[24].name == "footprint_bytes"
+    assert visuals.columns[25].name == "exclusive_bytes"
 
     let measures = build_catalog_table(artifact, audit, "measures")?
     assert measures.row_count == 2

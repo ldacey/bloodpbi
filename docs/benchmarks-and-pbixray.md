@@ -96,7 +96,7 @@ The test fixture places a 10.00 GiB sparse zero hole inside the uncompressed `Da
 | Standalone `model.bim`, `definition/*.tmdl`, `DataMashup`, `.abf`, `metadata.sqlitedb` | Yes | No (expects `.pbix`) |
 | Power BI Dataflows (`model.json`, Fabric Gen2 `*.Dataflow`, `.pq`) | Yes | No |
 | Report Visuals and PBIR Decoding | Yes (`Report/Layout` and PBIR `visual.json` / `page.json`) | No |
-| Model and Report Auditing | 11 rules (broken visuals, unused columns, auto date/time, RLS checks, storage size) | VertiPaq size statistics |
+| Model and Report Auditing | 14 rules (broken visuals and DAX refs, unused columns and measures, hidden-only columns, auto date/time, RLS checks, storage size) | VertiPaq size statistics |
 | M / DAX / Native SQL Expression Extraction | `expressions` JSONL stream and `expressions` catalog table | Python properties for Power Query M, M parameters, DAX measures, and calculated columns |
 | TMDL Conversion | `convert-tmdl` writes `definition/*.tmdl` | No |
 | Cross-Format Semantic Diffing | `diff` across `.pbix`, `.pbit`, `.pbip`, `model.bim`, and TMDL | No |

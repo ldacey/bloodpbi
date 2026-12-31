@@ -27,7 +27,15 @@ priv fn read_layout(root: std.json.DocNode) -> bloodpbi.model.Report fails { Err
     load_embedded(root, "config", "", mut config)?
     let names = new_query_names()
     add_node(mut list, property(config.root(), "objects"), mut names, .Formatting, "")
-    add_node(mut list, property(config.root(), "bookmarks"), mut names, .Bookmark, "")
+    let bookmarks_node = property(config.root(), "bookmarks")
+    add_node(mut list, bookmarks_node, mut names, .Bookmark, "")
+    let nav_builder = new_navigation_builder()
+    if bookmarks_node is .Some(bookmarks) && bookmarks.is_array() {
+        let bookmark_entries = bookmarks.elems()
+        while bookmark_entries.next(bookmarks) is .Some(bookmark) {
+            record_bookmark_navigation(bookmark, mut nav_builder)
+        }
+    }
     let extension_measures: Vec<bloodpbi.model.ReportMeasure> = []
     if property(config.root(), "modelExtensions") is .Some(extensions) && extensions.is_array() {
         let entries = extensions.elems()
@@ -36,14 +44,16 @@ priv fn read_layout(root: std.json.DocNode) -> bloodpbi.model.Report fails { Err
         }
     }
 
+    let resources = read_resource_map(root)
     let pages: Vec<bloodpbi.model.ReportPage> = []
     let index: u64 = 0
     let entries = sections.elems()
     while entries.next(sections) is .Some(section) {
-        pages.push(read_section(section, index)?)
+        pages.push(read_section(section, index, resources, mut nav_builder)?)
         index += 1
     }
     pages.sort_by { left, right => left.ordinal.cmp(right.ordinal) }
+    apply_report_navigation(mut pages, nav_builder)
     bloodpbi.model.Report {
         pages
         custom_visuals: read_custom_visuals(root, "")?
@@ -57,31 +67,43 @@ priv fn present(node: std.json.DocNode) -> Option<std.json.DocNode> from { node 
     if node.is_null() { .None } else { .Some(node) }
 }
 
-priv fn read_section(section: std.json.DocNode, index: u64) -> bloodpbi.model.ReportPage fails { Error } {
+priv fn read_section(
+    section: std.json.DocNode,
+    index: u64,
+    resources: ResourceMap,
+    mut nav_builder: NavigationBuilder,
+) -> bloodpbi.model.ReportPage fails { Error } {
     let path = "sections[$index]"
     require_object(section, path)?
+    let page_id = text_or(section, "name", "$index", path)?
     let list = new_ref_list()
     let filters = std.json.Doc.new()
     load_embedded(section, "filters", path, mut filters)?
-    add_filters(mut list, present(filters.root()), join_path(path, "filters"), .PageFilter)?
+    let section_filters = present(filters.root())
+    add_filters(mut list, section_filters, join_path(path, "filters"), .PageFilter)?
     let config = std.json.Doc.new()
     load_embedded(section, "config", path, mut config)?
     let names = new_query_names()
+    let page_objects = property(config.root(), "objects")
     add_node(mut list, property(config.root(), "pageBinding"), mut names, .PageFilter, "")
-    add_node(mut list, property(config.root(), "objects"), mut names, .Formatting, "")
+    add_node(mut list, page_objects, mut names, .Formatting, "")
 
     let visuals: Vec<bloodpbi.model.Visual> = []
     if array_of(section, "visualContainers", path)? is .Some(containers) {
         let visual_index: u64 = 0
         let entries = containers.elems()
         while entries.next(containers) is .Some(container) {
-            visuals.push(read_container(container, visual_index, "${path}.visualContainers[$visual_index]")?)
+            let container_path = "${path}.visualContainers[$visual_index]"
+            visuals.push(read_container(container, visual_index, container_path, page_id, resources, mut nav_builder)?)
             visual_index += 1
         }
     }
     bloodpbi.model.ReportPage {
-        id: text_or(section, "name", "$index", path)?
+        id: page_id
         display_name: text_or(section, "displayName", "", path)?
+        page_type: read_page_type(config.root(), section_filters)
+        background_image: read_page_background_image(page_objects, resources)
+        background_color: read_page_background_color(page_objects)
         ordinal: u64_or(section, "ordinal", index, path)?
         width: f64_or(section, "width", 0.0, path)?
         height: f64_or(section, "height", 0.0, path)?
@@ -95,6 +117,9 @@ priv fn read_container(
     container: std.json.DocNode,
     index: u64,
     path: str,
+    page_id: str,
+    resources: ResourceMap,
+    mut nav_builder: NavigationBuilder,
 ) -> bloodpbi.model.Visual fails { Error } {
     require_object(container, path)?
     let config = std.json.Doc.new()
@@ -121,9 +146,21 @@ priv fn read_container(
 
     let list = new_ref_list()
     if property(root, "singleVisual") is .Some(single) {
+        let visual_objects = property(single, "objects")
+        let container_objects = property(single, "vcObjects")
         visual.visual_type = text_or(single, "visualType", "", join_path(config_path, "singleVisual"))?
-        visual.title = read_title(property(single, "vcObjects"))
+        visual.title = read_title(container_objects)
+        visual.image_path = read_visual_image(visual_objects, container_objects, resources)
+        visual.text_preview = read_text_preview(visual_objects)
         visual.is_hidden = nested_text(single, "display", "mode") == "hidden"
+        record_visual_navigation(
+            page_id,
+            visual.id,
+            visual.visual_type,
+            visual_objects,
+            container_objects,
+            mut nav_builder,
+        )
         add_single_visual(single, query.root(), transforms.root(), mut list)
     }
     add_filters(mut list, present(filters.root()), join_path(path, "filters"), .VisualFilter)?

@@ -28,6 +28,7 @@ pub struct Report {
     pub visual_count: u64 = 0
     pub field_ref_count: u64 = 0
     pub unused_column_count: u64 = 0
+    pub unused_measure_count: u64 = 0
     pub total_bytes: u64 = 0
     pub reclaimable_bytes: u64 = 0
     pub error_count: u64 = 0
@@ -83,6 +84,7 @@ priv fn audit_with_storage(
         report.role_count = model.roles.len()
 
         report.findings.append_move(audit_field_refs(model, index, extension_measures, located_refs))
+        report.findings.append_move(audit_dax_refs(model, index, artifact.report))
         report.findings.append_move(audit_relationships(model, index))
         report.findings.append_move(audit_roles(model))
 
@@ -90,6 +92,13 @@ priv fn audit_with_storage(
         report.unused_column_count = unused.len()
         report.reclaimable_bytes = total_wasted_bytes(unused)
         report.findings.append_move(move unused)
+
+        if artifact.report is .Some(source_report) {
+            let reachability = audit_report_reachability(model, source_report, storage)
+            report.unused_measure_count = reachability.unused_measures.len()
+            report.findings.append_move(move reachability.unused_measures)
+            report.findings.append_move(move reachability.hidden_only_columns)
+        }
     }
 
     report.findings.append_move(audit_dictionaries(storage, options))

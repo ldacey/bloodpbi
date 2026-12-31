@@ -42,10 +42,13 @@ test "inspect describes every part of an artifact" {
     assert model.field("roles")?.index(1)?.field("members")?.index(1)?.as_str()? == "b@example.com"
     let visual = root.field("report")?.field("pages")?.index(0)?.field("visuals")?.index(0)?
     assert visual.field("x")?.as_f64()? == 10.5
+    assert visual.field("page_x")?.as_f64()? == 10.5
+    assert !visual.field("is_effectively_hidden")?.as_bool()?
     assert visual.field("z")?.as_f64()? == 0.0
     assert visual.field("field_refs")?.index(1)?.field("origin")?.as_str()? == "sort"
     assert !root.field("mashup")?.field("queries")?.index(0)?.field("is_load_enabled")?.as_bool()?
     assert root.field("storage")?.field("total_bytes")?.as_u64()? == 562
+    assert root.field("storage")?.field("pages")?.index(0)?.field("page_id")?.as_str()? == "p1"
     assert root.field("files")?.index(0)?.field("byte_count")?.as_u64()? == 3
     assert root.field("diagnostics")?.index(0)?.field("severity")?.as_str()? == "warning"
 }

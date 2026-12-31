@@ -1,0 +1,333 @@
+/// Bookmark visibility overrides, PageNavigation links and pageNavigator reachability.
+namespace bloodpbi.pbir
+
+/// Maximum nested visualContainerGroups depth inspected inside a bookmark section.
+priv const MAX_BOOKMARK_GROUP_DEPTH: u64 = 32
+
+/// Page visibility rules configured on one pageNavigator visual.
+priv struct PageNavigatorSpec {
+    show_by_default: bool = true
+    show_hidden_pages: bool = false
+    explicit_show: std.BTreeSet<str>
+    explicit_hide: std.BTreeSet<str>
+}
+
+/// Outgoing page-navigation links and optional pageNavigator rules on one visual.
+priv struct VisualNavigation {
+    link_targets: Vec<str> = []
+    navigator: Option<PageNavigatorSpec> = .None
+}
+
+/// Accumulates bookmark active-page targets, bookmark-unhidden visuals and per-visual navigation rules.
+priv struct NavigationBuilder {
+    bookmarked_pages: std.BTreeSet<str>
+    unhidden_visuals: std.BTreeSet<str>
+    visual_navs: std.BTreeMap<str, VisualNavigation>
+}
+
+priv fn new_navigation_builder() -> NavigationBuilder {
+    NavigationBuilder {
+        bookmarked_pages: std.BTreeSet.new()
+        unhidden_visuals: std.BTreeSet.new()
+        visual_navs: std.BTreeMap.new()
+    }
+}
+
+priv fn visual_nav_key(page_id: str, visual_id: str) -> str {
+    "${bloodpbi.model.to_ascii_lower(page_id)}\n${bloodpbi.model.to_ascii_lower(visual_id)}"
+}
+
+/// Records outgoing PageNavigation links and pageNavigator settings for one visual.
+priv fn record_visual_navigation(
+    page_id: str,
+    visual_id: str,
+    visual_type: str,
+    objects: Option<std.json.DocNode>,
+    container_objects: Option<std.json.DocNode>,
+    mut builder: NavigationBuilder,
+) {
+    let link_targets: Vec<str> = []
+    collect_visual_link_targets(container_objects, mut link_targets)
+    collect_visual_link_targets(objects, mut link_targets)
+
+    let navigator: Option<PageNavigatorSpec> = if bloodpbi.model.eq_ignore_ascii_case(visual_type, "pageNavigator") {
+        .Some(read_page_navigator_spec(objects))
+    } else {
+        .None
+    }
+
+    if !link_targets.is_empty() || navigator.is_some() {
+        builder.visual_navs.insert(visual_nav_key(page_id, visual_id), VisualNavigation { link_targets, navigator })
+    }
+}
+
+priv fn collect_visual_link_targets(objects: Option<std.json.DocNode>, mut targets: Vec<str>) {
+    let .Some(root) = objects else { return }
+    let .Some(entries_node) = property(root, "visualLink") else { return }
+    if !entries_node.is_array() { return }
+
+    let entries = entries_node.elems()
+    while entries.next(entries_node) is .Some(entry) {
+        let .Some(properties) = property(entry, "properties") else { continue }
+        if bloodpbi.model.eq_ignore_ascii_case(read_nav_literal(properties, "show"), "false") { continue }
+        if !bloodpbi.model.eq_ignore_ascii_case(read_nav_literal(properties, "type"), "PageNavigation") { continue }
+        let target = read_nav_literal(properties, "navigationSection")
+        if !target.is_empty() { targets.push(bloodpbi.model.to_ascii_lower(target)) }
+    }
+}
+
+priv fn read_page_navigator_spec(objects: Option<std.json.DocNode>) -> PageNavigatorSpec {
+    let explicit_show = std.BTreeSet.new<str>()
+    let explicit_hide = std.BTreeSet.new<str>()
+    let show_by_default = true
+    let show_hidden_pages = false
+
+    if objects is .Some(root) && property(root, "pages") is .Some(entries_node) && entries_node.is_array() {
+        let entries = entries_node.elems()
+        while entries.next(entries_node) is .Some(entry) {
+            let .Some(properties) = property(entry, "properties") else { continue }
+            let selector_id = if property(entry, "selector") is .Some(selector) {
+                loose_text(selector, "id")
+            } else {
+                ""
+            }
+            if !selector_id.is_empty() {
+                let page_key = bloodpbi.model.to_ascii_lower(selector_id)
+                let show_page = bloodpbi.model.to_ascii_lower(read_nav_literal(properties, "showPage"))
+                if show_page == "true" {
+                    let _ = explicit_show.insert(page_key)
+                } else if show_page == "false" {
+                    let _ = explicit_hide.insert(page_key)
+                }
+            } else {
+                if bloodpbi.model.eq_ignore_ascii_case(read_nav_literal(properties, "showByDefault"), "false") {
+                    show_by_default = false
+                }
+                if bloodpbi.model.eq_ignore_ascii_case(read_nav_literal(properties, "showHiddenPages"), "true") {
+                    show_hidden_pages = true
+                }
+            }
+        }
+    }
+
+    PageNavigatorSpec { show_by_default, show_hidden_pages, explicit_show, explicit_hide }
+}
+
+priv fn read_nav_literal(properties: std.json.DocNode, key: str) -> str {
+    let .Some(prop) = property(properties, key) else { return "" }
+    let .Some(expression) = property(prop, "expr") else { return "" }
+    let .Some(literal) = property(expression, "Literal") else { return "" }
+    unquote_literal(loose_text(literal, "Value")).trim()
+}
+
+/// Records activeSection targets and unhidden visual or group containers from a bookmark JSON object.
+priv fn record_bookmark_navigation(bookmark_root: std.json.DocNode, mut builder: NavigationBuilder) {
+    if !bookmark_root.is_object() { return }
+    let options = property(bookmark_root, "options")
+    let suppress_section = nav_option_flag(options, "suppressActiveSection")
+    let suppress_display = nav_option_flag(options, "suppressDisplay")
+    let apply_only = nav_option_flag(options, "applyOnlyToTargetVisuals")
+    let targets = read_bookmark_targets(options)
+
+    let .Some(state) = property(bookmark_root, "explorationState") else { return }
+    if !suppress_section {
+        let active_section = loose_text(state, "activeSection")
+        if !active_section.is_empty() {
+            let _ = builder.bookmarked_pages.insert(bloodpbi.model.to_ascii_lower(active_section))
+        }
+    }
+    if suppress_display { return }
+
+    let .Some(sections) = property(state, "sections") else { return }
+    if !sections.is_object() { return }
+    let section_fields = sections.fields()
+    while section_fields.next(sections) is .Some(section_entry) {
+        let page_key = bloodpbi.model.to_ascii_lower(section_entry.key_str())
+        let section_node = section_entry.value
+        record_bookmark_groups(
+            page_key,
+            property(section_node, "visualContainerGroups"),
+            apply_only,
+            targets,
+            0,
+            mut builder,
+        )
+        record_bookmark_containers(
+            page_key,
+            property(section_node, "visualContainers"),
+            apply_only,
+            targets,
+            mut builder,
+        )
+    }
+}
+
+priv fn record_bookmark_groups(
+    page_key: str,
+    groups_node: Option<std.json.DocNode>,
+    apply_only: bool,
+    targets: std.BTreeSet<str>,
+    depth: u64,
+    mut builder: NavigationBuilder,
+) {
+    if depth >= MAX_BOOKMARK_GROUP_DEPTH { return }
+    let .Some(groups) = groups_node else { return }
+    if !groups.is_object() { return }
+
+    let entries = groups.fields()
+    while entries.next(groups) is .Some(entry) {
+        let group_key = bloodpbi.model.to_ascii_lower(entry.key_str())
+        let state = entry.value
+        if (!apply_only || targets.contains(group_key))
+            && property(state, "isHidden") is .Some(flag)
+            && flag.as_bool() == .Some(false) {
+            let _ = builder.unhidden_visuals.insert("$page_key\n$group_key")
+        }
+        record_bookmark_groups(page_key, property(state, "children"), apply_only, targets, depth + 1, mut builder)
+    }
+}
+
+priv fn record_bookmark_containers(
+    page_key: str,
+    containers_node: Option<std.json.DocNode>,
+    apply_only: bool,
+    targets: std.BTreeSet<str>,
+    mut builder: NavigationBuilder,
+) {
+    let .Some(containers) = containers_node else { return }
+    if !containers.is_object() { return }
+
+    let entries = containers.fields()
+    while entries.next(containers) is .Some(entry) {
+        let visual_key = bloodpbi.model.to_ascii_lower(entry.key_str())
+        if apply_only && !targets.contains(visual_key) { continue }
+        let mode = if property(entry.value, "singleVisual") is .Some(single) {
+            nested_text(single, "display", "mode")
+        } else {
+            ""
+        }
+        if !bloodpbi.model.eq_ignore_ascii_case(mode, "hidden") {
+            let _ = builder.unhidden_visuals.insert("$page_key\n$visual_key")
+        }
+    }
+}
+
+priv fn nav_option_flag(options: Option<std.json.DocNode>, key: str) -> bool {
+    let .Some(node) = options else { return false }
+    let .Some(flag) = property(node, key) else { return false }
+    flag.as_bool() ?? false
+}
+
+priv fn read_bookmark_targets(options: Option<std.json.DocNode>) -> std.BTreeSet<str> {
+    let targets = std.BTreeSet.new<str>()
+    let .Some(node) = options else { return targets }
+    let .Some(names) = property(node, "targetVisualNames") else { return targets }
+    if !names.is_array() { return targets }
+
+    let entries = names.elems()
+    while entries.next(names) is .Some(entry) {
+        if entry.as_str() is .Some(name) && !name.is_empty() {
+            let _ = targets.insert(bloodpbi.model.to_ascii_lower(name))
+        }
+    }
+    targets
+}
+
+/// Propagates bookmark un-hiding and multi-hop page navigation across decoded report pages.
+priv fn apply_report_navigation(mut pages: Vec<bloodpbi.model.ReportPage>, builder: NavigationBuilder) {
+    let page_by_key = std.BTreeMap.new<str, u64>()
+    for page_index in 0..pages.len() {
+        let page_key = bloodpbi.model.to_ascii_lower(pages[page_index].id)
+        if !page_by_key.contains(page_key) { page_by_key.insert(page_key.clone(), page_index) }
+        if builder.bookmarked_pages.contains(page_key) {
+            pages[page_index].is_navigation_target = true
+        }
+        for visual_index in 0..pages[page_index].visuals.len() {
+            let vkey = "$page_key\n${bloodpbi.model.to_ascii_lower(pages[page_index].visuals[visual_index].id)}"
+            if builder.unhidden_visuals.contains(vkey) {
+                pages[page_index].visuals[visual_index].is_unhidden_by_bookmark = true
+            }
+        }
+    }
+
+    let reachable: Vec<bool> = Vec.filled(pages.len(), false)
+    let pending: Vec<u64> = []
+    for page_index in 0..pages.len() {
+        let page = pages[page_index]
+        if !page.is_hidden || !page.page_type.is_empty() || page.is_navigation_target {
+            reachable[page_index] = true
+            pending.push(page_index)
+        }
+    }
+
+    while pending.try_pop() is .Some(page_index) {
+        let page_id = pages[page_index].id.clone()
+        let active_visuals = reachable_visual_flags(pages[page_index])
+        for visual_index in 0..pages[page_index].visuals.len() {
+            if !active_visuals[visual_index] { continue }
+            let vkey = visual_nav_key(page_id, pages[page_index].visuals[visual_index].id)
+            let .Some(nav) = builder.visual_navs.get_view(vkey) else { continue }
+
+            for target_key in nav.link_targets {
+                if page_by_key.get_cloned(target_key) is .Some(target_index) {
+                    pages[target_index].is_navigation_target = true
+                    if !reachable[target_index] {
+                        reachable[target_index] = true
+                        pending.push(target_index)
+                    }
+                }
+            }
+
+            if nav.navigator is .Some(spec) {
+                for target_index in 0..pages.len() {
+                    if target_index == page_index { continue }
+                    let target_key = bloodpbi.model.to_ascii_lower(pages[target_index].id)
+                    let shown = if spec.explicit_show.contains(target_key) {
+                        true
+                    } else if spec.explicit_hide.contains(target_key) {
+                        false
+                    } else {
+                        spec.show_by_default && (!pages[target_index].is_hidden || spec.show_hidden_pages)
+                    }
+                    if shown {
+                        pages[target_index].is_navigation_target = true
+                        if !reachable[target_index] {
+                            reachable[target_index] = true
+                            pending.push(target_index)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn reachable_visual_flags(page: bloodpbi.model.ReportPage) -> Vec<bool> {
+    let by_id = std.BTreeMap.new<str, u64>()
+    for index in 0..page.visuals.len() {
+        let key = bloodpbi.model.to_ascii_lower(page.visuals[index].id)
+        if !by_id.contains(key) { by_id.insert(key, index) }
+    }
+
+    let flags: Vec<bool> = Vec.with_capacity(page.visuals.len())
+    let max_hops = page.visuals.len()
+    for index in 0..page.visuals.len() {
+        let current = page.visuals[index]
+        let can_show = !current.is_hidden || current.is_unhidden_by_bookmark
+        let visited: Vec<u64> = [index]
+        let parent_name = current.parent_group.clone()
+        let hops: u64 = 0
+
+        while can_show && !parent_name.is_empty() && hops < max_hops {
+            let .Some(parent_index) = by_id.get_cloned(bloodpbi.model.to_ascii_lower(parent_name)) else { break }
+            if visited.contains(parent_index) { break }
+            visited.push(parent_index)
+            let parent = page.visuals[parent_index]
+            if parent.is_hidden && !parent.is_unhidden_by_bookmark { can_show = false }
+            parent_name = parent.parent_group.clone()
+            hops += 1
+        }
+        flags.push(can_show)
+    }
+    flags
+}

@@ -35,7 +35,7 @@ bloodpbi diff Before.pbix After.pbip
 ```
 
 - `inspect` prints the semantic model, report pages and visuals, Power Query definitions, and table storage sizes as JSON.
-- `audit` checks 11 model, visual, relationship, row-level security, and storage rules (`--fail-on-error` exits with status `1` when any broken reference or error-level finding is found).
+- `audit` checks 14 model, DAX formula, visual, relationship, row-level security, and storage rules (`--fail-on-error` exits with status `1` when any broken reference or error-level finding is found).
 - `export-table` and `export-tables` write embedded table rows to Parquet or Arrow IPC files, or stream Arrow IPC to standard output when `--out -` is passed.
 - `export-catalog` writes 12 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
 - `expressions` extracts every Power Query M, DAX, and native SQL formula as JSON Lines ready to pipe into `bloodglot batch`.
@@ -163,7 +163,7 @@ just check
 |---|---|
 | [Getting Started](docs/getting-started.md) | Install options, runnable CLI walkthroughs (including Tabular Editor and DAX Studio workflows), flags, exit codes, and supported file types |
 | [DuckDB and Polars](docs/duckdb-and-polars.md) | Exporting Parquet and Arrow IPC streams, `--out -` Python pipes, and SQL/Polars queries for storage bloat, physical VertiPaq encoding, visual lineage, and RLS |
-| [Catalog and Audit Reference](docs/catalog-and-audit-reference.md) | Column schemas for all 12 catalog tables, data type mappings, the 11 audit rules, expression IDs, and diff rules |
+| [Catalog and Audit Reference](docs/catalog-and-audit-reference.md) | Column schemas for all 12 catalog tables, data type mappings, the 14 audit rules, expression IDs, and diff rules |
 | [Benchmarks vs `pbixray`](docs/benchmarks-and-pbixray.md) | Row-by-row parity checks, speed, column projection, memory usage, and feature comparison with `pbixray` |
 | [C Library and WebAssembly](docs/cabi-and-wasm.md) | Embedding `libbloodpbi` (`ctypes`, `ArrowArrayStream`, C11) and `bloodpbi.wasm` (Node.js and browsers) |
 | [Architecture](docs/architecture.md) | Internal package layout, Blood capability boundaries, streaming decoders, and clean-room license notes |

@@ -34,12 +34,15 @@ pub struct Visual {
     pub visual_type: str = ""
     pub title: str = ""
     pub parent_group: str = ""
+    pub image_path: str = ""
+    pub text_preview: str = ""
     pub x: f64 = 0.0
     pub y: f64 = 0.0
     pub width: f64 = 0.0
     pub height: f64 = 0.0
     pub z: f64 = 0.0
     pub is_hidden: bool = false
+    pub is_unhidden_by_bookmark: bool = false
     pub field_refs: Vec<FieldRef> = []
     pub calculations: Vec<VisualCalculation> = []
 }
@@ -49,10 +52,14 @@ pub struct Visual {
 pub struct ReportPage {
     pub id: str
     pub display_name: str = ""
+    pub page_type: str = ""
+    pub background_image: str = ""
+    pub background_color: str = ""
     pub ordinal: u64 = 0
     pub width: f64 = 0.0
     pub height: f64 = 0.0
     pub is_hidden: bool = false
+    pub is_navigation_target: bool = false
     pub visuals: Vec<Visual> = []
     pub field_refs: Vec<FieldRef> = []
 }

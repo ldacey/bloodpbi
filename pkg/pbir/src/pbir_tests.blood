@@ -641,3 +641,268 @@ test "reads NativeVisualCalculation without emitting broken field refs" {
     assert legacy_visual.field_refs == []
     assert legacy_visual.calculations == visual.calculations
 }
+
+test "extracts static resource paths, page roles, backgrounds and textbox previews across formats" {
+    let legacy_image = """
+        {
+          "name": "img1",
+          "singleVisual": {
+            "visualType": "image",
+            "objects": {
+              "general": [{
+                "properties": {
+                  "imageUrl": {
+                    "expr": {
+                      "ResourcePackageItem": {
+                        "PackageName": "RegisteredResources",
+                        "PackageType": 1,
+                        "ItemName": "logo"
+                      }
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        }
+        """
+    let legacy_textbox = """
+        {
+          "name": "txt1",
+          "singleVisual": {
+            "visualType": "textbox",
+            "objects": {
+              "general": [{
+                "properties": {
+                  "paragraphs": [
+                    { "textRuns": [{ "value": "  SALES " }, { "value": "OVERVIEW\\t" }] },
+                    { "textRuns": [{ "value": "Q4 Targets" }] }
+                  ]
+                }
+              }]
+            }
+          }
+        }
+        """
+    let legacy_button = """
+        {
+          "name": "btn1",
+          "singleVisual": {
+            "visualType": "actionButton",
+            "objects": {
+              "icon": [{
+                "properties": {
+                  "image": {
+                    "image": {
+                      "url": {
+                        "expr": {
+                          "Literal": { "Value": "'data:image/svg+xml;base64,PHN2Zy8+'" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }],
+              "text": [{
+                "properties": {
+                  "text": { "expr": { "Literal": { "Value": "'Reset Filters'" } } }
+                }
+              }]
+            }
+          }
+        }
+        """
+    let page_config = """
+        {
+          "type": 1,
+          "visibility": 1,
+          "objects": {
+            "background": [{
+              "properties": {
+                "color": { "solid": { "color": { "expr": { "Literal": { "Value": "'#0F172A'" } } } } },
+                "image": {
+                  "image": {
+                    "url": {
+                      "expr": {
+                        "ResourcePackageItem": {
+                          "PackageName": "RegisteredResources",
+                          "ItemName": "bg.png"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }]
+          }
+        }
+        """
+    let drill_filters = "[{\"howCreated\": 5}]"
+    let layout = "{"
+    layout.push("\"resourcePackages\":[{\"resourcePackage\":{\"name\":\"RegisteredResources\",\"type\":1,")
+    layout.push("\"items\":[{\"name\":\"logo\",\"path\":\"Brand/Logo.png\"}]}}],")
+    layout.push("\"sections\":[{\"name\":\"p1\",\"displayName\":\"Tip\",\"ordinal\":0,\"config\":${quoted(page_config)},\"visualContainers\":[")
+    layout.push("{\"x\":10,\"y\":12,\"width\":80,\"height\":40,\"config\":${quoted(legacy_image)}},")
+    layout.push("{\"x\":100,\"y\":12,\"width\":300,\"height\":40,\"config\":${quoted(legacy_textbox)}},")
+    layout.push("{\"x\":420,\"y\":12,\"width\":90,\"height\":32,\"config\":${quoted(legacy_button)}}]},")
+    layout.push("{\"name\":\"p2\",\"displayName\":\"Detail\",\"ordinal\":1,\"config\":\"{}\",\"filters\":${quoted(drill_filters)},\"visualContainers\":[]}]}")
+
+    let parsed_legacy = parse_layout(layout)?
+    let legacy_page = parsed_legacy.pages[0].clone()
+    assert legacy_page.page_type == "tooltip"
+    assert legacy_page.is_hidden
+    assert legacy_page.background_color == "#0F172A"
+    assert legacy_page.background_image == "StaticResources/RegisteredResources/bg.png"
+    assert legacy_page.visuals[0].image_path == "StaticResources/RegisteredResources/Brand/Logo.png"
+    assert legacy_page.visuals[1].text_preview == "SALES OVERVIEW\nQ4 Targets"
+    assert legacy_page.visuals[2].image_path == ""
+    assert legacy_page.visuals[2].text_preview == "Reset Filters"
+    assert parsed_legacy.pages[1].page_type == "drillthrough"
+
+    let pbir_page_json = """
+        {
+          "name": "p1",
+          "displayName": "Main",
+          "pageBinding": { "name": "Pod1", "type": "Drillthrough", "parameters": [] },
+          "width": 1920,
+          "height": 1080,
+          "objects": {
+            "outspace": [{
+              "properties": {
+                "color": { "solid": { "color": { "expr": { "Literal": { "Value": "'#CECEDB'" } } } } }
+              }
+            }]
+          }
+        }
+        """
+    let pbir_image_json = """
+        {
+          "name": "img1",
+          "position": { "x": 8, "y": 16, "width": 64, "height": 64 },
+          "visual": {
+            "visualType": "image",
+            "objects": {
+              "general": [{
+                "properties": {
+                  "imageUrl": {
+                    "expr": {
+                      "ResourcePackageItem": {
+                        "PackageName": "RegisteredResources",
+                        "ItemName": "Contoso.png"
+                      }
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        }
+        """
+    let pbir_traversal_json = """
+        {
+          "name": "bad",
+          "position": { "x": 0, "y": 0, "width": 10, "height": 10 },
+          "visual": {
+            "visualType": "image",
+            "objects": {
+              "general": [{
+                "properties": {
+                  "imageUrl": {
+                    "expr": {
+                      "ResourcePackageItem": {
+                        "PackageName": "RegisteredResources",
+                        "ItemName": "../../../etc/passwd"
+                      }
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        }
+        """
+    let pbir_report = parse([
+        json_file("r/definition/report.json", "{}"),
+        json_file("r/definition/pages/p1/page.json", pbir_page_json),
+        json_file("r/definition/pages/p1/visuals/img1/visual.json", pbir_image_json),
+        json_file("r/definition/pages/p1/visuals/bad/visual.json", pbir_traversal_json),
+    ])?
+    assert pbir_report.pages[0].page_type == "drillthrough"
+    assert pbir_report.pages[0].background_color == "#CECEDB"
+    assert pbir_report.pages[0].visuals[1].image_path == "StaticResources/RegisteredResources/Contoso.png"
+    assert pbir_report.pages[0].visuals[0].image_path == ""
+}
+
+test "propagates bookmark un-hiding, PageNavigation links and pageNavigator reachability while skipping orphan links" {
+    let bookmark_json = """
+        {
+          "name": "bm1",
+          "options": { "applyOnlyToTargetVisuals": true, "targetVisualNames": ["grp_toggle"] },
+          "explorationState": {
+            "activeSection": "p_bookmarked",
+            "sections": {
+              "p_main": {
+                "visualContainerGroups": {
+                  "grp_toggle": { "isHidden": false },
+                  "grp_untargeted": { "isHidden": false }
+                }
+              }
+            }
+          }
+        }
+        """
+    let nav_button_json = """
+        {
+          "name": "btn_nav",
+          "parentGroupName": "grp_toggle",
+          "visual": {
+            "visualType": "actionButton",
+            "visualContainerObjects": {
+              "visualLink": [{
+                "properties": {
+                  "show": { "expr": { "Literal": { "Value": "true" } } },
+                  "type": { "expr": { "Literal": { "Value": "'PageNavigation'" } } },
+                  "navigationSection": { "expr": { "Literal": { "Value": "'p_linked'" } } }
+                }
+              }]
+            }
+          }
+        }
+        """
+    let orphan_button_json = """
+        {
+          "name": "btn_orphan",
+          "visual": {
+            "visualType": "actionButton",
+            "visualContainerObjects": {
+              "visualLink": [{
+                "properties": {
+                  "type": { "expr": { "Literal": { "Value": "'PageNavigation'" } } },
+                  "navigationSection": { "expr": { "Literal": { "Value": "'p_orphan_target'" } } }
+                }
+              }]
+            }
+          }
+        }
+        """
+    let pbir_report = parse([
+        json_file("r/definition/report.json", "{}"),
+        json_file("r/definition/bookmarks/bm1.bookmark.json", bookmark_json),
+        json_file("r/definition/pages/pages.json", "{\"pageOrder\":[\"p_main\",\"p_bookmarked\",\"p_linked\",\"p_orphan\",\"p_orphan_target\"]}"),
+        json_file("r/definition/pages/p_main/page.json", "{\"name\":\"p_main\"}"),
+        json_file("r/definition/pages/p_main/visuals/grp_toggle/visual.json", "{\"name\":\"grp_toggle\",\"isHidden\":true,\"visualGroup\":{\"displayName\":\"Toggle\"}}"),
+        json_file("r/definition/pages/p_main/visuals/grp_untargeted/visual.json", "{\"name\":\"grp_untargeted\",\"isHidden\":true,\"visualGroup\":{\"displayName\":\"Other\"}}"),
+        json_file("r/definition/pages/p_main/visuals/btn_nav/visual.json", nav_button_json),
+        json_file("r/definition/pages/p_bookmarked/page.json", "{\"name\":\"p_bookmarked\",\"visibility\":\"HiddenInViewMode\"}"),
+        json_file("r/definition/pages/p_linked/page.json", "{\"name\":\"p_linked\",\"visibility\":\"HiddenInViewMode\"}"),
+        json_file("r/definition/pages/p_orphan/page.json", "{\"name\":\"p_orphan\",\"visibility\":\"HiddenInViewMode\"}"),
+        json_file("r/definition/pages/p_orphan/visuals/btn_orphan/visual.json", orphan_button_json),
+        json_file("r/definition/pages/p_orphan_target/page.json", "{\"name\":\"p_orphan_target\",\"visibility\":\"HiddenInViewMode\"}"),
+    ])?
+    assert pbir_report.pages[0].visuals[1].is_unhidden_by_bookmark
+    assert !pbir_report.pages[0].visuals[2].is_unhidden_by_bookmark
+    assert pbir_report.pages[1].is_navigation_target
+    assert pbir_report.pages[2].is_navigation_target
+    assert !pbir_report.pages[3].is_navigation_target
+    assert !pbir_report.pages[4].is_navigation_target
+}

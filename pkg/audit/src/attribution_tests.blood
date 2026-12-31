@@ -1,0 +1,309 @@
+/// Tests for spatial coordinate resolution, byte attribution, broken DAX refs, unused measures and hidden-only columns.
+namespace bloodpbi.audit
+
+test "composes nested group offsets, stops on cycles and attributes exclusive VertiPaq bytes" {
+    let sales_table = bloodpbi.model.Table {
+        name: "Sales"
+        columns: [
+            bloodpbi.model.Column { name: "Amount" },
+            bloodpbi.model.Column { name: "OrderLine", sort_by_column: "OrderLineSort" },
+            bloodpbi.model.Column { name: "OrderLineSort" },
+            bloodpbi.model.Column { name: "RlsRegion" },
+            bloodpbi.model.Column { name: "RowNumber-1", kind: .RowNumber },
+        ]
+        measures: [
+            bloodpbi.model.Measure { name: "Base Sales", expression: "SUM(Sales[Amount])" },
+            bloodpbi.model.Measure { name: "Net Sales", expression: "[Base Sales] * 0.95" },
+        ]
+    }
+    let model = bloodpbi.model.SemanticModel {
+        tables: [sales_table]
+        roles: [
+            bloodpbi.model.Role {
+                name: "Regional"
+                table_permissions: [
+                    bloodpbi.model.TablePermission {
+                        table: "Sales"
+                        filter_expression: "Sales[RlsRegion] = \"West\""
+                    },
+                ]
+            },
+        ]
+    }
+    let storage = bloodpbi.model.StorageSummary {
+        tables: [
+            bloodpbi.model.TableFootprint {
+                table: "Sales"
+                row_count: 200_000
+                columns: [
+                    bloodpbi.model.ColumnFootprint { column: "Amount", data_bytes: 40_000, dictionary_bytes: 10_000 },
+                    bloodpbi.model.ColumnFootprint {
+                        column: "OrderLine"
+                        distinct_count: 150_000
+                        data_bytes: 500_000
+                        dictionary_bytes: 1_500_000
+                    },
+                    bloodpbi.model.ColumnFootprint { column: "OrderLineSort", data_bytes: 100_000 },
+                    bloodpbi.model.ColumnFootprint { column: "RlsRegion", data_bytes: 8_000 },
+                    bloodpbi.model.ColumnFootprint { column: "RowNumber-1", data_bytes: 4_000 },
+                ]
+            },
+        ]
+    }
+    let report = bloodpbi.model.Report {
+        pages: [
+            bloodpbi.model.ReportPage {
+                id: "p1"
+                visuals: [
+                    bloodpbi.model.Visual {
+                        id: "outer_group"
+                        visual_type: "group"
+                        x: 100.0
+                        y: 50.0
+                        is_hidden: true
+                    },
+                    bloodpbi.model.Visual {
+                        id: "inner_group"
+                        visual_type: "group"
+                        parent_group: "outer_group"
+                        x: 25.0
+                        y: 15.0
+                    },
+                    bloodpbi.model.Visual {
+                        id: "kpi_card"
+                        visual_type: "cardVisual"
+                        parent_group: "inner_group"
+                        x: 10.0
+                        y: 5.0
+                        field_refs: [measure_ref("Sales", "Net Sales")]
+                    },
+                    bloodpbi.model.Visual {
+                        id: "detail_table"
+                        visual_type: "tableEx"
+                        x: 300.0
+                        y: 120.0
+                        field_refs: [
+                            measure_ref("Sales", "Base Sales"),
+                            column_ref("Sales", "OrderLine"),
+                            column_ref("Sales", "RlsRegion"),
+                            column_ref("Sales", "RowNumber-1"),
+                        ]
+                    },
+                    bloodpbi.model.Visual { id: "cycle_a", parent_group: "cycle_b", x: 7.0, y: 8.0 },
+                    bloodpbi.model.Visual { id: "cycle_b", parent_group: "cycle_a", x: 3.0, y: 4.0 },
+                ]
+            },
+        ]
+    }
+
+    let attributed = attribute_report(bloodpbi.model.Artifact {
+        kind: .Pbix
+        semantic_model: .Some(model)
+        report: .Some(report)
+        storage: .Some(storage)
+    })
+    assert attributed.pages.len() == 1
+    let page = attributed.pages[0]
+    assert page.footprint_bytes == 50_000 + 2_000_000 + 100_000 + 8_000
+    assert page.exclusive_bytes == 50_000 + 2_000_000 + 100_000
+
+    let card = page.visuals[2]
+    assert card.page_x == 135.0
+    assert card.page_y == 70.0
+    assert card.is_effectively_hidden
+    assert card.footprint_bytes == 50_000
+    assert card.exclusive_bytes == 0
+
+    let detail = page.visuals[3]
+    assert detail.page_x == 300.0
+    assert detail.page_y == 120.0
+    assert !detail.is_effectively_hidden
+    assert detail.footprint_bytes == 50_000 + 2_000_000 + 100_000 + 8_000
+    assert detail.exclusive_bytes == 2_000_000 + 100_000
+
+    assert page.visuals[4].page_x == 10.0
+    assert page.visuals[4].page_y == 12.0
+}
+
+test "broken-dax-ref catches missing tables, columns and measures while allowing virtual columns" {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [
+            bloodpbi.model.Table {
+                name: "Sales"
+                columns: [
+                    bloodpbi.model.Column { name: "Amount" },
+                    bloodpbi.model.Column {
+                        name: "BadCalc"
+                        kind: .Calculated
+                        expression: "Sales[MissingCol] + [Amount]"
+                    },
+                ]
+                measures: [
+                    bloodpbi.model.Measure {
+                        name: "Healthy Virtual"
+                        expression: """
+                            VAR Rows = ADDCOLUMNS(Sales, "Margin", Sales[Amount] * 0.2)
+                            VAR Dates = CALENDAR(DATE(2026, 1, 1), DATE(2026, 1, 31))
+                            VAR Nums = GENERATESERIES(1, 5)
+                            RETURN SUMX(Rows, Rows[Margin] + [Margin]) + COUNTROWS(FILTER(Dates, [Date] > 0)) + SUMX(Nums, [Value])
+                            """
+                    },
+                    bloodpbi.model.Measure {
+                        name: "Broken Measure"
+                        expression: "DIVIDE([Ghost Measure], SUM('Ghost Table'[Val]))"
+                        format_string_expression: "IF([Ghost Format] > 0, \"0.0\", \"0\")"
+                    },
+                ]
+            },
+        ]
+        roles: [
+            bloodpbi.model.Role {
+                name: "West"
+                table_permissions: [
+                    bloodpbi.model.TablePermission {
+                        table: "Sales"
+                        filter_expression: "COUNTROWS(MissingLookup) > 0"
+                    },
+                ]
+            },
+        ]
+    }
+    let source_report = report_with([measure_ref("Sales", "Healthy Virtual")])
+    source_report.pages[0].visuals[0].calculations = [
+        bloodpbi.model.VisualCalculation { name: "Valid Alias", expression: "RUNNINGSUM([Projected Header])" },
+        bloodpbi.model.VisualCalculation { name: "Bad Table", expression: "SUM('Ghost Visual Table'[Val])" },
+    ]
+    let report = run(artifact_with(move model, move source_report))
+    let broken = findings_of(report, .BrokenDaxRef)
+    assert [finding.path.clone() for finding in broken] == [
+        "tables/Sales/columns/BadCalc",
+        "tables/Sales/measures/Broken Measure",
+        "tables/Sales/measures/Broken Measure",
+        "tables/Sales/measures/Broken Measure",
+        "roles/West/tables/Sales",
+        "report/pages/p1/visuals/v1/calculations/Bad Table",
+    ]
+    assert broken[0].message.contains("Sales[MissingCol]")
+    assert broken[1].message.contains("[Ghost Measure]")
+    assert broken[2].message.contains("no table 'Ghost Table'")
+    assert broken[3].message.contains("[Ghost Format]")
+    assert broken[4].message.contains("table 'MissingLookup'")
+    assert broken[5].message.contains("no table 'Ghost Visual Table'")
+}
+
+test "unused-measure and hidden-only-column separate dead measures, hidden drafts and tooltip pages" {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [
+            bloodpbi.model.Table {
+                name: "Sales"
+                columns: [
+                    bloodpbi.model.Column { name: "VisibleAmount" },
+                    bloodpbi.model.Column { name: "TooltipNote" },
+                    bloodpbi.model.Column { name: "BookmarkedCol" },
+                    bloodpbi.model.Column { name: "NavigatedPageCol" },
+                    bloodpbi.model.Column { name: "HiddenPageCol" },
+                    bloodpbi.model.Column { name: "HiddenVisualCol" },
+                    bloodpbi.model.Column { name: "DeadMeasureCol" },
+                ]
+                measures: [
+                    bloodpbi.model.Measure { name: "Live Sales", expression: "SUM(Sales[VisibleAmount])" },
+                    bloodpbi.model.Measure { name: "Draft KPI", expression: "SUM(Sales[HiddenPageCol])" },
+                    bloodpbi.model.Measure { name: "Dead KPI", expression: "SUM(Sales[DeadMeasureCol])" },
+                    bloodpbi.model.Measure { name: "Dead Shared", expression: "[Live Sales] * 2" },
+                ]
+            },
+        ]
+    }
+    let storage = bloodpbi.model.StorageSummary {
+        tables: [
+            bloodpbi.model.TableFootprint {
+                table: "Sales"
+                columns: [
+                    bloodpbi.model.ColumnFootprint { column: "VisibleAmount", data_bytes: 1_000 },
+                    bloodpbi.model.ColumnFootprint { column: "TooltipNote", data_bytes: 2_000 },
+                    bloodpbi.model.ColumnFootprint { column: "BookmarkedCol", data_bytes: 4_000 },
+                    bloodpbi.model.ColumnFootprint { column: "NavigatedPageCol", data_bytes: 5_000 },
+                    bloodpbi.model.ColumnFootprint { column: "HiddenPageCol", data_bytes: 30_000 },
+                    bloodpbi.model.ColumnFootprint { column: "HiddenVisualCol", data_bytes: 10_000 },
+                    bloodpbi.model.ColumnFootprint { column: "DeadMeasureCol", data_bytes: 50_000 },
+                ]
+            },
+        ]
+    }
+    let report = bloodpbi.model.Report {
+        pages: [
+            bloodpbi.model.ReportPage {
+                id: "p_main"
+                visuals: [
+                    bloodpbi.model.Visual {
+                        id: "v_live"
+                        field_refs: [measure_ref("OtherTable", "Live Sales")]
+                    },
+                    bloodpbi.model.Visual {
+                        id: "v_hidden"
+                        is_hidden: true
+                        field_refs: [column_ref("Sales", "HiddenVisualCol")]
+                    },
+                    bloodpbi.model.Visual {
+                        id: "v_bookmark_toggle"
+                        is_hidden: true
+                        is_unhidden_by_bookmark: true
+                        field_refs: [column_ref("Sales", "BookmarkedCol")]
+                    },
+                ]
+            },
+            bloodpbi.model.ReportPage {
+                id: "p_nav"
+                is_hidden: true
+                is_navigation_target: true
+                visuals: [
+                    bloodpbi.model.Visual {
+                        id: "v_nav"
+                        field_refs: [column_ref("Sales", "NavigatedPageCol")]
+                    },
+                ]
+            },
+            bloodpbi.model.ReportPage {
+                id: "p_tip"
+                page_type: "tooltip"
+                is_hidden: true
+                visuals: [
+                    bloodpbi.model.Visual {
+                        id: "v_tip"
+                        field_refs: [column_ref("Sales", "TooltipNote")]
+                    },
+                ]
+            },
+            bloodpbi.model.ReportPage {
+                id: "p_draft"
+                is_hidden: true
+                visuals: [
+                    bloodpbi.model.Visual {
+                        id: "v_draft"
+                        field_refs: [measure_ref("Sales", "Draft KPI")]
+                    },
+                ]
+            },
+        ]
+    }
+
+    let audited = run(bloodpbi.model.Artifact {
+        kind: .Pbix
+        semantic_model: .Some(model)
+        report: .Some(report)
+        storage: .Some(storage)
+    })
+    assert audited.unused_measure_count == 2
+    let unused_measures = findings_of(audited, .UnusedMeasure)
+    assert [finding.object_name.clone() for finding in unused_measures] == ["Sales[Dead KPI]", "Sales[Dead Shared]"]
+    assert [finding.wasted_bytes for finding in unused_measures] == [50_000, 0]
+
+    let hidden_only = findings_of(audited, .HiddenOnlyColumn)
+    assert [finding.object_name.clone() for finding in hidden_only] == [
+        "Sales[HiddenPageCol]",
+        "Sales[HiddenVisualCol]",
+    ]
+    assert [finding.wasted_bytes for finding in hidden_only] == [30_000, 10_000]
+    assert hidden_only[0].severity == .Warning
+    assert audited.reclaimable_bytes == 0
+}

@@ -25,6 +25,7 @@ priv enum DaxTokenKind {
     Word
     QuotedName
     BracketName
+    StringLiteral
     Open
     Close
     Comma
@@ -45,10 +46,10 @@ priv struct DelimitedText {
     end: u64
 }
 
-/// Words that may stand before a bracket without being the table that owns it.
-priv const DAX_KEYWORDS: [str; 18] = [
-    "AND", "ASC", "AT", "BLANK", "BY", "COLUMN", "DEFINE", "DESC", "EVALUATE", "FALSE", "IN", "MEASURE", "NOT", "OR",
-    "ORDER", "RETURN", "TRUE", "VAR",
+/// Words that may stand before a bracket or inside a table function call without naming a table.
+priv const DAX_KEYWORDS: [str; 23] = [
+    "AND", "ASC", "AT", "BLANK", "BOTH", "BY", "COLUMN", "DEFINE", "DENSE", "DESC", "EVALUATE", "FALSE", "IN",
+    "MEASURE", "NONE", "NOT", "ONEWAY", "OR", "ORDER", "RETURN", "SKIP", "TRUE", "VAR",
 ]
 
 /// Functions that accept a table name as an argument.
@@ -80,7 +81,9 @@ pub fn scan_dax(expression: str) -> Vec<DaxRef> {
                 if next is .Open {
                     calls.push(word)
                     index += 1
-                } else if next is .BracketName && !DAX_KEYWORDS.any({ keyword => keyword == word }) {
+                } else if next is .BracketName
+                    && !DAX_KEYWORDS.any({ keyword => keyword == word })
+                    && !variables.contains(word) {
                     references.push(qualified_field(token, tokens[index], calls))
                     index += 1
                 } else if is_table_argument(tokens, index - 1, calls) && !variables.contains(word) {
@@ -108,10 +111,35 @@ pub fn scan_dax(expression: str) -> Vec<DaxRef> {
             }
             .Open => calls.push(""),
             .Close => calls.truncate(calls.len().saturating_sub(1)),
-            .Comma | .Dot | .Other => {}
+            .StringLiteral | .Comma | .Dot | .Other => {}
         }
     }
     references
+}
+
+/// Virtual column names introduced inside a DAX expression by string literals or series generators,
+/// or None when dynamic detail-row or DMV calls make unqualified field names open-ended.
+priv fn dax_virtual_fields(expression: str) -> Option<NameIndex> {
+    let tokens = tokenize_dax(expression)
+    let names: Vec<str> = []
+    for index in 0..tokens.len() {
+        let token = tokens[index]
+        match token.kind {
+            .StringLiteral => {
+                if !token.text.is_empty() { names.push(token.text.clone()) }
+            }
+            .Word => {
+                if token_kind_at(tokens, index + 1) is .Open {
+                    let upper = std.text.ascii_upper_str(token.text)
+                    if upper.starts_with("INFO.") || upper == "DETAILROWS" { return .None }
+                    if upper == "CALENDAR" || upper == "CALENDARAUTO" { names.push("Date") }
+                    if upper == "GENERATESERIES" { names.push("Value") }
+                }
+            }
+            _ => {}
+        }
+    }
+    .Some(NameIndex.from_names(names))
 }
 
 priv fn qualified_field(table: DaxToken, field: DaxToken, calls: Vec<str>) -> DaxRef {
@@ -187,10 +215,9 @@ priv fn tokenize_dax(expression: str) -> Vec<DaxToken> {
             } else if byte == '\'' {
                 .QuotedName
             } else {
-                .Other
+                .StringLiteral
             }
-            let text = if byte == '"' { "" } else { delimited.text.clone() }
-            tokens.push(DaxToken { kind, text, at })
+            tokens.push(DaxToken { kind, text: delimited.text.clone(), at })
             at = delimited.end
         } else if is_dax_word_byte(byte) {
             let end = at + 1

@@ -18,7 +18,7 @@ In Blood, `caps` in `package.blood` lists the host operating-system permissions 
 | `pkg/xpress9` | ESE XPress9 single-threaded and multithreaded block decoder and stream cursor | `caps: []` |
 | `pkg/abf` | Analysis Services ABF virtual directory catalog, forward cursor, and `[MS-XCA]` LZ77 decoder | `caps: []` |
 | `pkg/vertipaq` | In-memory SQLite 3 B-tree `metadata.sqlitedb` reader, `.idfmeta` and inline `.idfx` physical encoding and segment footprint mapper, and chunked VertiPaq `.idf` / `.idfx` / Huffman row decoder | `caps: []` |
-| `pkg/audit` | DAX lexical scanner, 11 model and report health rules, and M/DAX/SQL expression extractor | `caps: []` |
+| `pkg/audit` | DAX lexical scanner, 14 model and report health rules, spatial visual attribution, and M/DAX/SQL expression extractor | `caps: []` |
 | `pkg/export` | RFC 8259 JSON/JSONL, 12-table catalog writers, offline `.vpax` exporter, streaming Parquet V2 and Arrow IPC table writers, and semantic model differ | `caps: []` |
 | `pkg/frontend` | ZIP and ZIP64 central-directory reader, format auto-detection, `.vpax` decoder, and `.pbip` / `SaveToFolder` project loader | `caps: []` |
 | `pkg/cabi` | C11 shared library (`libbloodpbi.so` and `bloodpbi.h`) and `bloodpbi.wasm` exports (`ffi: bloodpbi_*`) | `caps: []` |

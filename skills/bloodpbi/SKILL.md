@@ -18,7 +18,7 @@ Check `command -v bloodpbi` first (or `./build/bloodpbi` inside a `bloodpbi` che
 
 | Task | Fastest Path | Avoid |
 |---|---|---|
-| Triage one report for broken visuals, bad relationships, empty RLS, unused columns, and wasted bytes | `bloodpbi audit <path>` (`--jsonl` for streaming, `--fail-on-error` in CI) | Reading full `inspect` JSON into context when you only need health counts and findings |
+| Triage one report for broken visuals, broken DAX refs, bad relationships, empty RLS, unused columns or measures, hidden-only columns, and wasted bytes | `bloodpbi audit <path>` (`--jsonl` for streaming, `--fail-on-error` in CI) | Reading full `inspect` JSON into context when you only need health counts and findings |
 | Query tables, columns, measures, visuals, lineage, RLS, or storage across one or many reports | `bloodpbi export-catalog --out-dir <dir>/<slug> --format parquet <path>` once per artifact, then query `<dir>/*/*.parquet` in DuckDB or `polars.scan_parquet` | Loading multi-megabyte `inspect` JSON into the prompt or re-decoding the `.pbix` for each question |
 | Read stored rows of **one** table | `bloodpbi export-table --table <t> --column <c1> --column <c2> --out <out.parquet> <path>` (or `--out -` for an Arrow IPC pipe) | Decoding all columns when a query only needs two or three (`--column` skips untouched `.dictionary` and `.idf` segments before decode) |
 | Read stored rows of **two or more** tables from one `.pbix` or `.abf` | `bloodpbi export-tables --out-dir <dir> --format parquet <path>` (pass repeatable `--table <t>` for a subset) | Looping `bloodpbi export-table` per table, which re-opens ZIP/ABF/XPress9 and re-parses `metadata.sqlitedb` every time |
@@ -62,7 +62,7 @@ WHERE findings.object_type = 'column'
 ORDER BY findings.wasted_bytes DESC;
 ```
 
-3. **Visual-to-model field lineage**: Join `field_refs` to `visuals` on `(artifact_name, page_id, visual_id)` and to `measures` (when `field_refs.kind = 'measure'` and `measure_name = field_name`) or `columns` (when `field_refs.kind = 'column'` and `column_name = field_name`). Report-level filters have `page_id = ''` and `visual_id = ''`, while page-level filters have `visual_id = ''`.
+3. **Visual-to-model field lineage and layout attribution**: Join `field_refs` to `visuals` on `(artifact_name, page_id, visual_id)` and to `measures` (when `field_refs.kind = 'measure'` and `measure_name = field_name`) or `columns` (when `field_refs.kind = 'column'` and `column_name = field_name`). `visuals.parquet` also carries resolved `page_x`, `page_y`, `page_type` (`tooltip`, `drillthrough`, or `''`), `is_effectively_hidden`, `footprint_bytes`, and `exclusive_bytes` per visual. Report-level filters have `page_id = ''` and `visual_id = ''`, while page-level filters have `visual_id = ''`.
 4. **Empty RLS roles**: A role with zero table permissions still emits one row in `roles.parquet` with `table_name = ''` and `filter_expression = ''`.
 
 ## 3. Stored VertiPaq Row Extraction in Order

@@ -45,18 +45,22 @@ pub fn parse_pbir(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.Report 
     let report = bloodpbi.model.Report {}
     read_identity(files, parts, root, mut report)?
     let list = new_ref_list()
-    read_report_part(files[parts[report_part].index].bytes, path, mut report, mut list)?
+    let resources = new_resource_map()
+    let nav_builder = new_navigation_builder()
+    read_report_part(files[parts[report_part].index].bytes, path, mut report, mut list, mut resources)?
     if find_exact(parts, "${root}definition/reportExtensions.json") is .Some(index) {
         read_report_extensions(files[parts[index].index].bytes, parts[index].path, mut report)?
     }
-    report.pages = read_pages(files, parts, root)?
+    let pages = read_pages(files, parts, root, resources, mut nav_builder)?
     let bookmarks_root = bloodpbi.model.to_ascii_lower("${root}definition/bookmarks/")
     for part in parts {
         let key = bloodpbi.model.to_ascii_lower(part.path)
         if key.starts_with(bookmarks_root) && key.ends_with(".bookmark.json") {
-            read_bookmark(files[part.index].bytes, part.path, mut list)?
+            read_bookmark(files[part.index].bytes, part.path, mut list, mut nav_builder)?
         }
     }
+    apply_report_navigation(mut pages, nav_builder)
+    report.pages = pages
     report.field_refs = finish_refs(list, "$path#")?
     report
 }
@@ -117,12 +121,14 @@ priv fn read_report_part(
     file_path: str,
     mut report: bloodpbi.model.Report,
     mut list: RefList,
+    mut resources: ResourceMap,
 ) fails { Error } {
     let path = "$file_path#"
     let document = std.json.Doc.new()
     load_encoded_document(bytes, path, mut document)?
     let root = document.root()
     require_object(root, path)?
+    resources = read_resource_map(root)
     report.custom_visuals = read_custom_visuals(root, path)?
     add_filter_config(mut list, root, path, .ReportFilter)?
     let names = new_query_names()
@@ -149,11 +155,17 @@ priv fn read_report_extensions(bytes: [u8], file_path: str, mut report: bloodpbi
     read_extension_entities(root, mut report.extension_measures)
 }
 
-priv fn read_bookmark(bytes: [u8], file_path: str, mut list: RefList) fails { Error } {
+priv fn read_bookmark(
+    bytes: [u8],
+    file_path: str,
+    mut list: RefList,
+    mut nav_builder: NavigationBuilder,
+) fails { Error } {
     let document = std.json.Doc.new()
     load_encoded_document(bytes, "$file_path#", mut document)?
     let names = new_query_names()
     add_node(mut list, .Some(document.root()), mut names, .Bookmark, "")
+    record_bookmark_navigation(document.root(), mut nav_builder)
 }
 
 /// Reads every page with its visuals, in the order pages.json lists them. Pages it does not list
@@ -162,6 +174,8 @@ priv fn read_pages(
     files: [bloodpbi.model.VirtualFile],
     parts: [PartEntry],
     root: str,
+    resources: ResourceMap,
+    mut nav_builder: NavigationBuilder,
 ) -> Vec<bloodpbi.model.ReportPage> fails { Error } {
     let pages_root = "${root}definition/pages/"
     let ranks = std.BTreeMap.new<str, u64>()
@@ -175,7 +189,7 @@ priv fn read_pages(
         let segments = page_segments(part.path, pages_root)
         if segments.len() == 2 && is_file_named(segments[1], "page.json") {
             folders.insert(segments[0].clone(), pages.len())
-            let page = read_page(files[part.index].bytes, part.path, segments[0])?
+            let page = read_page(files[part.index].bytes, part.path, segments[0], resources)?
             page.ordinal = ranks.get_cloned(page.id) ?? ranks.get_cloned(segments[0]) ?? UNLISTED_RANK
             pages.push(FolderPage { folder: segments[0].clone(), page })
         }
@@ -186,7 +200,8 @@ priv fn read_pages(
             let .Some(index) = folders.get_cloned(segments[0]) else {
                 fail Error { kind: .MissingPart, path: "$pages_root${segments[0]}/page.json" }
             }
-            let visual = read_visual(files[part.index].bytes, part.path, segments[2])?
+            let page_id = pages[index].page.id.clone()
+            let visual = read_visual(files[part.index].bytes, part.path, segments[2], page_id, resources, mut nav_builder)?
             pages[index].page.visuals.push(visual)
         }
     }
@@ -227,7 +242,12 @@ priv fn read_page_order(bytes: [u8], file_path: str, mut ranks: std.BTreeMap<str
     }
 }
 
-priv fn read_page(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.ReportPage fails { Error } {
+priv fn read_page(
+    bytes: [u8],
+    file_path: str,
+    folder: str,
+    resources: ResourceMap,
+) -> bloodpbi.model.ReportPage fails { Error } {
     let path = "$file_path#"
     let document = std.json.Doc.new()
     load_encoded_document(bytes, path, mut document)?
@@ -236,12 +256,21 @@ priv fn read_page(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.Re
 
     let list = new_ref_list()
     add_filter_config(mut list, root, path, .PageFilter)?
+    let page_filters: Option<std.json.DocNode> = if property(root, "filterConfig") is .Some(config) {
+        property(config, "filters")
+    } else {
+        .None
+    }
     let names = new_query_names()
+    let page_objects = property(root, "objects")
     add_node(mut list, property(root, "pageBinding"), mut names, .PageFilter, "")
-    add_node(mut list, property(root, "objects"), mut names, .Formatting, "")
+    add_node(mut list, page_objects, mut names, .Formatting, "")
     bloodpbi.model.ReportPage {
         id: text_or(root, "name", folder, path)?
         display_name: text_or(root, "displayName", "", path)?
+        page_type: read_page_type(root, page_filters)
+        background_image: read_page_background_image(page_objects, resources)
+        background_color: read_page_background_color(page_objects)
         width: f64_or(root, "width", 0.0, path)?
         height: f64_or(root, "height", 0.0, path)?
         is_hidden: is_hidden_page(root)
@@ -249,7 +278,14 @@ priv fn read_page(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.Re
     }
 }
 
-priv fn read_visual(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.Visual fails { Error } {
+priv fn read_visual(
+    bytes: [u8],
+    file_path: str,
+    folder: str,
+    page_id: str,
+    resources: ResourceMap,
+    mut nav_builder: NavigationBuilder,
+) -> bloodpbi.model.Visual fails { Error } {
     let path = "$file_path#"
     let document = std.json.Doc.new()
     load_encoded_document(bytes, path, mut document)?
@@ -271,8 +307,20 @@ priv fn read_visual(bytes: [u8], file_path: str, folder: str) -> bloodpbi.model.
 
     let list = new_ref_list()
     if property(root, "visual") is .Some(node) {
+        let visual_objects = property(node, "objects")
+        let container_objects = property(node, "visualContainerObjects")
         visual.visual_type = text_or(node, "visualType", "", join_path(path, "visual"))?
-        visual.title = read_title(property(node, "visualContainerObjects"))
+        visual.title = read_title(container_objects)
+        visual.image_path = read_visual_image(visual_objects, container_objects, resources)
+        visual.text_preview = read_text_preview(visual_objects)
+        record_visual_navigation(
+            page_id,
+            visual.id,
+            visual.visual_type,
+            visual_objects,
+            container_objects,
+            mut nav_builder,
+        )
         add_visual_fields(node, mut list)
     }
     add_filter_config(mut list, root, path, .VisualFilter)?

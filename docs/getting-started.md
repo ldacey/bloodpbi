@@ -49,7 +49,7 @@ On `live_connection_pbiservice.pbix`, `semantic_model` and `storage` are `null`,
 
 ### `audit`
 
-`audit` runs eleven model, visual, relationship, row-level security, and column storage checks. The default output is one JSON object containing `artifact_name`, `counts`, `total_bytes`, `reclaimable_bytes`, and `findings`.
+`audit` runs fourteen model, DAX formula, visual, relationship, row-level security, and column storage checks. The default output is one JSON object containing `artifact_name`, `counts`, `total_bytes`, `reclaimable_bytes`, and `findings`.
 
 ```bash
 bloodpbi audit fixtures/mit-samples/Sales_and_Returns_201912.pbix

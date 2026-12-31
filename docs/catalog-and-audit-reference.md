@@ -180,8 +180,18 @@ Row grain: one row per visual in `report.pages[].visuals` (`0` rows when no repo
 | 11 | `width` | `Float64` | Visual width |
 | 12 | `height` | `Float64` | Visual height |
 | 13 | `z` | `Float64` | Visual layer order coordinate |
-| 14 | `is_hidden` | `Boolean` | Whether the visual is hidden |
+| 14 | `is_hidden` | `Boolean` | Whether the visual itself is marked hidden |
 | 15 | `field_ref_count` | `Int64` | Number of field references attached to this visual |
+| 16 | `page_type` | `Utf8` | Page role (`"tooltip"`, `"drillthrough"`, or `""` for standard pages) |
+| 17 | `page_width` | `Float64` | Owning page canvas width (`0.0` if unset) |
+| 18 | `page_height` | `Float64` | Owning page canvas height (`0.0` if unset) |
+| 19 | `page_x` | `Float64` | Composed horizontal page coordinate after walking `parent_group` ancestors |
+| 20 | `page_y` | `Float64` | Composed vertical page coordinate after walking `parent_group` ancestors |
+| 21 | `is_effectively_hidden` | `Boolean` | `true` when `is_hidden` is set on the visual or any ancestor `parent_group` |
+| 22 | `image_path` | `Utf8` | Archive- or project-relative static resource image path (`""` if none or inline data URI) |
+| 23 | `text_preview` | `Utf8` | Plain-text preview extracted from textbox paragraphs or button labels (`""` if unset) |
+| 24 | `footprint_bytes` | `Int64` | Stored VertiPaq column bytes transitively reached by this visual (`0` without storage) |
+| 25 | `exclusive_bytes` | `Int64` | Stored VertiPaq column bytes reached solely by this visual and pinned by no other visual, filter, or model root (`0` without storage) |
 
 ### 9. `field_refs`
 
@@ -300,7 +310,7 @@ Unlike the non-null catalog tables, VertiPaq table-row exports (`bloodpbi export
 
 ## Audit Rules
 
-`bloodpbi audit` runs eleven rules against the decoded artifact. Rules that depend on an absent section (for example visual reference checks when no report is present, or dictionary checks when no VertiPaq storage is present) are skipped.
+`bloodpbi audit` runs fourteen rules against the decoded artifact. Rules that depend on an absent section (for example visual reference, unused-measure, and hidden-only-column checks when no report is present, or dictionary checks when no VertiPaq storage is present) are skipped.
 
 ### Rules
 
@@ -308,28 +318,31 @@ Unlike the non-null catalog tables, VertiPaq table-row exports (`bloodpbi export
 |---:|---|---|---|---|---|
 | 1 | `broken-visual-ref` | `error` | `reference` | A report, page, or visual field reference targets a missing table, missing column, missing measure, missing hierarchy level, or column/measure kind mismatch (deduplicated per `(path, kind, field_label)`) | `0` |
 | 2 | `relocated-measure-ref` | `warning` | `reference` | A report, page, or visual `measure` (or `unknown`) field reference targets a measure name that does not exist on the referenced table but does exist on another table in the model | `0` |
-| 3 | `broken-relationship-ref` | `error` | `reference` | Either the `from` or `to` endpoint of a relationship references a table or column that does not exist in the semantic model | `0` |
-| 4 | `bidirectional-relationship` | `warning` | `relationship` | A relationship has `cross_filter == bothDirections` | `0` |
-| 5 | `many-to-many-relationship` | `warning` | `relationship` | A relationship has both `from_cardinality == many` and `to_cardinality == many` | `0` |
-| 6 | `inactive-relationship` | `info` | `relationship` | A relationship has `is_active == false` | `0` |
-| 7 | `rls-empty-role` | `warning` | `security` | A security role has zero table permissions or every table permission filter expression is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case), and no table or column permission sets `metadataPermission` to `none` | `0` |
-| 8 | `rls-unfiltered-table` | `warning` | `security` | A role names a table permission whose `filter_expression` is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) and whose `metadata_permission` is not `none` | `0` |
-| 9 | `unused-column` | `warning` (`info` without a report) | `storage` | A column is unreachable from report field references, measures, calculation items, calculation group selection expressions, table `refreshPolicy` expressions, calculated table expressions, DAX user-defined functions, hierarchies, date table key columns (`data_category == "Time"` and `is_key == true`), relationships, RLS filters, and transitive dependencies of used columns (calculated expressions, `sort_by_column`, and Field Parameter `group_by_columns`). Excludes `rowNumber` columns, auto-date tables, and calculation group tables. Downgraded to `info` when no report is audited alongside the model | Stored column `total_bytes` (`data_bytes + dictionary_bytes + hierarchy_bytes`, or `0` without storage) |
-| 10 | `high-cardinality-column` | `warning` | `storage` | A stored column meets BOTH `distinct_count >= 100,000` AND `dictionary_bytes >= 1,048,576` (`1 MiB`). Excludes auto-date tables and columns whose name starts with `RowNumber-` (ASCII case-insensitive). Both thresholds are configurable via `bloodpbi.audit.Options` | Column `dictionary_bytes` |
-| 11 | `auto-date-table-bloat` | `warning` | `storage` | Any table in the semantic model or VertiPaq storage whose name starts with `LocalDateTable_` or `DateTableTemplate_` (ASCII case-insensitive) | Whole table `total_bytes` from VertiPaq storage (`0` without storage) |
+| 3 | `broken-dax-ref` | `error` | `reference` | A DAX formula in a measure, report extension measure, calculated column, calculated partition, calculation item, calculation group selection expression, RLS table filter, or visual calculation references a missing table, missing column, or missing measure (visual calculations check table and table-qualified field references against the semantic model, while their unqualified bracket identifiers bind visual-matrix columns) | `0` |
+| 4 | `broken-relationship-ref` | `error` | `reference` | Either the `from` or `to` endpoint of a relationship references a table or column that does not exist in the semantic model | `0` |
+| 5 | `bidirectional-relationship` | `warning` | `relationship` | A relationship has `cross_filter == bothDirections` | `0` |
+| 6 | `many-to-many-relationship` | `warning` | `relationship` | A relationship has both `from_cardinality == many` and `to_cardinality == many` | `0` |
+| 7 | `inactive-relationship` | `info` | `relationship` | A relationship has `is_active == false` | `0` |
+| 8 | `rls-empty-role` | `warning` | `security` | A security role has zero table permissions or every table permission filter expression is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case), and no table or column permission sets `metadataPermission` to `none` | `0` |
+| 9 | `rls-unfiltered-table` | `warning` | `security` | A role names a table permission whose `filter_expression` is blank, `TRUE`, or `TRUE()` (ignoring spaces and ASCII case) and whose `metadata_permission` is not `none` | `0` |
+| 10 | `unused-column` | `warning` (`info` without a report) | `storage` | A column is unreachable from report field references, measures, calculation items, calculation group selection expressions, table `refreshPolicy` expressions, calculated table expressions, DAX user-defined functions, hierarchies, date table key columns (`data_category == "Time"` and `is_key == true`), relationships, RLS filters, and transitive dependencies of used columns (calculated expressions, `sort_by_column`, and Field Parameter `group_by_columns`). Excludes `rowNumber` columns, auto-date tables, and calculation group tables. Downgraded to `info` when no report is audited alongside the model | Stored column `total_bytes` (`data_bytes + dictionary_bytes + hierarchy_bytes`, or `0` without storage) |
+| 11 | `unused-measure` | `warning` | `storage` | When a report is present, a model or report-extension measure (excluding auto-date tables) is unreachable from report, page, and visual field references, visual calculations, calculation items, calculation group selection expressions, calculated columns, calculated partitions, refresh policy expressions, RLS filters, and DAX user-defined functions | Stored bytes of prunable columns transitively read by this measure and unreachable from all live report and model roots (`0` without storage) |
+| 12 | `hidden-only-column` | `warning` | `storage` | When a report is present, a used prunable column is unreachable from report-level filters, non-visual model roots, visible pages, `tooltip` or `drillthrough` pages, pages reachable via `PageNavigation` links, `pageNavigator` visuals, or bookmark `activeSection` targets, and visuals that are visible by default or un-hidden by any bookmark | Stored column `total_bytes` (`0` without storage) |
+| 13 | `high-cardinality-column` | `warning` | `storage` | A stored column meets BOTH `distinct_count >= 100,000` AND `dictionary_bytes >= 1,048,576` (`1 MiB`). Excludes auto-date tables and columns whose name starts with `RowNumber-` (ASCII case-insensitive). Both thresholds are configurable via `bloodpbi.audit.Options` | Column `dictionary_bytes` |
+| 14 | `auto-date-table-bloat` | `warning` | `storage` | Any table in the semantic model or VertiPaq storage whose name starts with `LocalDateTable_` or `DateTableTemplate_` (ASCII case-insensitive) | Whole table `total_bytes` from VertiPaq storage (`0` without storage) |
 
 ### Ordering and `reclaimable_bytes`
 
-- Findings appear in `Rule.ALL` declaration order (1 through 11). Within each storage rule (`unused-column`, `high-cardinality-column`, `auto-date-table-bloat`), findings sort by `wasted_bytes` descending, preserving model order on ties.
+- Findings appear in `Rule.ALL` declaration order (1 through 14). Within each storage rule (`unused-column`, `unused-measure`, `hidden-only-column`, `high-cardinality-column`, `auto-date-table-bloat`), findings sort by `wasted_bytes` descending, preserving model order on ties.
 - `reclaimable_bytes` equals the saturating sum of `wasted_bytes` across `unused-column` and `auto-date-table-bloat` findings only. Because `unused-column` excludes auto-date tables, these two sets never overlap.
-- `high-cardinality-column` reports `dictionary_bytes` in `wasted_bytes` to rank dictionary bloat, but does not add to `reclaimable_bytes` because high-cardinality columns may still be actively required by queries or already counted under `unused-column`.
+- `unused-measure`, `hidden-only-column`, and `high-cardinality-column` report `wasted_bytes` to rank indirect or conditional storage bloat without adding to `reclaimable_bytes`, avoiding double counting when multiple unused measures share a column or when bookmarks toggle hidden visuals.
 
 ### JSON Output
 
 Default `audit` JSON contains:
 
 - `artifact_name`: artifact basename
-- `counts`: object with keys `tables`, `columns`, `measures`, `relationships`, `roles`, `pages`, `visuals`, `field_refs`, `unused_columns`, `errors`, `warnings`, `infos`
+- `counts`: object with keys `tables`, `columns`, `measures`, `relationships`, `roles`, `pages`, `visuals`, `field_refs`, `unused_columns`, `unused_measures`, `errors`, `warnings`, `infos`
 - `total_bytes`: total VertiPaq bytes across all tables (`0` without storage)
 - `reclaimable_bytes`: non-overlapping reclaimable byte total
 - `findings`: array of objects with keys `rule_id`, `severity`, `category`, `object_type`, `object_name`, `path`, `wasted_bytes`, `message`

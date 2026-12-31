@@ -58,7 +58,8 @@ priv fn audit_field_refs(
     extension_measures: [bloodpbi.model.ReportMeasure],
     located_refs: Vec<LocatedFieldRef>,
 ) -> Vec<Finding> {
-    let findings: Vec<Finding> = []
+    let broken: Vec<Finding> = []
+    let relocated: Vec<Finding> = []
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for located in located_refs {
         let reference = located.reference
@@ -69,7 +70,7 @@ priv fn audit_field_refs(
 
         let place = field_ref_place(located)
         if find_relocated_measure(model, index, extension_measures, reference) is .Some(home) {
-            findings.push(new_finding(
+            relocated.push(new_finding(
                 .RelocatedMeasureRef,
                 reference.kind.as_str(),
                 label,
@@ -79,7 +80,7 @@ priv fn audit_field_refs(
             ))
         } else {
             let problem = describe_missing_field(index, extension_measures, reference)
-            findings.push(new_finding(
+            broken.push(new_finding(
                 .BrokenVisualRef,
                 reference.kind.as_str(),
                 label,
@@ -89,7 +90,268 @@ priv fn audit_field_refs(
             ))
         }
     }
+    broken.append_move(move relocated)
+    broken
+}
+
+/// Identifies the model or report object whose DAX formula is being checked.
+priv struct FormulaOwner {
+    object_type: str
+    place: str
+    name: str
+    path: str
+}
+
+/// Reports broken table, column and measure references inside DAX formulas across the model and report.
+priv fn audit_dax_refs(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    report: Option<bloodpbi.model.Report>,
+) -> Vec<Finding> {
+    let extension_measures: Vec<bloodpbi.model.ReportMeasure> = if report is .Some(source_report) {
+        source_report.extension_measures.clone()
+    } else {
+        []
+    }
+    let extension_names = NameIndex.from_names([item.measure.name.clone() for item in extension_measures])
+    let modeled_measures: std.BTreeSet<str> = std.BTreeSet.new()
+    let findings: Vec<Finding> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+
+    for table in model.tables {
+        for measure in table.measures {
+            let _ = modeled_measures.insert(measure_identity(table.name, measure.name))
+        }
+        for column in table.columns {
+            if column.kind is .Calculated {
+                let label = field_label(table.name, column.name)
+                let owner = FormulaOwner {
+                    object_type: "column"
+                    place: "Calculated column $label"
+                    name: label
+                    path: "tables/${table.name}/columns/${column.name}"
+                }
+                check_dax_formula(index, extension_names, owner, column.expression, true, mut seen, mut findings)
+            }
+        }
+        for measure in table.measures {
+            let label = field_label(table.name, measure.name)
+            let owner = FormulaOwner {
+                object_type: "measure"
+                place: "Measure $label"
+                name: label
+                path: "tables/${table.name}/measures/${measure.name}"
+            }
+            check_dax_formula(index, extension_names, owner, measure.expression, true, mut seen, mut findings)
+            check_dax_formula(
+                index,
+                extension_names,
+                owner,
+                measure.format_string_expression,
+                true,
+                mut seen,
+                mut findings,
+            )
+        }
+        for item in table.calculation_items {
+            let label = field_label(table.name, item.name)
+            let owner = FormulaOwner {
+                object_type: "calculationItem"
+                place: "Calculation item $label"
+                name: label
+                path: "tables/${table.name}/calculationItems/${item.name}"
+            }
+            check_dax_formula(index, extension_names, owner, item.expression, true, mut seen, mut findings)
+            check_dax_formula(
+                index,
+                extension_names,
+                owner,
+                item.format_string_expression,
+                true,
+                mut seen,
+                mut findings,
+            )
+        }
+        if table.calculation_group is .Some(group) {
+            let entries = [
+                (
+                    "tables/${table.name}/calculationGroup/multipleOrEmptySelectionExpression",
+                    group.multiple_or_empty_selection_expression.clone(),
+                ),
+                (
+                    "tables/${table.name}/calculationGroup/multipleOrEmptySelectionFormatStringExpression",
+                    group.multiple_or_empty_selection_format_string_expression.clone(),
+                ),
+                (
+                    "tables/${table.name}/calculationGroup/noSelectionExpression",
+                    group.no_selection_expression.clone(),
+                ),
+                (
+                    "tables/${table.name}/calculationGroup/noSelectionFormatStringExpression",
+                    group.no_selection_format_string_expression.clone(),
+                ),
+            ]
+            for entry in entries {
+                let owner = FormulaOwner {
+                    object_type: "calculationGroup"
+                    place: "Calculation group '${table.name}'"
+                    name: table.name.clone()
+                    path: entry.0.clone()
+                }
+                check_dax_formula(index, extension_names, owner, entry.1, true, mut seen, mut findings)
+            }
+        }
+        for partition in table.partitions {
+            if partition.kind is .Calculated {
+                let label = "${table.name}/${partition.name}"
+                let owner = FormulaOwner {
+                    object_type: "partition"
+                    place: "Calculated partition '$label'"
+                    name: label
+                    path: "tables/${table.name}/partitions/${partition.name}"
+                }
+                check_dax_formula(index, extension_names, owner, partition.expression, true, mut seen, mut findings)
+            }
+        }
+    }
+
+    for role in model.roles {
+        for permission in role.table_permissions {
+            let owner = FormulaOwner {
+                object_type: "tablePermission"
+                place: "Role '${role.name}' filter on '${permission.table}'"
+                name: permission.table.clone()
+                path: "roles/${role.name}/tables/${permission.table}"
+            }
+            check_dax_formula(index, extension_names, owner, permission.filter_expression, true, mut seen, mut findings)
+        }
+    }
+
+    for item in extension_measures {
+        if !modeled_measures.insert(measure_identity(item.table, item.measure.name)) { continue }
+        let label = field_label(item.table, item.measure.name)
+        let owner = FormulaOwner {
+            object_type: "measure"
+            place: "Report measure $label"
+            name: label
+            path: "report/extensions/tables/${item.table}/measures/${item.measure.name}"
+        }
+        check_dax_formula(index, extension_names, owner, item.measure.expression, true, mut seen, mut findings)
+        check_dax_formula(
+            index,
+            extension_names,
+            owner,
+            item.measure.format_string_expression,
+            true,
+            mut seen,
+            mut findings,
+        )
+    }
+
+    if report is .Some(source_report) {
+        for page in source_report.pages {
+            for visual in page.visuals {
+                for calculation in visual.calculations {
+                    let owner = FormulaOwner {
+                        object_type: "visualCalculation"
+                        place: "Visual calculation '${calculation.name}' on '${visual.id}'"
+                        name: calculation.name.clone()
+                        path: "report/pages/${page.id}/visuals/${visual.id}/calculations/${calculation.name}"
+                    }
+                    check_dax_formula(
+                        index,
+                        extension_names,
+                        owner,
+                        calculation.expression,
+                        false,
+                        mut seen,
+                        mut findings,
+                    )
+                }
+            }
+        }
+    }
+
     findings
+}
+
+priv fn check_dax_formula(
+    index: ModelIndex,
+    extension_names: NameIndex,
+    owner: FormulaOwner,
+    expression: str,
+    check_unqualified: bool,
+    mut seen: std.BTreeSet<str>,
+    mut findings: Vec<Finding>,
+) {
+    if expression.is_empty() { return }
+    let virtual_fields: Option<NameIndex> = if check_unqualified { dax_virtual_fields(expression) } else { .None }
+
+    for reference in scan_dax(expression) {
+        match reference.kind {
+            .Table => {
+                if index.tables.contains(reference.table) { continue }
+                let key = "${owner.path}\nt\n${bloodpbi.model.to_ascii_lower(reference.table)}"
+                if !seen.insert(key) { continue }
+                findings.push(new_finding(
+                    .BrokenDaxRef,
+                    owner.object_type,
+                    owner.name,
+                    owner.path,
+                    0,
+                    "${owner.place} references table '${reference.table}', which the model does not hold.",
+                ))
+            }
+            .QualifiedField => {
+                let target = field_label(reference.table, reference.name)
+                if index.tables.find(reference.table) is .Some(table_index) {
+                    let exists = index.table_columns[table_index].contains(reference.name)
+                        || index.every_measure.contains(reference.name)
+                        || extension_names.contains(reference.name)
+                    if exists { continue }
+                    let key = "${owner.path}\nq\n${bloodpbi.model.to_ascii_lower(target)}"
+                    if !seen.insert(key) { continue }
+                    findings.push(new_finding(
+                        .BrokenDaxRef,
+                        owner.object_type,
+                        owner.name,
+                        owner.path,
+                        0,
+                        "${owner.place} references $target, which table '${reference.table}' does not hold.",
+                    ))
+                } else {
+                    let key = "${owner.path}\nq\n${bloodpbi.model.to_ascii_lower(target)}"
+                    if !seen.insert(key) { continue }
+                    findings.push(new_finding(
+                        .BrokenDaxRef,
+                        owner.object_type,
+                        owner.name,
+                        owner.path,
+                        0,
+                        "${owner.place} references $target, but the model has no table '${reference.table}'.",
+                    ))
+                }
+            }
+            .UnqualifiedField => {
+                let .Some(virtuals) = virtual_fields else { continue }
+                let exists = index.every_measure.contains(reference.name)
+                    || extension_names.contains(reference.name)
+                    || index.every_column.contains(reference.name)
+                    || virtuals.contains(reference.name)
+                if exists { continue }
+                let key = "${owner.path}\nu\n${bloodpbi.model.to_ascii_lower(reference.name)}"
+                if !seen.insert(key) { continue }
+                findings.push(new_finding(
+                    .BrokenDaxRef,
+                    owner.object_type,
+                    owner.name,
+                    owner.path,
+                    0,
+                    "${owner.place} references [${reference.name}], which matches no measure or column in the model.",
+                ))
+            }
+        }
+    }
 }
 
 priv fn field_ref_label(reference: bloodpbi.model.FieldRef) -> str {

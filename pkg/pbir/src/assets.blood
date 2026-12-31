@@ -1,0 +1,256 @@
+/// Static resource image path, page role, background color and textbox preview extraction.
+namespace bloodpbi.pbir
+
+/// Maximum UTF-8 byte length of a visual text preview before ellipsis truncation.
+priv const MAX_TEXT_PREVIEW_BYTES: u64 = 240
+
+/// Maps lowercase package and item names from resourcePackages to their relative paths.
+priv struct ResourceMap {
+    items: std.BTreeMap<str, str>
+}
+
+priv fn new_resource_map() -> ResourceMap {
+    ResourceMap { items: std.BTreeMap.new() }
+}
+
+/// Indexes the named items of resourcePackages when the report lists them.
+priv fn read_resource_map(root: std.json.DocNode) -> ResourceMap {
+    let items: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let .Some(packages) = property(root, "resourcePackages") else { return ResourceMap { items } }
+    if !packages.is_array() { return ResourceMap { items } }
+
+    let entries = packages.elems()
+    while entries.next(packages) is .Some(entry) {
+        let package = property(entry, "resourcePackage") ?? entry
+        let package_name = loose_text(package, "name")
+        if package_name.is_empty() { continue }
+        let .Some(package_items) = property(package, "items") else { continue }
+        if !package_items.is_array() { continue }
+
+        let item_entries = package_items.elems()
+        while item_entries.next(package_items) is .Some(item) {
+            let item_name = loose_text(item, "name")
+            let item_path = first_non_empty([loose_text(item, "path"), item_name.clone()])
+            if !item_name.is_empty() && !item_path.is_empty() {
+                items.insert(resource_key(package_name, item_name), item_path)
+            }
+        }
+    }
+    ResourceMap { items }
+}
+
+priv fn resource_key(package_name: str, item_name: str) -> str {
+    "${bloodpbi.model.to_ascii_lower(package_name)}\n${bloodpbi.model.to_ascii_lower(item_name)}"
+}
+
+/// Classifies a page as tooltip, drillthrough or standard ("") from its config and filters.
+priv fn read_page_type(config_root: std.json.DocNode, filters: Option<std.json.DocNode>) -> str {
+    if property(config_root, "type") is .Some(kind_node) {
+        if kind_node.as_u64() == .Some(1) { return "tooltip" }
+        if kind_node.as_u64() == .Some(2) { return "drillthrough" }
+        let named = normalize_page_type(kind_node.as_str() ?? "")
+        if !named.is_empty() { return named }
+    }
+    if property(config_root, "pageBinding") is .Some(binding) {
+        let bound = normalize_page_type(loose_text(binding, "type"))
+        if !bound.is_empty() { return bound }
+    }
+    if has_drillthrough_filter(filters) { return "drillthrough" }
+    ""
+}
+
+priv fn normalize_page_type(raw: str) -> str {
+    let lower = bloodpbi.model.to_ascii_lower(raw.trim())
+    if lower == "tooltip" { return "tooltip" }
+    if lower == "drillthrough" { return "drillthrough" }
+    ""
+}
+
+priv fn has_drillthrough_filter(filters: Option<std.json.DocNode>) -> bool {
+    let .Some(list) = filters else { return false }
+    if !list.is_array() { return false }
+
+    let entries = list.elems()
+    while entries.next(list) is .Some(entry) {
+        if bloodpbi.model.eq_ignore_ascii_case(loose_text(entry, "type"), "drillthrough") { return true }
+        if property(entry, "howCreated") is .Some(created) && created.as_u64() == .Some(5) { return true }
+    }
+    false
+}
+
+/// Reads the archive-relative static resource image path bound to a visual.
+priv fn read_visual_image(
+    objects: Option<std.json.DocNode>,
+    container_objects: Option<std.json.DocNode>,
+    resources: ResourceMap,
+) -> str {
+    let keys = ["general", "image", "icon", "fill"]
+    for key in keys {
+        let found = find_object_image(objects, key, resources)
+        if !found.is_empty() { return found }
+    }
+    find_object_image(container_objects, "background", resources)
+}
+
+/// Reads the archive-relative wallpaper or canvas background image path of a page.
+priv fn read_page_background_image(objects: Option<std.json.DocNode>, resources: ResourceMap) -> str {
+    let keys = ["background", "outspace"]
+    for key in keys {
+        let found = find_object_image(objects, key, resources)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+priv fn find_object_image(
+    objects: Option<std.json.DocNode>,
+    group_key: str,
+    resources: ResourceMap,
+) -> str {
+    let .Some(root) = objects else { return "" }
+    let .Some(entries_node) = property(root, group_key) else { return "" }
+    if !entries_node.is_array() { return "" }
+
+    let entries = entries_node.elems()
+    while entries.next(entries_node) is .Some(entry) {
+        let .Some(properties) = property(entry, "properties") else { continue }
+        if property(properties, "imageUrl") is .Some(image_url) {
+            let direct = resolve_image_expression(property(image_url, "expr"), resources)
+            if !direct.is_empty() { return direct }
+        }
+        if property(properties, "image") is .Some(image_node) {
+            let nested = resolve_nested_image(image_node, resources)
+            if !nested.is_empty() { return nested }
+        }
+        if property(properties, "sourceFile") is .Some(source_node) {
+            let source = resolve_nested_image(source_node, resources)
+            if !source.is_empty() { return source }
+        }
+    }
+    ""
+}
+
+priv fn resolve_nested_image(node: std.json.DocNode, resources: ResourceMap) -> str {
+    let inner = property(node, "image") ?? node
+    let .Some(url) = property(inner, "url") else { return "" }
+    resolve_image_expression(property(url, "expr"), resources)
+}
+
+priv fn resolve_image_expression(
+    expression: Option<std.json.DocNode>,
+    resources: ResourceMap,
+) -> str {
+    let .Some(node) = expression else { return "" }
+    let .Some(item) = property(node, "ResourcePackageItem") else { return "" }
+    let package_name = loose_text(item, "PackageName")
+    let item_name = loose_text(item, "ItemName")
+    if package_name.is_empty() || item_name.is_empty() { return "" }
+
+    let mapped = resources.items.get_cloned(resource_key(package_name, item_name)) ?? item_name
+    let clean = bloodpbi.model.normalize_slash_path("StaticResources/$package_name/$mapped")
+    if clean.starts_with("../") || clean == ".." { return "" }
+    clean
+}
+
+/// Reads a literal hex background color from page background or outspace properties.
+priv fn read_page_background_color(objects: Option<std.json.DocNode>) -> str {
+    let .Some(root) = objects else { return "" }
+    let keys = ["background", "outspace"]
+    for key in keys {
+        let .Some(entries_node) = property(root, key) else { continue }
+        if !entries_node.is_array() { continue }
+        let entries = entries_node.elems()
+        while entries.next(entries_node) is .Some(entry) {
+            if property(entry, "properties") is .Some(properties)
+                && property(properties, "color") is .Some(color_outer)
+                && property(color_outer, "solid") is .Some(solid)
+                && property(solid, "color") is .Some(color_inner)
+                && property(color_inner, "expr") is .Some(expression)
+                && property(expression, "Literal") is .Some(literal) {
+                let candidate = unquote_literal(loose_text(literal, "Value")).trim()
+                if is_hex_color(candidate) { return candidate }
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_hex_color(value: str) -> bool {
+    if !value.starts_with("#") { return false }
+    let digits = value.len() - 1
+    if digits != 3 && digits != 6 && digits != 8 { return false }
+    for index in 1..value.len() {
+        let byte = value.byte(index)
+        let is_hex = std.text.is_ascii_digit(byte)
+            || (byte >= 'a' && byte <= 'f')
+            || (byte >= 'A' && byte <= 'F')
+        if !is_hex { return false }
+    }
+    true
+}
+
+/// Extracts a bounded plain-text preview from textbox paragraphs or button text literals.
+priv fn read_text_preview(objects: Option<std.json.DocNode>) -> str {
+    let .Some(root) = objects else { return "" }
+    let paragraphs = read_paragraph_text(property(root, "general"))
+    if !paragraphs.is_empty() { return truncate_preview(paragraphs) }
+
+    let button_label = read_literal_text_property(property(root, "text"))
+    if !button_label.is_empty() { return truncate_preview(button_label) }
+    ""
+}
+
+priv fn read_paragraph_text(general_node: Option<std.json.DocNode>) -> str {
+    let .Some(entries_node) = general_node else { return "" }
+    if !entries_node.is_array() { return "" }
+
+    let lines = ""
+    let entries = entries_node.elems()
+    while entries.next(entries_node) is .Some(entry) {
+        let .Some(properties) = property(entry, "properties") else { continue }
+        let .Some(paragraphs) = property(properties, "paragraphs") else { continue }
+        if !paragraphs.is_array() { continue }
+
+        let paragraph_entries = paragraphs.elems()
+        while paragraph_entries.next(paragraphs) is .Some(paragraph) {
+            let .Some(runs) = property(paragraph, "textRuns") else { continue }
+            if !runs.is_array() { continue }
+            let line = ""
+            let run_entries = runs.elems()
+            while run_entries.next(runs) is .Some(run) {
+                let piece = loose_text(run, "value").replace("\t", " ").replace("\r", "")
+                line.push(piece)
+            }
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                if !lines.is_empty() { lines.push("\n") }
+                lines.push(trimmed)
+                if lines.len() > MAX_TEXT_PREVIEW_BYTES { return lines }
+            }
+        }
+    }
+    lines
+}
+
+priv fn read_literal_text_property(text_node: Option<std.json.DocNode>) -> str {
+    let .Some(entries_node) = text_node else { return "" }
+    if !entries_node.is_array() { return "" }
+
+    let entries = entries_node.elems()
+    while entries.next(entries_node) is .Some(entry) {
+        if property(entry, "properties") is .Some(properties)
+            && property(properties, "text") is .Some(text_prop)
+            && property(text_prop, "expr") is .Some(expression)
+            && property(expression, "Literal") is .Some(literal) {
+            let value = unquote_literal(loose_text(literal, "Value")).trim()
+            if !value.is_empty() { return value }
+        }
+    }
+    ""
+}
+
+priv fn truncate_preview(text: str) -> str {
+    if text.len() <= MAX_TEXT_PREVIEW_BYTES { return text.clone() }
+    let end = text.floor_char_boundary(MAX_TEXT_PREVIEW_BYTES)
+    "${text[..end]}..."
+}

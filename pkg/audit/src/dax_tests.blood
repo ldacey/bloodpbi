@@ -52,6 +52,9 @@ test "scan reads table arguments with their function" {
 
 test "scan leaves variables, keywords and other words alone" {
     assert scan_labels("VAR Rows = FILTER(Sales, TRUE) RETURN COUNTROWS(Rows)") == ["t Sales"]
+    assert scan_labels("VAR Rows = ADDCOLUMNS(Sales, \"Net\", 1) RETURN SUMX(Rows, Rows[Net])") == ["t Sales", "u [Net]"]
+    assert scan_labels("RANKX(ALL(Sales), [Total], , DESC, Dense)") == ["t Sales", "u [Total]"]
+    assert scan_labels("RANKX(ALL(Sales), [Total], , ASC, Skip)") == ["t Sales", "u [Total]"]
     assert scan_labels("VAR x = 1 RETURN [Total]") == ["u [Total]"]
     assert scan_labels("IF(NOT [Flag], BLANK(), x + 1.5e3)") == ["u [Flag]"]
     assert scan_labels("DIVIDE(Numerator, Denominator)") == []

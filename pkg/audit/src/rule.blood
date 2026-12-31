@@ -6,6 +6,7 @@ namespace bloodpbi.audit
 pub enum Rule {
     BrokenVisualRef
     RelocatedMeasureRef
+    BrokenDaxRef
     BrokenRelationshipRef
     BidirectionalRelationship
     ManyToManyRelationship
@@ -13,14 +14,17 @@ pub enum Rule {
     RlsEmptyRole
     RlsUnfilteredTable
     UnusedColumn
+    UnusedMeasure
+    HiddenOnlyColumn
     HighCardinalityColumn
     AutoDateTableBloat
 }
 
 /// Every Rule in declaration order, which is also the order of findings in a report.
-pub const Rule.ALL: [Rule; 11] = [
+pub const Rule.ALL: [Rule; 14] = [
     Rule.BrokenVisualRef,
     Rule.RelocatedMeasureRef,
+    Rule.BrokenDaxRef,
     Rule.BrokenRelationshipRef,
     Rule.BidirectionalRelationship,
     Rule.ManyToManyRelationship,
@@ -28,6 +32,8 @@ pub const Rule.ALL: [Rule; 11] = [
     Rule.RlsEmptyRole,
     Rule.RlsUnfilteredTable,
     Rule.UnusedColumn,
+    Rule.UnusedMeasure,
+    Rule.HiddenOnlyColumn,
     Rule.HighCardinalityColumn,
     Rule.AutoDateTableBloat,
 ]
@@ -37,6 +43,7 @@ pub fn Rule.as_str(rule: Rule) -> str {
     match rule {
         .BrokenVisualRef => "broken-visual-ref",
         .RelocatedMeasureRef => "relocated-measure-ref",
+        .BrokenDaxRef => "broken-dax-ref",
         .BrokenRelationshipRef => "broken-relationship-ref",
         .BidirectionalRelationship => "bidirectional-relationship",
         .ManyToManyRelationship => "many-to-many-relationship",
@@ -44,6 +51,8 @@ pub fn Rule.as_str(rule: Rule) -> str {
         .RlsEmptyRole => "rls-empty-role",
         .RlsUnfilteredTable => "rls-unfiltered-table",
         .UnusedColumn => "unused-column",
+        .UnusedMeasure => "unused-measure",
+        .HiddenOnlyColumn => "hidden-only-column",
         .HighCardinalityColumn => "high-cardinality-column",
         .AutoDateTableBloat => "auto-date-table-bloat",
     }
@@ -52,7 +61,7 @@ pub fn Rule.as_str(rule: Rule) -> str {
 /// How serious a finding of this rule is by default.
 pub fn Rule.severity(rule: Rule) -> bloodpbi.model.Severity {
     match rule {
-        .BrokenVisualRef | .BrokenRelationshipRef => .Error,
+        .BrokenVisualRef | .BrokenDaxRef | .BrokenRelationshipRef => .Error,
         .InactiveRelationship => .Info,
         .RelocatedMeasureRef
         | .BidirectionalRelationship
@@ -60,6 +69,8 @@ pub fn Rule.severity(rule: Rule) -> bloodpbi.model.Severity {
         | .RlsEmptyRole
         | .RlsUnfilteredTable
         | .UnusedColumn
+        | .UnusedMeasure
+        | .HiddenOnlyColumn
         | .HighCardinalityColumn
         | .AutoDateTableBloat => .Warning,
     }
@@ -68,9 +79,9 @@ pub fn Rule.severity(rule: Rule) -> bloodpbi.model.Severity {
 /// The area a rule belongs to: reference, relationship, security or storage.
 pub fn Rule.category(rule: Rule) -> str {
     match rule {
-        .BrokenVisualRef | .RelocatedMeasureRef | .BrokenRelationshipRef => "reference",
+        .BrokenVisualRef | .RelocatedMeasureRef | .BrokenDaxRef | .BrokenRelationshipRef => "reference",
         .BidirectionalRelationship | .ManyToManyRelationship | .InactiveRelationship => "relationship",
         .RlsEmptyRole | .RlsUnfilteredTable => "security",
-        .UnusedColumn | .HighCardinalityColumn | .AutoDateTableBloat => "storage",
+        .UnusedColumn | .UnusedMeasure | .HiddenOnlyColumn | .HighCardinalityColumn | .AutoDateTableBloat => "storage",
     }
 }

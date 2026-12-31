@@ -1,0 +1,1040 @@
+/// Spatial visual coordinate resolution, transitive DAX dependency tracing and per-visual VertiPaq byte attribution.
+namespace bloodpbi.audit
+
+/// Resolved page coordinates, inherited visibility and VertiPaq byte attribution for one visual.
+@derive(Copy, Eq, Show)
+pub struct VisualAttribution {
+    pub page_x: f64 = 0.0
+    pub page_y: f64 = 0.0
+    pub is_effectively_hidden: bool = false
+    pub footprint_bytes: u64 = 0
+    pub exclusive_bytes: u64 = 0
+}
+
+/// Transitive VertiPaq byte attribution and resolved visuals for one report page.
+@derive(Eq, Show)
+pub struct PageAttribution {
+    pub footprint_bytes: u64 = 0
+    pub exclusive_bytes: u64 = 0
+    pub visuals: Vec<VisualAttribution> = []
+}
+
+/// Resolved visual coordinates and VertiPaq byte attribution across every page of a report.
+@derive(Eq, Show)
+pub struct ReportAttribution {
+    pub pages: Vec<PageAttribution> = []
+}
+
+/// Unused-measure and hidden-only-column findings produced from one report reachability walk.
+priv struct ReachabilityFindings {
+    unused_measures: Vec<Finding>
+    hidden_only_columns: Vec<Finding>
+}
+
+/// Composed canvas position and visibility of one visual after walking its parent_group chain.
+@derive(Copy)
+priv struct ResolvedPlacement {
+    page_x: f64
+    page_y: f64
+    is_effectively_hidden: bool
+    can_be_visible: bool
+}
+
+/// One model or report-extension measure indexed for transitive dependency lookup.
+priv struct MeasureNode {
+    label: str
+    table: str
+    name: str
+    path: str
+    is_auto_date: bool
+    direct_measures: Vec<u64>
+    direct_columns: Vec<u64>
+}
+
+/// Precomputed dependency graph over measures, columns, storage footprints and model roots.
+priv struct LineageGraph {
+    index: ModelIndex
+    measures: Vec<MeasureNode>
+    measure_by_name: NameIndex
+    column_labels: Vec<str>
+    column_tables: Vec<u64>
+    column_is_row_number: Vec<bool>
+    column_is_prunable: Vec<bool>
+    column_bytes: Vec<u64>
+    column_to_columns: Vec<Vec<u64>>
+    column_to_measures: Vec<Vec<u64>>
+    non_visual_pinned: Vec<bool>
+}
+
+/// The transitive measures and columns reached from a set of roots.
+priv struct ReachSet {
+    measures: Vec<bool>
+    columns: Vec<bool>
+}
+
+/// Computes resolved visual coordinates, inherited group visibility and VertiPaq byte attribution for an artifact.
+pub fn attribute_report(artifact: bloodpbi.model.Artifact) -> ReportAttribution {
+    let .Some(report) = artifact.report else { return ReportAttribution {} }
+    let .Some(model) = artifact.semantic_model else {
+        return ReportAttribution { pages: attribute_pages_without_model(report) }
+    }
+    let storage = artifact.storage ?? bloodpbi.model.StorageSummary {}
+    let graph = build_lineage_graph(model, report, storage)
+    ReportAttribution { pages: attribute_pages_with_model(model, report, graph) }
+}
+
+priv fn attribute_pages_without_model(report: bloodpbi.model.Report) -> Vec<PageAttribution> {
+    let pages: Vec<PageAttribution> = Vec.with_capacity(report.pages.len())
+    for page in report.pages {
+        let placements = resolve_page_placements(page)
+        let visuals = [
+            VisualAttribution {
+                page_x: placement.page_x
+                page_y: placement.page_y
+                is_effectively_hidden: placement.is_effectively_hidden
+            } for placement in placements
+        ]
+        pages.push(PageAttribution { visuals })
+    }
+    pages
+}
+
+priv fn attribute_pages_with_model(
+    model: bloodpbi.model.SemanticModel,
+    report: bloodpbi.model.Report,
+    graph: LineageGraph,
+) -> Vec<PageAttribution> {
+    let column_count = graph.column_labels.len()
+    let visual_reaches: Vec<Vec<ReachSet>> = []
+    let page_filter_reaches: Vec<ReachSet> = []
+    let visual_readers: Vec<u64> = Vec.filled(column_count, 0)
+    let page_readers: Vec<u64> = Vec.filled(column_count, 0)
+
+    for page in report.pages {
+        let page_columns: Vec<bool> = Vec.filled(column_count, false)
+        let filter_reach = trace_refs_and_calculations(model, graph, page.field_refs, [])
+        for col in 0..column_count {
+            if filter_reach.columns[col] { page_columns[col] = true }
+        }
+        page_filter_reaches.push(filter_reach)
+
+        let reaches_on_page: Vec<ReachSet> = []
+        for visual in page.visuals {
+            let reach = trace_refs_and_calculations(model, graph, visual.field_refs, visual.calculations)
+            for col in 0..column_count {
+                if reach.columns[col] {
+                    visual_readers[col] += 1
+                    page_columns[col] = true
+                }
+            }
+            reaches_on_page.push(reach)
+        }
+        for col in 0..column_count {
+            if page_columns[col] { page_readers[col] += 1 }
+        }
+        visual_reaches.push(reaches_on_page)
+    }
+
+    let report_filter_reach = trace_refs_and_calculations(model, graph, report.field_refs, [])
+    let pinned_outside_visuals = graph.non_visual_pinned.clone()
+    for col in 0..column_count {
+        if report_filter_reach.columns[col] { pinned_outside_visuals[col] = true }
+    }
+
+    let pages: Vec<PageAttribution> = Vec.with_capacity(report.pages.len())
+    for page_index in 0..report.pages.len() {
+        let page = report.pages[page_index]
+        let placements = resolve_page_placements(page)
+        let page_columns = page_filter_reaches[page_index].columns.clone()
+        let pinned_by_page_filter = page_filter_reaches[page_index].columns.clone()
+        let visuals: Vec<VisualAttribution> = Vec.with_capacity(page.visuals.len())
+
+        for visual_index in 0..page.visuals.len() {
+            let placement = placements[visual_index]
+            let reach = visual_reaches[page_index][visual_index]
+            let footprint_bytes: u64 = 0
+            let exclusive_bytes: u64 = 0
+
+            for col in 0..column_count {
+                if !reach.columns[col] { continue }
+                page_columns[col] = true
+                if graph.column_is_row_number[col] { continue }
+                let bytes = graph.column_bytes[col]
+                footprint_bytes = footprint_bytes.saturating_add(bytes)
+                let is_exclusive = visual_readers[col] == 1
+                    && !pinned_outside_visuals[col]
+                    && !pinned_by_page_filter[col]
+                if is_exclusive {
+                    exclusive_bytes = exclusive_bytes.saturating_add(bytes)
+                }
+            }
+
+            visuals.push(VisualAttribution {
+                page_x: placement.page_x
+                page_y: placement.page_y
+                is_effectively_hidden: placement.is_effectively_hidden
+                footprint_bytes
+                exclusive_bytes
+            })
+        }
+
+        let page_footprint_bytes: u64 = 0
+        let page_exclusive_bytes: u64 = 0
+        for col in 0..column_count {
+            if !page_columns[col] || graph.column_is_row_number[col] { continue }
+            let bytes = graph.column_bytes[col]
+            page_footprint_bytes = page_footprint_bytes.saturating_add(bytes)
+            if page_readers[col] == 1 && !pinned_outside_visuals[col] {
+                page_exclusive_bytes = page_exclusive_bytes.saturating_add(bytes)
+            }
+        }
+
+        pages.push(PageAttribution {
+            footprint_bytes: page_footprint_bytes
+            exclusive_bytes: page_exclusive_bytes
+            visuals
+        })
+    }
+    pages
+}
+
+/// Audits unused measures and columns reachable solely through hidden standard pages or hidden visuals.
+priv fn audit_report_reachability(
+    model: bloodpbi.model.SemanticModel,
+    report: bloodpbi.model.Report,
+    storage: bloodpbi.model.StorageSummary,
+) -> ReachabilityFindings {
+    let graph = build_lineage_graph(model, report, storage)
+    let live_reach = empty_reach(graph)
+    let live_pending_measures: Vec<u64> = []
+    let live_pending_columns: Vec<u64> = []
+    seed_structural_model_roots(model, graph, mut live_reach, mut live_pending_measures, mut live_pending_columns)
+
+    let visible_reach = empty_reach(graph)
+    let visible_pending_measures: Vec<u64> = []
+    let visible_pending_columns: Vec<u64> = []
+    seed_structural_model_roots(
+        model,
+        graph,
+        mut visible_reach,
+        mut visible_pending_measures,
+        mut visible_pending_columns,
+    )
+
+    for reference in report.field_refs {
+        seed_field_ref(model, graph, reference, mut live_reach, mut live_pending_measures, mut live_pending_columns)
+        seed_field_ref(
+            model,
+            graph,
+            reference,
+            mut visible_reach,
+            mut visible_pending_measures,
+            mut visible_pending_columns,
+        )
+    }
+
+    for page in report.pages {
+        let is_active_page = !page.is_hidden
+            || page.page_type == "tooltip"
+            || page.page_type == "drillthrough"
+            || page.is_navigation_target
+        let placements = resolve_page_placements(page)
+
+        for reference in page.field_refs {
+            seed_field_ref(model, graph, reference, mut live_reach, mut live_pending_measures, mut live_pending_columns)
+            if is_active_page {
+                seed_field_ref(
+                    model,
+                    graph,
+                    reference,
+                    mut visible_reach,
+                    mut visible_pending_measures,
+                    mut visible_pending_columns,
+                )
+            }
+        }
+
+        for visual_index in 0..page.visuals.len() {
+            let visual = page.visuals[visual_index]
+            let is_visible_visual = is_active_page && placements[visual_index].can_be_visible
+            for reference in visual.field_refs {
+                seed_field_ref(
+                    model,
+                    graph,
+                    reference,
+                    mut live_reach,
+                    mut live_pending_measures,
+                    mut live_pending_columns,
+                )
+                if is_visible_visual {
+                    seed_field_ref(
+                        model,
+                        graph,
+                        reference,
+                        mut visible_reach,
+                        mut visible_pending_measures,
+                        mut visible_pending_columns,
+                    )
+                }
+            }
+            for calculation in visual.calculations {
+                seed_dax_expression(
+                    graph.index,
+                    graph.measures,
+                    graph.measure_by_name,
+                    calculation.expression,
+                    .Model,
+                    mut live_reach,
+                    mut live_pending_measures,
+                    mut live_pending_columns,
+                )
+                if is_visible_visual {
+                    seed_dax_expression(
+                        graph.index,
+                        graph.measures,
+                        graph.measure_by_name,
+                        calculation.expression,
+                        .Model,
+                        mut visible_reach,
+                        mut visible_pending_measures,
+                        mut visible_pending_columns,
+                    )
+                }
+            }
+        }
+    }
+
+    close_reach(
+        graph.measures,
+        graph.column_to_columns,
+        graph.column_to_measures,
+        mut live_reach,
+        mut live_pending_measures,
+        mut live_pending_columns,
+    )
+    close_reach(
+        graph.measures,
+        graph.column_to_columns,
+        graph.column_to_measures,
+        mut visible_reach,
+        mut visible_pending_measures,
+        mut visible_pending_columns,
+    )
+
+    let unused_measures: Vec<Finding> = []
+    for measure_index in 0..graph.measures.len() {
+        let node = graph.measures[measure_index]
+        if node.is_auto_date || live_reach.measures[measure_index] { continue }
+        let pinned_bytes = dead_measure_pinned_bytes(graph, live_reach, measure_index)
+        let message = if pinned_bytes > 0 {
+            "Nothing in the report or the model uses measure ${node.label}, which pins $pinned_bytes stored column bytes."
+        } else {
+            "Nothing in the report or the model uses measure ${node.label}."
+        }
+        unused_measures.push(new_finding(
+            .UnusedMeasure,
+            "measure",
+            node.label,
+            node.path,
+            pinned_bytes,
+            message,
+        ))
+    }
+    sort_by_waste(mut unused_measures)
+
+    let hidden_only_columns: Vec<Finding> = []
+    for col in 0..graph.column_labels.len() {
+        if !graph.column_is_prunable[col] || !live_reach.columns[col] || visible_reach.columns[col] { continue }
+        let location = graph.index.locations[col]
+        let table_name = model.tables[location.table_index].name
+        let column_name = model.tables[location.table_index].columns[location.column_index].name
+        let label = graph.column_labels[col]
+        hidden_only_columns.push(new_finding(
+            .HiddenOnlyColumn,
+            "column",
+            label,
+            "tables/$table_name/columns/$column_name",
+            graph.column_bytes[col],
+            "Column $label is referenced only by unreachable hidden pages or permanently hidden visuals.",
+        ))
+    }
+    sort_by_waste(mut hidden_only_columns)
+
+    ReachabilityFindings { unused_measures, hidden_only_columns }
+}
+
+priv fn dead_measure_pinned_bytes(graph: LineageGraph, live_reach: ReachSet, measure_index: u64) -> u64 {
+    let reach = empty_reach(graph)
+    let pending_measures: Vec<u64> = []
+    let pending_columns: Vec<u64> = []
+    enqueue_measure(measure_index, mut reach, mut pending_measures)
+    close_reach(
+        graph.measures,
+        graph.column_to_columns,
+        graph.column_to_measures,
+        mut reach,
+        mut pending_measures,
+        mut pending_columns,
+    )
+
+    let bytes: u64 = 0
+    for col in 0..graph.column_labels.len() {
+        if reach.columns[col] && graph.column_is_prunable[col] && !live_reach.columns[col] {
+            bytes = bytes.saturating_add(graph.column_bytes[col])
+        }
+    }
+    bytes
+}
+
+priv fn empty_reach(graph: LineageGraph) -> ReachSet {
+    ReachSet {
+        measures: Vec.filled(graph.measures.len(), false)
+        columns: Vec.filled(graph.column_labels.len(), false)
+    }
+}
+
+/// Seeds relationships, hierarchies, date keys, RLS filters, calculation groups, calculated tables,
+/// refresh policies and DAX user functions (everything in the model outside measures and calculated columns).
+priv fn seed_structural_model_roots(
+    model: bloodpbi.model.SemanticModel,
+    graph: LineageGraph,
+    mut reach: ReachSet,
+    mut pending_measures: Vec<u64>,
+    mut pending_columns: Vec<u64>,
+) {
+    seed_non_visual_expression_roots(
+        model,
+        graph.index,
+        graph.measures,
+        graph.measure_by_name,
+        mut reach,
+        mut pending_measures,
+        mut pending_columns,
+    )
+
+    for table_index in 0..model.tables.len() {
+        let table = model.tables[table_index]
+        for hierarchy in table.hierarchies {
+            for level in hierarchy.levels {
+                if find_column_number(graph.index, table.name, level.column) is .Some(col) {
+                    enqueue_column(col, mut reach, mut pending_columns)
+                }
+            }
+        }
+        let is_date_table = bloodpbi.model.eq_ignore_ascii_case(table.data_category, "Time")
+        for column_index in 0..table.columns.len() {
+            if is_date_table && table.columns[column_index].is_key {
+                enqueue_column(graph.index.first_columns[table_index] + column_index, mut reach, mut pending_columns)
+            }
+        }
+    }
+
+    for relationship in model.relationships {
+        if find_column_number(graph.index, relationship.from_table, relationship.from_column) is .Some(col) {
+            enqueue_column(col, mut reach, mut pending_columns)
+        }
+        if find_column_number(graph.index, relationship.to_table, relationship.to_column) is .Some(col) {
+            enqueue_column(col, mut reach, mut pending_columns)
+        }
+    }
+}
+
+/// Resolves absolute page (x, y) and inherited hidden state across nested parent_group chains.
+priv fn resolve_page_placements(page: bloodpbi.model.ReportPage) -> Vec<ResolvedPlacement> {
+    let by_id = NameIndex.from_names([visual.id.clone() for visual in page.visuals])
+    let placements: Vec<ResolvedPlacement> = Vec.with_capacity(page.visuals.len())
+    let max_hops = page.visuals.len()
+
+    for index in 0..page.visuals.len() {
+        let current = page.visuals[index]
+        let page_x = current.x
+        let page_y = current.y
+        let hidden = current.is_hidden
+        let can_show = !current.is_hidden || current.is_unhidden_by_bookmark
+        let visited: Vec<u64> = [index]
+        let parent_name = current.parent_group.clone()
+        let hops: u64 = 0
+
+        while !parent_name.is_empty() && hops < max_hops {
+            let .Some(parent_index) = by_id.find(parent_name) else { break }
+            if visited.contains(parent_index) { break }
+            visited.push(parent_index)
+            let parent = page.visuals[parent_index]
+            page_x += parent.x
+            page_y += parent.y
+            if parent.is_hidden {
+                hidden = true
+                if !parent.is_unhidden_by_bookmark { can_show = false }
+            }
+            parent_name = parent.parent_group.clone()
+            hops += 1
+        }
+        placements.push(ResolvedPlacement {
+            page_x
+            page_y
+            is_effectively_hidden: hidden
+            can_be_visible: can_show
+        })
+    }
+    placements
+}
+
+/// Builds the measure and column dependency graph for transitive attribution and reachability audits.
+priv fn build_lineage_graph(
+    model: bloodpbi.model.SemanticModel,
+    report: bloodpbi.model.Report,
+    storage: bloodpbi.model.StorageSummary,
+) -> LineageGraph {
+    let index = index_model(model)
+    let storage_index = index_storage(storage)
+    let column_count = index.locations.len()
+
+    let column_labels: Vec<str> = Vec.with_capacity(column_count)
+    let column_tables: Vec<u64> = Vec.with_capacity(column_count)
+    let column_is_row_number: Vec<bool> = Vec.with_capacity(column_count)
+    let column_is_prunable: Vec<bool> = Vec.with_capacity(column_count)
+    let column_bytes: Vec<u64> = Vec.with_capacity(column_count)
+
+    for col in 0..column_count {
+        let location = index.locations[col]
+        let table = model.tables[location.table_index]
+        let column = table.columns[location.column_index]
+        let is_row_num = column.kind is .RowNumber
+        column_labels.push(field_label(table.name, column.name))
+        column_tables.push(location.table_index)
+        column_is_row_number.push(is_row_num)
+        column_is_prunable.push(!is_row_num && !is_auto_date_table(table.name) && !is_calculation_group(table))
+        column_bytes.push(stored_column_bytes(storage, storage_index, table.name, column.name))
+    }
+
+    let measures: Vec<MeasureNode> = []
+    let measure_names: Vec<str> = []
+    let seen_measures: std.BTreeSet<str> = std.BTreeSet.new()
+    for table_index in 0..model.tables.len() {
+        let table = model.tables[table_index]
+        let auto_date = is_auto_date_table(table.name)
+        for measure in table.measures {
+            let _ = seen_measures.insert(measure_identity(table.name, measure.name))
+            measures.push(MeasureNode {
+                label: field_label(table.name, measure.name)
+                table: table.name.clone()
+                name: measure.name.clone()
+                path: "tables/${table.name}/measures/${measure.name}"
+                is_auto_date: auto_date
+                direct_measures: []
+                direct_columns: []
+            })
+            measure_names.push(measure.name.clone())
+        }
+    }
+    let unique_extensions: Vec<bloodpbi.model.ReportMeasure> = []
+    for item in report.extension_measures {
+        if !seen_measures.insert(measure_identity(item.table, item.measure.name)) { continue }
+        unique_extensions.push(item.clone())
+        measures.push(MeasureNode {
+            label: field_label(item.table, item.measure.name)
+            table: item.table.clone()
+            name: item.measure.name.clone()
+            path: "report/extensions/tables/${item.table}/measures/${item.measure.name}"
+            is_auto_date: is_auto_date_table(item.table)
+            direct_measures: []
+            direct_columns: []
+        })
+        measure_names.push(item.measure.name.clone())
+    }
+    let measure_by_name = NameIndex.from_names(measure_names)
+
+    let model_measure_cursor: u64 = 0
+    for table_index in 0..model.tables.len() {
+        let table = model.tables[table_index]
+        let context = DaxContext.Table { table_index }
+        for measure in table.measures {
+            let direct_cols = columns_read_by(index, measure.expression, context)
+            direct_cols.append_move(columns_read_by(index, measure.format_string_expression, context))
+            let direct_measures = measures_read_by(measures, measure_by_name, measure.expression)
+            direct_measures.append_move(measures_read_by(measures, measure_by_name, measure.format_string_expression))
+            measures[model_measure_cursor].direct_columns = dedup_u64(direct_cols)
+            measures[model_measure_cursor].direct_measures = dedup_u64(direct_measures)
+            model_measure_cursor += 1
+        }
+    }
+    for ext_index in 0..unique_extensions.len() {
+        let item = unique_extensions[ext_index]
+        let node_index = model_measure_cursor + ext_index
+        let context: DaxContext = match index.tables.find(item.table) {
+            .Some(table_index) => .Table { table_index },
+            .None => .Model,
+        }
+        let direct_cols = columns_read_by(index, item.measure.expression, context)
+        direct_cols.append_move(columns_read_by(index, item.measure.format_string_expression, context))
+        let direct_measures = measures_read_by(measures, measure_by_name, item.measure.expression)
+        direct_measures.append_move(measures_read_by(measures, measure_by_name, item.measure.format_string_expression))
+        measures[node_index].direct_columns = dedup_u64(direct_cols)
+        measures[node_index].direct_measures = dedup_u64(direct_measures)
+    }
+
+    let column_to_columns: Vec<Vec<u64>> = Vec.with_capacity(column_count)
+    let column_to_measures: Vec<Vec<u64>> = Vec.with_capacity(column_count)
+    for col in 0..column_count {
+        let location = index.locations[col]
+        let table = model.tables[location.table_index]
+        let column = table.columns[location.column_index]
+        column_to_columns.push(dedup_u64(attributed_column_dependencies(model, index, col)))
+        let called_measures = measures_read_by(measures, measure_by_name, column.expression)
+        if column.kind is .CalculatedTableColumn {
+            called_measures.append_move(qualified_measures_read_by(measures, measure_by_name, column.source_column))
+        }
+        if !is_auto_date_table(table.name) {
+            for partition in table.partitions {
+                if partition.kind is .Calculated {
+                    called_measures.append_move(measures_read_by(measures, measure_by_name, partition.expression))
+                }
+            }
+        }
+        column_to_measures.push(dedup_u64(called_measures))
+    }
+
+    let non_visual_pinned = trace_non_visual_roots(
+        model,
+        index,
+        measures,
+        measure_by_name,
+        column_to_columns,
+        column_to_measures,
+    )
+
+    LineageGraph {
+        index
+        measures
+        measure_by_name
+        column_labels
+        column_tables
+        column_is_row_number
+        column_is_prunable
+        column_bytes
+        column_to_columns
+        column_to_measures
+        non_visual_pinned
+    }
+}
+
+priv fn dedup_u64(values: [u64]) -> Vec<u64> {
+    let sorted = values.to_vec()
+    if sorted.len() <= 1 { return sorted }
+    sorted.sort()
+    let unique: Vec<u64> = [sorted[0]]
+    for index in 1..sorted.len() {
+        if sorted[index] != sorted[index - 1] { unique.push(sorted[index]) }
+    }
+    unique
+}
+
+priv fn attributed_column_dependencies(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    column: u64,
+) -> Vec<u64> {
+    let location = index.locations[column]
+    let table = model.tables[location.table_index]
+    let source = table.columns[location.column_index]
+    let context = DaxContext.Table { table_index: location.table_index }
+
+    let dependencies = columns_read_by(index, source.expression, context)
+    if source.kind is .CalculatedTableColumn {
+        dependencies.append_move(columns_read_by(index, source.source_column, context))
+    }
+    if !is_auto_date_table(table.name) {
+        for partition in table.partitions {
+            if partition.kind is .Calculated {
+                dependencies.append_move(columns_read_by(index, partition.expression, context))
+            }
+        }
+    }
+    if !source.sort_by_column.is_empty() {
+        if find_column_number(index, table.name, source.sort_by_column) is .Some(sort_column) {
+            dependencies.push(sort_column)
+        }
+    }
+    for group_column_name in source.group_by_columns {
+        if !group_column_name.is_empty() {
+            if find_column_number(index, table.name, group_column_name) is .Some(group_column) {
+                dependencies.push(group_column)
+            }
+        }
+    }
+    dependencies
+}
+
+priv fn qualified_measures_read_by(
+    measures: [MeasureNode],
+    measure_by_name: NameIndex,
+    expression: str,
+) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if expression.is_empty() { return found }
+    for reference in scan_dax(expression) {
+        if reference.kind is .QualifiedField {
+            for candidate in measure_by_name.positions(reference.name) {
+                if bloodpbi.model.eq_ignore_ascii_case(measures[candidate].table, reference.table) {
+                    found.push(candidate)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn measures_read_by(
+    measures: [MeasureNode],
+    measure_by_name: NameIndex,
+    expression: str,
+) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if expression.is_empty() { return found }
+
+    for reference in scan_dax(expression) {
+        match reference.kind {
+            .QualifiedField => {
+                let candidates = measure_by_name.positions(reference.name)
+                let matched_table = false
+                for candidate in candidates {
+                    if bloodpbi.model.eq_ignore_ascii_case(measures[candidate].table, reference.table) {
+                        found.push(candidate)
+                        matched_table = true
+                    }
+                }
+                if !matched_table && candidates.len() == 1 { found.push(candidates[0]) }
+            }
+            .UnqualifiedField => {
+                found.append_move(measure_by_name.positions(reference.name))
+            }
+            .Table => {}
+        }
+    }
+    found
+}
+
+priv fn seed_non_visual_expression_roots(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    measures: [MeasureNode],
+    measure_by_name: NameIndex,
+    mut reach: ReachSet,
+    mut pending_measures: Vec<u64>,
+    mut pending_columns: Vec<u64>,
+) {
+    for table_index in 0..model.tables.len() {
+        let table = model.tables[table_index]
+        let context = DaxContext.Table { table_index }
+        for item in table.calculation_items {
+            seed_dax_expression(
+                index,
+                measures,
+                measure_by_name,
+                item.expression,
+                context,
+                mut reach,
+                mut pending_measures,
+                mut pending_columns,
+            )
+            seed_dax_expression(
+                index,
+                measures,
+                measure_by_name,
+                item.format_string_expression,
+                context,
+                mut reach,
+                mut pending_measures,
+                mut pending_columns,
+            )
+        }
+        if table.calculation_group is .Some(group) {
+            let group_expressions = [
+                group.multiple_or_empty_selection_expression.clone(),
+                group.multiple_or_empty_selection_format_string_expression.clone(),
+                group.no_selection_expression.clone(),
+                group.no_selection_format_string_expression.clone(),
+            ]
+            for expression in group_expressions {
+                seed_dax_expression(
+                    index,
+                    measures,
+                    measure_by_name,
+                    expression,
+                    context,
+                    mut reach,
+                    mut pending_measures,
+                    mut pending_columns,
+                )
+            }
+        }
+        if table.refresh_policy is .Some(policy) {
+            seed_dax_expression(
+                index,
+                measures,
+                measure_by_name,
+                policy.source_expression,
+                context,
+                mut reach,
+                mut pending_measures,
+                mut pending_columns,
+            )
+            seed_dax_expression(
+                index,
+                measures,
+                measure_by_name,
+                policy.polling_expression,
+                context,
+                mut reach,
+                mut pending_measures,
+                mut pending_columns,
+            )
+        }
+        for partition in table.partitions {
+            if partition.kind is .Calculated {
+                seed_dax_expression(
+                    index,
+                    measures,
+                    measure_by_name,
+                    partition.expression,
+                    .CalculatedTable,
+                    mut reach,
+                    mut pending_measures,
+                    mut pending_columns,
+                )
+            }
+        }
+    }
+
+    for role in model.roles {
+        for permission in role.table_permissions {
+            let context: DaxContext = match index.tables.find(permission.table) {
+                .Some(table_index) => .Table { table_index },
+                .None => .Model,
+            }
+            seed_dax_expression(
+                index,
+                measures,
+                measure_by_name,
+                permission.filter_expression,
+                context,
+                mut reach,
+                mut pending_measures,
+                mut pending_columns,
+            )
+        }
+    }
+    for function in model.functions {
+        seed_dax_expression(
+            index,
+            measures,
+            measure_by_name,
+            function.expression,
+            .Model,
+            mut reach,
+            mut pending_measures,
+            mut pending_columns,
+        )
+    }
+}
+
+priv fn trace_non_visual_roots(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    measures: [MeasureNode],
+    measure_by_name: NameIndex,
+    column_to_columns: [Vec<u64>],
+    column_to_measures: [Vec<u64>],
+) -> Vec<bool> {
+    let reach = ReachSet {
+        measures: Vec.filled(measures.len(), false)
+        columns: Vec.filled(index.locations.len(), false)
+    }
+    let pending_measures: Vec<u64> = []
+    let pending_columns: Vec<u64> = []
+    seed_non_visual_expression_roots(
+        model,
+        index,
+        measures,
+        measure_by_name,
+        mut reach,
+        mut pending_measures,
+        mut pending_columns,
+    )
+    close_reach(measures, column_to_columns, column_to_measures, mut reach, mut pending_measures, mut pending_columns)
+    reach.columns
+}
+
+priv fn trace_refs_and_calculations(
+    model: bloodpbi.model.SemanticModel,
+    graph: LineageGraph,
+    field_refs: [bloodpbi.model.FieldRef],
+    calculations: [bloodpbi.model.VisualCalculation],
+) -> ReachSet {
+    let reach = empty_reach(graph)
+    let pending_measures: Vec<u64> = []
+    let pending_columns: Vec<u64> = []
+
+    for reference in field_refs {
+        seed_field_ref(model, graph, reference, mut reach, mut pending_measures, mut pending_columns)
+    }
+    for calculation in calculations {
+        seed_dax_expression(
+            graph.index,
+            graph.measures,
+            graph.measure_by_name,
+            calculation.expression,
+            .Model,
+            mut reach,
+            mut pending_measures,
+            mut pending_columns,
+        )
+    }
+
+    close_reach(
+        graph.measures,
+        graph.column_to_columns,
+        graph.column_to_measures,
+        mut reach,
+        mut pending_measures,
+        mut pending_columns,
+    )
+    reach
+}
+
+priv fn seed_field_ref(
+    model: bloodpbi.model.SemanticModel,
+    graph: LineageGraph,
+    reference: bloodpbi.model.FieldRef,
+    mut reach: ReachSet,
+    mut pending_measures: Vec<u64>,
+    mut pending_columns: Vec<u64>,
+) {
+    if reference.table.is_empty() && reference.name.is_empty() { return }
+
+    match reference.kind {
+        .Column | .Aggregation => {
+            if find_column_number(graph.index, reference.table, reference.name) is .Some(col) {
+                enqueue_column(col, mut reach, mut pending_columns)
+            }
+        }
+        .Measure => {
+            enqueue_named_measure(graph, reference.table, reference.name, mut reach, mut pending_measures)
+        }
+        .HierarchyLevel => {
+            seed_hierarchy_level_columns(model, graph.index, reference, mut reach, mut pending_columns)
+        }
+        .Unknown => {
+            if find_column_number(graph.index, reference.table, reference.name) is .Some(col) {
+                enqueue_column(col, mut reach, mut pending_columns)
+            }
+            enqueue_named_measure(graph, reference.table, reference.name, mut reach, mut pending_measures)
+            seed_hierarchy_level_columns(model, graph.index, reference, mut reach, mut pending_columns)
+        }
+    }
+}
+
+priv fn enqueue_named_measure(
+    graph: LineageGraph,
+    table: str,
+    name: str,
+    mut reach: ReachSet,
+    mut pending_measures: Vec<u64>,
+) {
+    if name.is_empty() { return }
+    let candidates = graph.measure_by_name.positions(name)
+    let matched = false
+    for candidate in candidates {
+        if !table.is_empty() && bloodpbi.model.eq_ignore_ascii_case(graph.measures[candidate].table, table) {
+            enqueue_measure(candidate, mut reach, mut pending_measures)
+            matched = true
+        }
+    }
+    if !matched {
+        for candidate in candidates { enqueue_measure(candidate, mut reach, mut pending_measures) }
+    }
+}
+
+priv fn seed_hierarchy_level_columns(
+    model: bloodpbi.model.SemanticModel,
+    index: ModelIndex,
+    reference: bloodpbi.model.FieldRef,
+    mut reach: ReachSet,
+    mut pending_columns: Vec<u64>,
+) {
+    if index.tables.find(reference.table) is .Some(table_index) {
+        let table = model.tables[table_index]
+        for hierarchy in table.hierarchies {
+            let matches_hierarchy = reference.hierarchy.is_empty()
+                || bloodpbi.model.eq_ignore_ascii_case(hierarchy.name, reference.hierarchy)
+                || bloodpbi.model.eq_ignore_ascii_case(hierarchy.name, reference.name)
+            if !matches_hierarchy { continue }
+            for level in hierarchy.levels {
+                let matches_level = bloodpbi.model.eq_ignore_ascii_case(level.name, reference.name)
+                    || bloodpbi.model.eq_ignore_ascii_case(hierarchy.name, reference.name)
+                if matches_level && find_column_number(index, table.name, level.column) is .Some(col) {
+                    enqueue_column(col, mut reach, mut pending_columns)
+                }
+            }
+        }
+    }
+}
+
+priv fn seed_dax_expression(
+    index: ModelIndex,
+    measures: [MeasureNode],
+    measure_by_name: NameIndex,
+    expression: str,
+    context: DaxContext,
+    mut reach: ReachSet,
+    mut pending_measures: Vec<u64>,
+    mut pending_columns: Vec<u64>,
+) {
+    if expression.is_empty() { return }
+    for m_index in measures_read_by(measures, measure_by_name, expression) {
+        enqueue_measure(m_index, mut reach, mut pending_measures)
+    }
+    for col in columns_read_by(index, expression, context) {
+        enqueue_column(col, mut reach, mut pending_columns)
+    }
+}
+
+priv fn enqueue_measure(index: u64, mut reach: ReachSet, mut pending: Vec<u64>) {
+    if reach.measures[index] { return }
+    reach.measures[index] = true
+    pending.push(index)
+}
+
+priv fn enqueue_column(index: u64, mut reach: ReachSet, mut pending: Vec<u64>) {
+    if reach.columns[index] { return }
+    reach.columns[index] = true
+    pending.push(index)
+}
+
+priv fn close_reach(
+    measures: [MeasureNode],
+    column_to_columns: [Vec<u64>],
+    column_to_measures: [Vec<u64>],
+    mut reach: ReachSet,
+    mut pending_measures: Vec<u64>,
+    mut pending_columns: Vec<u64>,
+) {
+    while !pending_measures.is_empty() || !pending_columns.is_empty() {
+        while pending_measures.try_pop() is .Some(m_index) {
+            for next_m in measures[m_index].direct_measures {
+                enqueue_measure(next_m, mut reach, mut pending_measures)
+            }
+            for next_c in measures[m_index].direct_columns {
+                enqueue_column(next_c, mut reach, mut pending_columns)
+            }
+        }
+        while pending_columns.try_pop() is .Some(c_index) {
+            for next_c in column_to_columns[c_index] {
+                enqueue_column(next_c, mut reach, mut pending_columns)
+            }
+            for next_m in column_to_measures[c_index] {
+                enqueue_measure(next_m, mut reach, mut pending_measures)
+            }
+        }
+    }
+}

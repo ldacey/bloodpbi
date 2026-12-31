@@ -4,6 +4,7 @@ namespace bloodpbi.export
 /// Encodes an artifact as one JSON object. A part the artifact does not hold is null. Files are
 /// listed by path and size, and the raw mashup documents are left out, since queries hold their code.
 pub fn to_inspect_json(artifact: bloodpbi.model.Artifact) -> str {
+    let attribution = bloodpbi.audit.attribute_report(artifact)
     let json = new_json()
     open_json(mut json, '{')
     put_text(mut json, "kind", artifact.kind.as_str())
@@ -14,7 +15,7 @@ pub fn to_inspect_json(artifact: bloodpbi.model.Artifact) -> str {
         put_null(mut json, "semantic_model")
     }
     if artifact.report is .Some(report) {
-        put_object(mut json, "report") { mut json => put_report_fields(mut json, report) }
+        put_object(mut json, "report") { mut json => put_report_fields(mut json, report, attribution) }
     } else {
         put_null(mut json, "report")
     }
@@ -24,7 +25,9 @@ pub fn to_inspect_json(artifact: bloodpbi.model.Artifact) -> str {
         put_null(mut json, "mashup")
     }
     if artifact.storage is .Some(storage) {
-        put_object(mut json, "storage") { mut json => put_storage_fields(mut json, storage) }
+        put_object(mut json, "storage") { mut json =>
+            put_storage_fields(mut json, storage, artifact.report, attribution)
+        }
     } else {
         put_null(mut json, "storage")
     }
@@ -274,30 +277,50 @@ priv fn put_measure_fields(mut json: JsonWriter, measure: bloodpbi.model.Measure
     put_annotations(mut json, measure.annotations)
 }
 
-priv fn put_report_fields(mut json: JsonWriter, report: bloodpbi.model.Report) {
+priv fn put_report_fields(
+    mut json: JsonWriter,
+    report: bloodpbi.model.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+) {
     put_text(mut json, "name", report.name)
     put_text(mut json, "dataset_path", report.dataset_path)
     put_texts(mut json, "custom_visuals", report.custom_visuals)
     put_field_refs(mut json, report.field_refs)
-    put_objects(mut json, "pages", report.pages) { mut json, page =>
+    let page_indices: Vec<u64> = [index for index in 0..report.pages.len()]
+    put_objects(mut json, "pages", page_indices) { mut json, page_index =>
+        let page = report.pages[page_index]
+        let page_attr = attribution.pages[page_index]
         put_text(mut json, "id", page.id)
         put_text(mut json, "display_name", page.display_name)
+        put_text(mut json, "page_type", page.page_type)
+        put_text(mut json, "background_image", page.background_image)
+        put_text(mut json, "background_color", page.background_color)
         put_count(mut json, "ordinal", page.ordinal)
         put_real(mut json, "width", page.width)
         put_real(mut json, "height", page.height)
         put_flag(mut json, "is_hidden", page.is_hidden)
+        put_flag(mut json, "is_navigation_target", page.is_navigation_target)
         put_field_refs(mut json, page.field_refs)
-        put_objects(mut json, "visuals", page.visuals) { mut json, visual =>
+        let visual_indices: Vec<u64> = [index for index in 0..page.visuals.len()]
+        put_objects(mut json, "visuals", visual_indices) { mut json, visual_index =>
+            let visual = page.visuals[visual_index]
+            let visual_attr = page_attr.visuals[visual_index]
             put_text(mut json, "id", visual.id)
             put_text(mut json, "visual_type", visual.visual_type)
             put_text(mut json, "title", visual.title)
             put_text(mut json, "parent_group", visual.parent_group)
+            put_text(mut json, "image_path", visual.image_path)
+            put_text(mut json, "text_preview", visual.text_preview)
             put_real(mut json, "x", visual.x)
             put_real(mut json, "y", visual.y)
+            put_real(mut json, "page_x", visual_attr.page_x)
+            put_real(mut json, "page_y", visual_attr.page_y)
             put_real(mut json, "width", visual.width)
             put_real(mut json, "height", visual.height)
             put_real(mut json, "z", visual.z)
             put_flag(mut json, "is_hidden", visual.is_hidden)
+            put_flag(mut json, "is_effectively_hidden", visual_attr.is_effectively_hidden)
+            put_flag(mut json, "is_unhidden_by_bookmark", visual.is_unhidden_by_bookmark)
             put_field_refs(mut json, visual.field_refs)
             put_objects(mut json, "calculations", visual.calculations) { mut json, calculation =>
                 put_text(mut json, "name", calculation.name)
@@ -336,7 +359,12 @@ priv fn put_mashup_fields(mut json: JsonWriter, package: bloodpbi.model.MashupPa
     }
 }
 
-priv fn put_storage_fields(mut json: JsonWriter, storage: bloodpbi.model.StorageSummary) {
+priv fn put_storage_fields(
+    mut json: JsonWriter,
+    storage: bloodpbi.model.StorageSummary,
+    report: Option<bloodpbi.model.Report>,
+    attribution: bloodpbi.audit.ReportAttribution,
+) {
     put_text(mut json, "compression", storage.compression)
     put_count(mut json, "compressed_bytes", storage.compressed_bytes)
     put_count(mut json, "decompressed_abf_bytes", storage.decompressed_abf_bytes)
@@ -365,5 +393,26 @@ priv fn put_storage_fields(mut json: JsonWriter, storage: bloodpbi.model.Storage
             put_count(mut json, "rle_row_count", column.rle_row_count)
             put_flag(mut json, "has_nulls", column.has_nulls)
         }
+    }
+    if report is .Some(source_report) {
+        let page_indices: Vec<u64> = [index for index in 0..source_report.pages.len()]
+        put_objects(mut json, "pages", page_indices) { mut json, page_index =>
+            let page = source_report.pages[page_index]
+            let page_attr = attribution.pages[page_index]
+            put_text(mut json, "page_id", page.id)
+            put_count(mut json, "footprint_bytes", page_attr.footprint_bytes)
+            put_count(mut json, "exclusive_bytes", page_attr.exclusive_bytes)
+            let visual_indices: Vec<u64> = [index for index in 0..page.visuals.len()]
+            put_objects(mut json, "visuals", visual_indices) { mut json, visual_index =>
+                let visual = page.visuals[visual_index]
+                let visual_attr = page_attr.visuals[visual_index]
+                put_text(mut json, "visual_id", visual.id)
+                put_count(mut json, "footprint_bytes", visual_attr.footprint_bytes)
+                put_count(mut json, "exclusive_bytes", visual_attr.exclusive_bytes)
+            }
+        }
+    } else {
+        let empty_pages: Vec<u64> = []
+        put_objects(mut json, "pages", empty_pages) { _, _ => {} }
     }
 }

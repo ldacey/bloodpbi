@@ -111,6 +111,7 @@ pytest: cabi cli wasm vpax-oracle
         tests/test_phase2_rows.py
         tests/test_parquet_v2.py
         tests/test_arrow_c_stream.py
+        tests/test_report_layout_and_audit.py
         tests/test_benchmark_pbixray.py
     )
     if command -v uv >/dev/null 2>&1; then

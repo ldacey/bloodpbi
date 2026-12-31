@@ -135,6 +135,7 @@ pub fn to_audit_json(report: bloodpbi.audit.Report) -> str {
         put_count(mut json, "visuals", report.visual_count)
         put_count(mut json, "field_refs", report.field_ref_count)
         put_count(mut json, "unused_columns", report.unused_column_count)
+        put_count(mut json, "unused_measures", report.unused_measure_count)
         put_count(mut json, "errors", report.error_count)
         put_count(mut json, "warnings", report.warning_count)
         put_count(mut json, "infos", report.info_count)

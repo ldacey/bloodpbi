@@ -50,7 +50,9 @@ priv fn build_catalog_table(
         "partitions" => with_model(artifact) { model => partitions_catalog(source, model) },
         "roles" => with_model(artifact) { model => roles_catalog(source, model) },
         "mashup_queries" => mashup_queries_catalog(artifact),
-        "visuals" => with_report(artifact) { pages => visuals_catalog(source, pages) },
+        "visuals" => with_report(artifact) { report =>
+            visuals_catalog(source, report, bloodpbi.audit.attribute_report(artifact))
+        },
         "field_refs" => with_report(artifact) { pages => field_refs_catalog(source, pages) },
         "storage_footprints" => storage_catalog(artifact),
         "audit_findings" => findings_catalog(report),
@@ -281,7 +283,11 @@ priv fn queries_catalog(source: str, rows: Vec<bloodpbi.model.MashupQuery>) -> C
     }
 }
 
-priv fn visuals_catalog(source: str, report: bloodpbi.model.Report) -> CatalogTable {
+priv fn visuals_catalog(
+    source: str,
+    report: bloodpbi.model.Report,
+    attribution: bloodpbi.audit.ReportAttribution,
+) -> CatalogTable {
     let pages = report.pages
     let rows = list_members([page.visuals.len() for page in pages])
     CatalogTable {
@@ -303,6 +309,22 @@ priv fn visuals_catalog(source: str, report: bloodpbi.model.Report) -> CatalogTa
             real_column("z", rows, { row => pages[row.owner].visuals[row.item].z }),
             flag_column("is_hidden", rows, { row => pages[row.owner].visuals[row.item].is_hidden }),
             count_column("field_ref_count", rows, { row => pages[row.owner].visuals[row.item].field_refs.len() }),
+            text_column("page_type", rows, { row => pages[row.owner].page_type.clone() }),
+            real_column("page_width", rows, { row => pages[row.owner].width }),
+            real_column("page_height", rows, { row => pages[row.owner].height }),
+            real_column("page_x", rows, { row => attribution.pages[row.owner].visuals[row.item].page_x }),
+            real_column("page_y", rows, { row => attribution.pages[row.owner].visuals[row.item].page_y }),
+            flag_column("is_effectively_hidden", rows, { row =>
+                attribution.pages[row.owner].visuals[row.item].is_effectively_hidden
+            }),
+            text_column("image_path", rows, { row => pages[row.owner].visuals[row.item].image_path.clone() }),
+            text_column("text_preview", rows, { row => pages[row.owner].visuals[row.item].text_preview.clone() }),
+            count_column("footprint_bytes", rows, { row =>
+                attribution.pages[row.owner].visuals[row.item].footprint_bytes
+            }),
+            count_column("exclusive_bytes", rows, { row =>
+                attribution.pages[row.owner].visuals[row.item].exclusive_bytes
+            }),
         ]
     }
 }
