@@ -125,8 +125,8 @@ pub fn diff_artifacts(before: bloodpbi.model.Artifact, after: bloodpbi.model.Art
     )
     let measures = compare_objects(
         .Measure,
-        named_measures(before_model),
-        named_measures(after_model),
+        named_measures(before),
+        named_measures(after),
         changed_measure_properties,
     )
     let relationships = compare_objects(
@@ -266,16 +266,32 @@ priv fn named_columns(model: bloodpbi.model.SemanticModel) -> Vec<Named<bloodpbi
     columns
 }
 
-priv fn named_measures(model: bloodpbi.model.SemanticModel) -> Vec<Named<OwnedMeasure>> {
+priv fn named_measures(artifact: bloodpbi.model.Artifact) -> Vec<Named<OwnedMeasure>> {
     let measures: Vec<Named<OwnedMeasure>> = []
-    for table in model.tables {
-        for measure in table.measures {
-            measures.push(Named {
-                key: measure.name.clone()
-                label: "${table.name}[${measure.name}]"
-                path: "tables/${table.name}/measures/${measure.name}"
-                item: OwnedMeasure { table: table.name.clone(), measure: measure.clone() }
-            })
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    if artifact.semantic_model is .Some(model) {
+        for table in model.tables {
+            for measure in table.measures {
+                let _ = seen.insert(measure_catalog_key(table.name, measure.name))
+                measures.push(Named {
+                    key: measure.name.clone()
+                    label: "${table.name}[${measure.name}]"
+                    path: "tables/${table.name}/measures/${measure.name}"
+                    item: OwnedMeasure { table: table.name.clone(), measure: measure.clone() }
+                })
+            }
+        }
+    }
+    if artifact.report is .Some(report) {
+        for extension in report.extension_measures {
+            if seen.insert(measure_catalog_key(extension.table, extension.measure.name)) {
+                measures.push(Named {
+                    key: extension.measure.name.clone()
+                    label: "${extension.table}[${extension.measure.name}]"
+                    path: "report/extensions/tables/${extension.table}/measures/${extension.measure.name}"
+                    item: OwnedMeasure { table: extension.table.clone(), measure: extension.measure.clone() }
+                })
+            }
         }
     }
     measures
@@ -520,14 +536,25 @@ priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.mod
 }
 
 priv fn changed_visual_properties(before: bloodpbi.model.Visual, after: bloodpbi.model.Visual) -> Vec<str> {
+    let same_calculations = same_named_items(
+        before.calculations,
+        after.calculations,
+        { calculation => calculation.name.clone() },
+        { left, right => same_code(left.expression, right.expression) },
+    )
     list_changed([
         ("visual_type", before.visual_type == after.visual_type),
         ("title", before.title == after.title),
         ("parent_group", before.parent_group == after.parent_group),
+        ("image_path", before.image_path == after.image_path),
+        ("text_preview", before.text_preview == after.text_preview),
         ("position", before.x == after.x && before.y == after.y),
         ("size", before.width == after.width && before.height == after.height),
+        ("z", before.z == after.z),
         ("is_hidden", before.is_hidden == after.is_hidden),
+        ("is_unhidden_by_bookmark", before.is_unhidden_by_bookmark == after.is_unhidden_by_bookmark),
         ("field_refs", before.field_refs == after.field_refs),
+        ("calculations", same_calculations),
     ])
 }
 

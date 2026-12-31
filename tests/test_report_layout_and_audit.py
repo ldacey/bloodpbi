@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 from cabi_harness import (
     BloodPbiLibrary,
     audit_artifact,
+    diff_artifacts,
     export_catalog,
     inspect_artifact,
 )
@@ -365,3 +367,141 @@ def test_pbip_audit_detects_broken_dax_refs_unused_measures_and_hidden_only_colu
     assert cabi_report["counts"]["unused_measures"] == 1
     hidden_finding = next(finding for finding in cabi_report["findings"] if finding["rule_id"] == "hidden-only-column")
     assert hidden_finding["severity"] == "warning"
+
+
+def test_cli_version_flags_print_release_version(command_line_path: Path) -> None:
+    """The CLI reports the current release version on --version and -V with exit status 0.
+
+    Args:
+        command_line_path: Compiled CLI binary path.
+    """
+    for flag in ("--version", "-V"):
+        completed = subprocess.run(
+            [str(command_line_path), flag],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0
+        assert completed.stdout == "bloodpbi 0.3.0\n"
+        assert completed.stderr == ""
+
+
+def test_diff_detects_visual_z_assets_calculations_and_extension_measures(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    tmp_path: Path,
+) -> None:
+    """CLI and C ABI diff report visual z-order, assets, text preview, calculations, and extension measures.
+
+    Args:
+        library: Open C11 shared library.
+        command_line_path: Compiled CLI binary path.
+        tmp_path: Pytest temporary directory.
+    """
+
+    def write_report(
+        root: Path,
+        z_order: int,
+        image_name: str,
+        text_body: str,
+        calc_expr: str,
+        ext_expr: str,
+    ) -> Path:
+        (root / "definition" / "pages" / "p1" / "visuals" / "v1").mkdir(parents=True)
+        (root / "definition" / "report.json").write_text("{}", encoding="utf-8")
+        (root / "definition" / "pages" / "p1" / "page.json").write_text(
+            json.dumps({"name": "p1", "displayName": "Overview", "width": 1280, "height": 720}),
+            encoding="utf-8",
+        )
+        visual = {
+            "name": "v1",
+            "position": {"x": 10, "y": 20, "width": 200, "height": 100, "z": z_order},
+            "visual": {
+                "visualType": "textbox",
+                "objects": {
+                    "general": [
+                        {
+                            "properties": {
+                                "paragraphs": [{"textRuns": [{"value": text_body}]}],
+                                "imageUrl": {
+                                    "expr": {
+                                        "ResourcePackageItem": {
+                                            "PackageName": "RegisteredResources",
+                                            "ItemName": image_name,
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    ]
+                },
+                "query": {
+                    "queryState": {
+                        "Values": {
+                            "projections": [
+                                {
+                                    "field": {
+                                        "NativeVisualCalculation": {
+                                            "Language": "dax",
+                                            "Expression": calc_expr,
+                                            "Name": "RunningSales",
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            },
+        }
+        (root / "definition" / "pages" / "p1" / "visuals" / "v1" / "visual.json").write_text(
+            json.dumps(visual),
+            encoding="utf-8",
+        )
+        extensions = {
+            "entities": [
+                {
+                    "name": "Sales",
+                    "measures": [{"name": "ThinKPI", "expression": ext_expr}],
+                }
+            ]
+        }
+        (root / "definition" / "reportExtensions.json").write_text(json.dumps(extensions), encoding="utf-8")
+        return root
+
+    before_dir = write_report(
+        tmp_path / "before",
+        z_order=100,
+        image_name="logo_v1.png",
+        text_body="Summary v1",
+        calc_expr="RUNNINGSUM([Sales])",
+        ext_expr="SUM(Sales[Amount])",
+    )
+    after_dir = write_report(
+        tmp_path / "after",
+        z_order=250,
+        image_name="logo_v2.png",
+        text_body="Summary v2",
+        calc_expr="RUNNINGSUM([Sales]) * 2",
+        ext_expr="SUM(Sales[Amount]) * 2",
+    )
+
+    cli_diff = read_program_json(command_line_path, "diff", before_dir, after_dir)
+    assert cli_diff == diff_artifacts(library, before_dir, after_dir)
+    assert cli_diff["changes"] == [
+        {
+            "kind": "modified",
+            "object_type": "measure",
+            "object_name": "Sales[ThinKPI]",
+            "path": "report/extensions/tables/Sales/measures/ThinKPI",
+            "changed_properties": ["expression"],
+        },
+        {
+            "kind": "modified",
+            "object_type": "visual",
+            "object_name": "v1",
+            "path": "report/pages/p1/visuals/v1",
+            "changed_properties": ["image_path", "text_preview", "z", "calculations"],
+        },
+    ]

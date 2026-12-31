@@ -68,7 +68,7 @@ bloodpbi audit --fail-on-error fixtures/mit-samples/Adventure_Works_DW_2020.pbix
 echo $?
 ```
 
-`Adventure_Works_DW_2020.pbix` has `0` errors (`29` warnings and `2` info findings), so the command exits with status `0`. Running the same command on `Sales_and_Returns_201912.pbix` (which has `2` broken visual column references) exits with status `1`:
+`Adventure_Works_DW_2020.pbix` has zero error-level findings, so the command exits with status `0`. Running the same command on `Sales_and_Returns_201912.pbix` (which has broken visual column references) exits with status `1`:
 
 ```bash
 bloodpbi audit --fail-on-error fixtures/mit-samples/Sales_and_Returns_201912.pbix > /dev/null
@@ -232,7 +232,7 @@ rm -rf /tmp/bloodpbi-quickstart
 
 ## CLI Reference
 
-Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text. Subcommands write data or output paths to standard output and write errors prefixed with `bloodpbi:` to standard error.
+Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and `bloodpbi --version` (or `-V`) to print the release version (`bloodpbi 0.3.0`). Subcommands write data or output paths to standard output and write errors prefixed with `bloodpbi:` to standard error.
 
 ### Subcommands
 
@@ -253,7 +253,7 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text. Sub
 
 | Exit Code | Meaning | Typical Causes |
 |---|---|---|
-| `0` | Success | Command completed normally, `--help` was printed, `audit --fail-on-error` found zero `error`-severity findings (even with warnings or info findings), or standard output was closed early by a downstream reader such as `head` |
+| `0` | Success | Command completed normally, `--help` or `--version` was printed, `audit --fail-on-error` found zero `error`-severity findings (even with warnings or info findings), or standard output was closed early by a downstream reader such as `head` |
 | `1` | Audit error gate triggered | `audit --fail-on-error` completed with `counts.errors > 0` |
 | `2` | Invalid invocation, input, or output | Unknown flag or subcommand, missing or unreadable file, file exceeding size limits, unrecognized or ambiguous Power BI input, damaged archive, missing semantic model on `convert-tmdl` or `convert-bim`, missing row storage on `export-table`, unknown table or column name, `--batch-rows 0`, existing `<out-dir>/definition` directory, or Parquet export on a 0-column measure-only table |
 

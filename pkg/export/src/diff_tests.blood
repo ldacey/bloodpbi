@@ -237,3 +237,75 @@ test "diff detects calculation group, refresh policy, policyRange partition and 
         "modified column Sales[Amount] group_by_columns,extended_properties",
     ]
 }
+
+test "diff detects visual layout metadata, visual calculations, and report extension measures" {
+    let before = full_artifact()
+    let before_report = full_report()
+    before_report.pages[0].visuals[0].z = 100.0
+    before_report.pages[0].visuals[0].image_path = "Report/StaticResources/RegisteredResources/logo.png"
+    before_report.pages[0].visuals[0].text_preview = "Revenue Summary"
+    before_report.pages[0].visuals[0].calculations = [
+        bloodpbi.model.VisualCalculation { name: "RunningTotal", expression: "RUNNINGSUM([Amount])" },
+        bloodpbi.model.VisualCalculation { name: "MarginPct", expression: "[Margin] / [Amount]" },
+    ]
+    before_report.extension_measures = [
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure { name: "ThinMeasure", expression: "SUM(Sales[Amount])" }
+        },
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure { name: "Total \"Net\" Umsätze", expression: "SUM(Sales[Amount])" }
+        },
+    ]
+    before.report = .Some(before_report)
+
+    let normalized = full_artifact()
+    let normalized_report = full_report()
+    normalized_report.pages[0].visuals[0].z = 100.0
+    normalized_report.pages[0].visuals[0].image_path = "Report/StaticResources/RegisteredResources/logo.png"
+    normalized_report.pages[0].visuals[0].text_preview = "Revenue Summary"
+    normalized_report.pages[0].visuals[0].calculations = [
+        bloodpbi.model.VisualCalculation { name: "MarginPct", expression: "[Margin] / [Amount]\r\n" },
+        bloodpbi.model.VisualCalculation { name: "RunningTotal", expression: "  RUNNINGSUM([Amount])  " },
+    ]
+    normalized_report.extension_measures = [
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure { name: "ThinMeasure", expression: "SUM(Sales[Amount])\r\n" }
+        },
+    ]
+    normalized.report = .Some(normalized_report)
+    assert diff_artifacts(before, normalized).changes.is_empty()
+
+    let after = full_artifact()
+    let after_report = full_report()
+    after_report.pages[0].visuals[0].z = 250.0
+    after_report.pages[0].visuals[0].image_path = "Report/StaticResources/RegisteredResources/logo-v2.png"
+    after_report.pages[0].visuals[0].text_preview = "Updated Revenue Summary"
+    after_report.pages[0].visuals[0].is_unhidden_by_bookmark = true
+    after_report.pages[0].visuals[0].calculations = [
+        bloodpbi.model.VisualCalculation { name: "RunningTotal", expression: "RUNNINGSUM([Amount]) * 2" },
+        bloodpbi.model.VisualCalculation { name: "MarginPct", expression: "[Margin] / [Amount]" },
+    ]
+    after_report.extension_measures = [
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure { name: "ThinMeasure", expression: "SUM(Sales[Amount]) * 2" }
+        },
+        bloodpbi.model.ReportMeasure {
+            table: "Sales"
+            measure: bloodpbi.model.Measure { name: "AddedThin", expression: "COUNTROWS(Sales)" }
+        },
+    ]
+    after.report = .Some(after_report)
+
+    let diff = diff_artifacts(before, after)
+    assert change_labels(diff) == [
+        "modified measure Sales[ThinMeasure] expression",
+        "added measure Sales[AddedThin]",
+        "modified visual v1 image_path,text_preview,z,is_unhidden_by_bookmark,calculations",
+    ]
+    assert diff.changes[0].path == "report/extensions/tables/Sales/measures/ThinMeasure"
+    assert diff.changes[1].path == "report/extensions/tables/Sales/measures/AddedThin"
+}

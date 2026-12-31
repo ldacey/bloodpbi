@@ -435,10 +435,10 @@ Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`
 |---|---|---|---|
 | `table` | `table.name` | `<table_name>` | `name`, `description`, `data_category`, `is_hidden`, `is_private`, `partitions`, `hierarchies`, `calculation_items`, `calculation_group`, `refresh_policy` |
 | `column` | `<table.name>\n<column.name>` | `<table>[<column>]` | `name`, `kind`, `data_type`, `source_column`, `expression`, `description`, `format_string`, `display_folder`, `data_category`, `summarize_by`, `sort_by_column`, `is_hidden`, `is_key`, `is_nullable`, `group_by_columns`, `extended_properties` |
-| `measure` | `measure.name` (matched across tables) | `<table>[<measure>]` | `name`, `table`, `expression`, `description`, `format_string`, `format_string_expression`, `display_folder`, `data_type`, `is_hidden` |
+| `measure` | `measure.name` (matched across tables, including non-duplicate `report.extension_measures`) | `<table>[<measure>]` | `name`, `table`, `expression`, `description`, `format_string`, `format_string_expression`, `display_folder`, `data_type`, `is_hidden` |
 | `relationship` | `from_table[from_column] -> to_table[to_column]` | `from_table[from_column] -> to_table[to_column]` | `from_cardinality`, `to_cardinality`, `cross_filter`, `is_active`, `relies_on_referential_integrity` |
 | `role` | `role.name` | `<role_name>` | `name`, `description`, `model_permission`, `table_permissions`, `column_permissions`, `members` |
-| `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `position`, `size`, `is_hidden`, `field_refs` |
+| `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `image_path`, `text_preview`, `position`, `size`, `z`, `is_hidden`, `is_unhidden_by_bookmark`, `field_refs`, `calculations` |
 
 Because measures pair by `measure.name` across tables, moving a measure to a different display table reports one `modified` measure with `changed_properties: ["table"]` rather than a deletion and addition.
 
@@ -451,7 +451,7 @@ To avoid false positives when comparing `.pbix`, `.pbit`, `.pbip`, `model.bim`, 
 - **Auto-generated relationship names ignored**: relationships pair by their `from` and `to` table/column endpoints, so regenerated GUID names never trigger spurious diffs.
 - **Internal `rowNumber` columns excluded**: columns with `kind == rowNumber` (written only by the VertiPaq engine inside `.pbix` / ABF models) are skipped.
 - **Unknown measure data types ignored**: `Measure.data_type` compares equal when either side is `unknown`, because some formats omit inferred measure types.
-- **Code normalization**: DAX, M, and SQL expressions (on partitions, calculated columns, measures, format string expressions, calculation items, and RLS filters) ignore `\r\n` versus `\n` line endings and leading or trailing whitespace.
+- **Code normalization**: DAX, M, and SQL expressions (on partitions, calculated columns, measures, format string expressions, calculation items, visual calculations, and RLS filters) ignore `\r\n` versus `\n` line endings and leading or trailing whitespace.
 
 ### Storage Deltas
 

@@ -75,7 +75,7 @@ test "every command parses" {
     assert cli.parse<Command>(["diff", "a", "b"])? == .Diff { before_path: "a", after_path: "b" }
 }
 
-test "a refused command line has status 2 and help has status 0" {
+test "a refused command line has status 2 and help and version have status 0" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         assert run([]) == STATUS_REFUSED
         assert run(["inspect"]) == STATUS_REFUSED
@@ -84,6 +84,12 @@ test "a refused command line has status 2 and help has status 0" {
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert run(["--help"]) == STATUS_OK
         assert std.sys.Stdio.Capture.stdout_text()?.contains("export-catalog")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--version"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "bloodpbi 0.3.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["-V"]) == STATUS_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "bloodpbi 0.3.0\n"
     }
 }
 
