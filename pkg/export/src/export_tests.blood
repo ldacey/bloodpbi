@@ -583,3 +583,57 @@ test "visuals catalog exports z coordinate and measures catalog merges extension
     let thin_measures = build_catalog_table(thin, bloodpbi.audit.run(thin), "measures")?
     assert thin_measures.row_count == 2
 }
+
+test "dictionary hash index bounds collision probes and grows across table capacities" {
+    let table = new_dict_hash_slots()
+    let keys: Vec<u64> = []
+    for key in 0u64..600 {
+        let hash = std.hash.mix64(key)
+        let .Some((found, slot_or_code)) = probe_dict_slot(table, hash, { code => keys[code] == key }) else {
+            return assert false
+        }
+        assert !found
+        let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return assert false }
+        assert next == key.to_u32()
+        keys.push(key)
+    }
+    assert table.slots.len() == 2_048
+    for key in 0u64..600 {
+        let hash = std.hash.mix64(key)
+        let .Some((found, code)) = probe_dict_slot(table, hash, { entry => keys[entry] == key }) else {
+            return assert false
+        }
+        assert found && code == key
+    }
+
+    let colliding = new_dict_hash_slots()
+    let colliding_keys: Vec<u64> = []
+    let fixed_hash: u64 = 42
+    for key in 0..MAX_DICT_PROBES {
+        let .Some((found, slot_pos)) = probe_dict_slot(
+            colliding,
+            fixed_hash,
+            { code => colliding_keys[code] == key },
+        ) else {
+            return assert false
+        }
+        assert !found
+        let .Some(_) = insert_dict_slot(mut colliding, slot_pos, fixed_hash) else { return assert false }
+        colliding_keys.push(key)
+    }
+    assert probe_dict_slot(
+        colliding,
+        fixed_hash,
+        { code => colliding_keys[code] == MAX_DICT_PROBES },
+    ).is_none()
+
+    let dec_values: Vec<Option<i64>> = []
+    for row in 0u64..240 {
+        dec_values.push(.Some(((row % 80).to_i64() - 10) * 125_000))
+    }
+    let dec_array = decimal_array(dec_values) catch { _ => return assert false }
+    let .Primitive(dec_prim) = dec_array else { return assert false }
+    let dec_plan = build_decimal_array_dict(dec_prim, 240)
+    assert dec_plan.use_dict
+    assert dec_plan.dict_len == 80
+}

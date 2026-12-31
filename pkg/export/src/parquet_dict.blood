@@ -1,11 +1,28 @@
 /// Column-chunk dictionary builder and Parquet RLE_DICTIONARY hybrid index encoder.
 namespace bloodpbi.export
 
-/// Hashable 128-bit decimal key preserving exact two's complement representation.
-@derive(Copy, Eq, Hash)
+priv const INITIAL_DICT_SLOTS: u64 = 256
+priv const MAX_DICT_PROBES: u64 = 64
+priv const DICT_HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// Exact 128-bit decimal key preserving two's complement representation.
+@derive(Copy, Eq)
 priv struct DecimalKey {
     high: i64
     low: u64
+}
+
+/// Byte offset and length of one interned UTF-8 value inside `raw_dict`.
+@derive(Copy)
+priv struct DictByteSpan {
+    offset: u32
+    len: u32
+}
+
+/// Bounded-probe open-addressing hash table mapping interned entries to `u32` dictionary codes.
+priv struct DictHashSlots {
+    slots: Vec<u32>
+    hashes: Vec<u64>
 }
 
 /// Outcome of scanning a column chunk for dictionary encoding.
@@ -20,6 +37,73 @@ priv struct DictPlan {
 /// Returns a plan that falls back to PLAIN encoding.
 priv fn no_dict_plan() -> DictPlan {
     DictPlan { use_dict: false, bit_width: 0, dict_len: 0, raw_dict: [], indices: [] }
+}
+
+/// Allocates an empty power-of-two open-addressing slot index.
+priv fn new_dict_hash_slots() -> DictHashSlots {
+    DictHashSlots {
+        slots: Vec.filled(INITIAL_DICT_SLOTS, 0u32),
+        hashes: [],
+    }
+}
+
+/// Probes `table` using triangular numbers up to `MAX_DICT_PROBES`, returning `(true, code)` on hit,
+/// `(false, empty_slot)` on miss, or `.None` when adversarial collisions exceed the probe budget.
+priv fn probe_dict_slot(
+    table: DictHashSlots,
+    hash: u64,
+    matches_code: (u64) -> bool,
+) -> Option<(bool, u64)> {
+    let mask = table.slots.len() - 1
+    let pos = hash & mask
+    for step in 0..MAX_DICT_PROBES {
+        let stored = table.slots[pos]
+        if stored == 0 { return .Some((false, pos)) }
+        let code = (stored - 1).to_u64()
+        if table.hashes[code] == hash && matches_code(code) { return .Some((true, code)) }
+        pos = (pos + step + 1) & mask
+    }
+    .None
+}
+
+/// Inserts a new dictionary entry at `slot_pos` and doubles `slots` when load exceeds 50 percent.
+priv fn insert_dict_slot(mut table: DictHashSlots, slot_pos: u64, hash: u64) -> Option<u32> {
+    let code = table.hashes.len().to_u32()
+    table.slots[slot_pos] = code + 1
+    table.hashes.push(hash)
+    if table.hashes.len() * 2 > table.slots.len() && table.hashes.len() < MAX_DICT_ENTRIES {
+        if !grow_dict_slots(mut table) { return .None }
+    }
+    .Some(code)
+}
+
+/// Doubles `table.slots` and re-indexes existing hashes within `MAX_DICT_PROBES`.
+priv fn grow_dict_slots(mut table: DictHashSlots) -> bool {
+    let next_cap = table.slots.len() * 2
+    let next_mask = next_cap - 1
+    let next_slots: Vec<u32> = Vec.filled(next_cap, 0u32)
+    for entry in 0..table.hashes.len() {
+        let pos = table.hashes[entry] & next_mask
+        let placed = for step in 0..MAX_DICT_PROBES {
+            if next_slots[pos] == 0 {
+                next_slots[pos] = entry.to_u32() + 1
+                break true
+            }
+            pos = (pos + step + 1) & next_mask
+        } else {
+            false
+        }
+        if !placed { return false }
+    }
+    table.slots = move next_slots
+    true
+}
+
+/// Checks whether `target` equals the slice stored at `span` in `raw_dict`.
+priv fn span_matches(raw_dict: [u8], span: DictByteSpan, target: [u8]) -> bool {
+    if span.len.to_u64() != target.len() { return false }
+    let start = span.offset.to_u64()
+    std.bytes.eq(raw_dict[start..start + target.len()], target)
 }
 
 /// Minimum bit width required to represent indices in `0..dict_len`.
@@ -63,55 +147,64 @@ priv fn build_catalog_dict(values: ColumnValues, row_count: u64) -> DictPlan fai
 
 /// Builds a dictionary candidate for an integer catalog column.
 priv fn build_u64_catalog_dict(integers: [i64], row_count: u64) -> DictPlan {
-    let table: Map<u64, u32> = Map.new()
+    let table = new_dict_hash_slots()
+    let keys: Vec<u64> = []
     let raw_dict = std.bytes.Bytes.new()
     let indices: Vec<u32> = Vec.with_capacity(row_count)
     for row in 0..row_count {
         let bits = integers[row].to_u64()
-        let code = match table.lookup(bits) {
-            .Some(existing) => existing,
-            .None => {
-                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
-                    return no_dict_plan()
-                }
-                let next = table.len().to_u32()
-                table.insert(bits, next)
-                raw_dict.push_u64_le(bits)
-                next
+        let hash = std.hash.mix64(bits)
+        let .Some((found, slot_or_code)) = probe_dict_slot(table, hash, { code => keys[code] == bits }) else {
+            return no_dict_plan()
+        }
+        let code = if found {
+            slot_or_code.to_u32()
+        } else {
+            if keys.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
+                return no_dict_plan()
             }
+            let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return no_dict_plan() }
+            keys.push(bits)
+            raw_dict.push_u64_le(bits)
+            next
         }
         indices.push(code)
     }
-    finalize_dict_plan(row_count, table.len(), move raw_dict, move indices, row_count * 8)
+    finalize_dict_plan(row_count, keys.len(), move raw_dict, move indices, row_count * 8)
 }
 
 /// Builds a dictionary candidate for a floating-point catalog column using raw IEEE-754 bits.
 priv fn build_f64_catalog_dict(reals: [f64], row_count: u64) -> DictPlan {
-    let table: Map<u64, u32> = Map.new()
+    let table = new_dict_hash_slots()
+    let keys: Vec<u64> = []
     let raw_dict = std.bytes.Bytes.new()
     let indices: Vec<u32> = Vec.with_capacity(row_count)
     for row in 0..row_count {
         let bits = reals[row].to_bits()
-        let code = match table.lookup(bits) {
-            .Some(existing) => existing,
-            .None => {
-                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
-                    return no_dict_plan()
-                }
-                let next = table.len().to_u32()
-                table.insert(bits, next)
-                raw_dict.push_u64_le(bits)
-                next
+        let hash = std.hash.mix64(bits)
+        let .Some((found, slot_or_code)) = probe_dict_slot(table, hash, { code => keys[code] == bits }) else {
+            return no_dict_plan()
+        }
+        let code = if found {
+            slot_or_code.to_u32()
+        } else {
+            if keys.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
+                return no_dict_plan()
             }
+            let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return no_dict_plan() }
+            keys.push(bits)
+            raw_dict.push_u64_le(bits)
+            next
         }
         indices.push(code)
     }
-    finalize_dict_plan(row_count, table.len(), move raw_dict, move indices, row_count * 8)
+    finalize_dict_plan(row_count, keys.len(), move raw_dict, move indices, row_count * 8)
 }
 
-/// Builds a dictionary candidate for a text catalog column.
+/// Builds a dictionary candidate for a text catalog column without cloning strings.
 priv fn build_str_catalog_dict(texts: [str], row_count: u64) -> DictPlan fails { Error } {
-    let table: Map<str, u32> = Map.new()
+    let table = new_dict_hash_slots()
+    let first_rows: Vec<u64> = []
     let raw_dict = std.bytes.Bytes.new()
     let indices: Vec<u32> = Vec.with_capacity(row_count)
     let plain_bytes: u64 = 0
@@ -119,22 +212,25 @@ priv fn build_str_catalog_dict(texts: [str], row_count: u64) -> DictPlan fails {
         let text = texts[row]
         let prefix = text_length_prefix(text.len())?
         plain_bytes += 4 + text.len()
-        let code = match table.lookup(text) {
-            .Some(existing) => existing,
-            .None => {
-                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 4 + text.len() > MAX_DICT_BYTES {
-                    return no_dict_plan()
-                }
-                let next = table.len().to_u32()
-                table.insert(text.clone(), next)
-                raw_dict.push_u32_le(prefix)
-                raw_dict.push_str(text)
-                next
+        let hash = std.hash.mix64(text.hash())
+        let .Some((found, slot_or_code)) = probe_dict_slot(table, hash, { code => texts[first_rows[code]] == text }) else {
+            return no_dict_plan()
+        }
+        let code = if found {
+            slot_or_code.to_u32()
+        } else {
+            if first_rows.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 4 + text.len() > MAX_DICT_BYTES {
+                return no_dict_plan()
             }
+            let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return no_dict_plan() }
+            first_rows.push(row)
+            raw_dict.push_u32_le(prefix)
+            raw_dict.push_str(text)
+            next
         }
         indices.push(code)
     }
-    finalize_dict_plan(row_count, table.len(), move raw_dict, move indices, plain_bytes)
+    finalize_dict_plan(row_count, first_rows.len(), move raw_dict, move indices, plain_bytes)
 }
 
 /// Builds a dictionary candidate for an optional Arrow array column chunk.
@@ -155,34 +251,39 @@ priv fn build_array_dict(array: arrow.Array, row_count: u64) -> DictPlan fails {
 
 /// Builds a dictionary candidate for a 64-bit primitive Arrow array (Int64, Timestamp, Float64).
 priv fn build_u64_array_dict(numbers: arrow.PrimitiveArray, row_count: u64) -> DictPlan {
-    let table: Map<u64, u32> = Map.new()
+    let table = new_dict_hash_slots()
+    let keys: Vec<u64> = []
     let raw_dict = std.bytes.Bytes.new()
     let indices: Vec<u32> = Vec.with_capacity(row_count - numbers.null_count())
     let non_null: u64 = 0
     for row in 0..row_count {
         if !numbers.is_valid(row) { continue }
         let bits = numbers.u64_at(row)
-        let code = match table.lookup(bits) {
-            .Some(existing) => existing,
-            .None => {
-                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
-                    return no_dict_plan()
-                }
-                let next = table.len().to_u32()
-                table.insert(bits, next)
-                raw_dict.push_u64_le(bits)
-                next
+        let hash = std.hash.mix64(bits)
+        let .Some((found, slot_or_code)) = probe_dict_slot(table, hash, { code => keys[code] == bits }) else {
+            return no_dict_plan()
+        }
+        let code = if found {
+            slot_or_code.to_u32()
+        } else {
+            if keys.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 8 > MAX_DICT_BYTES {
+                return no_dict_plan()
             }
+            let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return no_dict_plan() }
+            keys.push(bits)
+            raw_dict.push_u64_le(bits)
+            next
         }
         indices.push(code)
         non_null += 1
     }
-    finalize_dict_plan(non_null, table.len(), move raw_dict, move indices, non_null * 8)
+    finalize_dict_plan(non_null, keys.len(), move raw_dict, move indices, non_null * 8)
 }
 
 /// Builds a dictionary candidate for a Decimal128 Arrow array using 16-byte big-endian values.
 priv fn build_decimal_array_dict(numbers: arrow.PrimitiveArray, row_count: u64) -> DictPlan {
-    let table: Map<DecimalKey, u32> = Map.new()
+    let table = new_dict_hash_slots()
+    let keys: Vec<DecimalKey> = []
     let raw_dict = std.bytes.Bytes.new()
     let indices: Vec<u32> = Vec.with_capacity(row_count - numbers.null_count())
     let non_null: u64 = 0
@@ -190,28 +291,32 @@ priv fn build_decimal_array_dict(numbers: arrow.PrimitiveArray, row_count: u64) 
         if !numbers.is_valid(row) { continue }
         let (low, high) = numbers.decimal128_at(row)
         let key = DecimalKey { high, low }
-        let code = match table.lookup(key) {
-            .Some(existing) => existing,
-            .None => {
-                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 16 > MAX_DICT_BYTES {
-                    return no_dict_plan()
-                }
-                let next = table.len().to_u32()
-                table.insert(key, next)
-                raw_dict.push_u64_be(high.to_u64())
-                raw_dict.push_u64_be(low)
-                next
+        let hash = std.hash.mix64(low ^ std.hash.mix64(high.to_u64() ^ DICT_HASH_SEED))
+        let .Some((found, slot_or_code)) = probe_dict_slot(table, hash, { code => keys[code] == key }) else {
+            return no_dict_plan()
+        }
+        let code = if found {
+            slot_or_code.to_u32()
+        } else {
+            if keys.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 16 > MAX_DICT_BYTES {
+                return no_dict_plan()
             }
+            let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return no_dict_plan() }
+            keys.push(key)
+            raw_dict.push_u64_be(high.to_u64())
+            raw_dict.push_u64_be(low)
+            next
         }
         indices.push(code)
         non_null += 1
     }
-    finalize_dict_plan(non_null, table.len(), move raw_dict, move indices, non_null * 16)
+    finalize_dict_plan(non_null, keys.len(), move raw_dict, move indices, non_null * 16)
 }
 
-/// Builds a dictionary candidate for a LargeUtf8 Arrow binary array.
+/// Builds a dictionary candidate for a LargeUtf8 Arrow binary array without per-row allocations.
 priv fn build_binary_array_dict(texts: arrow.BinaryArray, row_count: u64) -> DictPlan fails { Error } {
-    let table: Map<Vec<u8>, u32> = Map.new()
+    let table = new_dict_hash_slots()
+    let spans: Vec<DictByteSpan> = []
     let raw_dict = std.bytes.Bytes.new()
     let indices: Vec<u32> = Vec.with_capacity(row_count - texts.null_count())
     let non_null: u64 = 0
@@ -221,24 +326,31 @@ priv fn build_binary_array_dict(texts: arrow.BinaryArray, row_count: u64) -> Dic
         let bytes = texts.bytes_at(row)
         let prefix = text_length_prefix(bytes.len())?
         plain_bytes += 4 + bytes.len()
-        let key = bytes.to_vec()
-        let code = match table.lookup(key) {
-            .Some(existing) => existing,
-            .None => {
-                if table.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 4 + bytes.len() > MAX_DICT_BYTES {
-                    return no_dict_plan()
-                }
-                let next = table.len().to_u32()
-                table.insert(move key, next)
-                raw_dict.push_u32_le(prefix)
-                raw_dict.push_bytes(bytes)
-                next
+        let hash = std.hash.wyhash(bytes, DICT_HASH_SEED)
+        let .Some((found, slot_or_code)) = probe_dict_slot(
+            table,
+            hash,
+            { code => span_matches(raw_dict.view_of(), spans[code], bytes) },
+        ) else {
+            return no_dict_plan()
+        }
+        let code = if found {
+            slot_or_code.to_u32()
+        } else {
+            if spans.len() >= MAX_DICT_ENTRIES || raw_dict.len() + 4 + bytes.len() > MAX_DICT_BYTES {
+                return no_dict_plan()
             }
+            let .Some(next) = insert_dict_slot(mut table, slot_or_code, hash) else { return no_dict_plan() }
+            raw_dict.push_u32_le(prefix)
+            let offset = raw_dict.len().to_u32()
+            raw_dict.push_bytes(bytes)
+            spans.push(DictByteSpan { offset, len: prefix })
+            next
         }
         indices.push(code)
         non_null += 1
     }
-    finalize_dict_plan(non_null, table.len(), move raw_dict, move indices, plain_bytes)
+    finalize_dict_plan(non_null, spans.len(), move raw_dict, move indices, plain_bytes)
 }
 
 /// Encodes non-null dictionary indices using Parquet RLE_DICTIONARY hybrid RLE and bit-packing.
