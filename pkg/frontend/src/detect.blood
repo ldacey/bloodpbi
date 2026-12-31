@@ -14,6 +14,7 @@ priv fn detect_kind(path: str, bytes: [u8]) -> Option<bloodpbi.model.ArtifactKin
     if name == "daxmodel.json" { return .Some(.Vpax) }
     if name.ends_with(".mashup") || name == "datamashup" { return .Some(.DataMashup) }
     if name.ends_with(".pq") || name == "model.json" { return .Some(.Dataflow) }
+    if name.ends_with(".rdl") { return .Some(.Rdl) }
     detect_text_kind(bytes)
 }
 
@@ -38,9 +39,17 @@ priv fn is_mashup_stream(bytes: [u8]) -> bool {
 
 /// The kind of an XML, JSON or Power Query M section document, by its root structure.
 priv fn detect_text_kind(bytes: [u8]) -> Option<bloodpbi.model.ArtifactKind> {
-    let text = bloodpbi.model.decode_text_auto(bytes) catch { bloodpbi.model.DecodeError { .. } => return .None }
+    let text = bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { .. } => {
+            return if bloodpbi.rdl.is_rdl_bytes(bytes) { .Some(.Rdl) } else { .None }
+        }
+    }
     let start = text.trim_view()
-    if start.starts_with("<") { return if text.contains("<DataMashup") { .Some(.DataMashup) } else { .None } }
+    if start.starts_with("<") {
+        if text.contains("<DataMashup") { return .Some(.DataMashup) }
+        if bloodpbi.rdl.is_rdl_xml(text) { return .Some(.Rdl) }
+        return .None
+    }
     if start.starts_with("{") {
         let document = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
         let root = document.root()

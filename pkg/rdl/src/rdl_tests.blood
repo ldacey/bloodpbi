@@ -1,0 +1,508 @@
+/// Unit and seeded property tests for the [MS-RDL] Paginated Report decoder.
+namespace bloodpbi.rdl
+
+priv const RDL_2016_SAMPLE: str = r#"<?xml version="1.0" encoding="utf-8"?>
+<Report xmlns="http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition"
+        xmlns:rd="http://schemas.microsoft.com/SQLServer/reporting/reportdesigner">
+  <DataSources>
+    <DataSource Name="SqlWarehouse">
+      <ConnectionProperties>
+        <DataProvider>SQL</DataProvider>
+        <ConnectString>Data Source=sql01;Initial Catalog=SalesDW</ConnectString>
+      </ConnectionProperties>
+    </DataSource>
+    <DataSource Name="SemanticDataset">
+      <ConnectionProperties>
+        <DataProvider>PBIDATASET</DataProvider>
+        <ConnectString>Data Source=pbiazure://api.powerbi.com</ConnectString>
+      </ConnectionProperties>
+    </DataSource>
+    <DataSource Name="SharedCorp">
+      <DataSourceReference>/Data Sources/SharedCorp</DataSourceReference>
+    </DataSource>
+  </DataSources>
+  <DataSets>
+    <DataSet Name="SalesDS">
+      <Query>
+        <DataSourceName>SqlWarehouse</DataSourceName>
+        <CommandText>SELECT OrderId, RegionId, UnitPrice, Qty, UnusedNote FROM dbo.Sales</CommandText>
+      </Query>
+      <Fields>
+        <Field Name="OrderId">
+          <DataField>OrderId</DataField>
+          <rd:TypeName>System.Int32</rd:TypeName>
+        </Field>
+        <Field Name="RegionId">
+          <DataField>RegionId</DataField>
+          <rd:TypeName>System.Guid</rd:TypeName>
+        </Field>
+        <Field Name="UnitPrice">
+          <DataField>UnitPrice</DataField>
+          <rd:TypeName>System.Decimal</rd:TypeName>
+        </Field>
+        <Field Name="Qty">
+          <DataField>Qty</DataField>
+          <rd:TypeName>System.Int64</rd:TypeName>
+        </Field>
+        <Field Name="LineTotal">
+          <Value>=Fields!UnitPrice.Value * Fields("Qty").Value</Value>
+          <rd:TypeName>System.Double</rd:TypeName>
+        </Field>
+        <Field Name="GrandTotal">
+          <Value>=Fields!LineTotal.Value * 1.1</Value>
+          <rd:TypeName>System.Decimal</rd:TypeName>
+        </Field>
+        <Field Name="UnusedNote">
+          <DataField>UnusedNote</DataField>
+          <rd:TypeName>System.String</rd:TypeName>
+        </Field>
+      </Fields>
+    </DataSet>
+    <DataSet Name="LookupDS">
+      <Query>
+        <DataSourceName>SemanticDataset</DataSourceName>
+        <CommandText>
+          -- Leading comment before DAX query
+          EVALUATE SUMMARIZECOLUMNS(Region[Id], Region[RegionName])
+        </CommandText>
+      </Query>
+      <Fields>
+        <Field Name="Id">
+          <DataField>Region[Id]</DataField>
+          <rd:TypeName>System.Guid</rd:TypeName>
+        </Field>
+        <Field Name="RegionName">
+          <DataField>Region[RegionName]</DataField>
+          <rd:TypeName>System.String</rd:TypeName>
+        </Field>
+      </Fields>
+    </DataSet>
+    <DataSet Name="CubeDS">
+      <Query>
+        <DataSourceName>SemanticDataset</DataSourceName>
+        <CommandText>SELECT {[Measures].[Revenue]} ON COLUMNS FROM [Model]</CommandText>
+      </Query>
+      <Fields>
+        <Field Name="Revenue">
+          <DataField>Revenue</DataField>
+          <rd:TypeName>System.Decimal</rd:TypeName>
+        </Field>
+      </Fields>
+    </DataSet>
+    <DataSet Name="ProcDS">
+      <Query>
+        <DataSourceName>SqlWarehouse</DataSourceName>
+        <CommandType>StoredProcedure</CommandType>
+        <CommandText>dbo.usp_GetPeriods</CommandText>
+      </Query>
+      <Fields>
+        <Field Name="PeriodKey">
+          <DataField>PeriodKey</DataField>
+          <rd:TypeName>System.DateTime</rd:TypeName>
+        </Field>
+        <Field Name="PeriodLabel">
+          <DataField>PeriodLabel</DataField>
+          <rd:TypeName>System.String</rd:TypeName>
+        </Field>
+      </Fields>
+    </DataSet>
+    <DataSet Name="SharedDS">
+      <SharedDataSet>
+        <SharedDataSetReference>/Datasets/SharedSales</SharedDataSetReference>
+      </SharedDataSet>
+      <Fields>
+        <Field Name="Flag">
+          <DataField>Flag</DataField>
+          <rd:TypeName>System.Boolean</rd:TypeName>
+        </Field>
+        <Field Name="Blob">
+          <DataField>Blob</DataField>
+          <rd:TypeName>System.Byte[]</rd:TypeName>
+        </Field>
+      </Fields>
+    </DataSet>
+  </DataSets>
+  <ReportParameters>
+    <ReportParameter Name="Period">
+      <ValidValues>
+        <DataSetReference>
+          <DataSetName>ProcDS</DataSetName>
+          <ValueField>PeriodKey</ValueField>
+          <LabelField>PeriodLabel</LabelField>
+        </DataSetReference>
+      </ValidValues>
+    </ReportParameter>
+  </ReportParameters>
+  <ReportSections>
+    <ReportSection>
+      <Body>
+        <Height>4in</Height>
+        <Style>
+          <BackgroundColor>#F5F5F5</BackgroundColor>
+          <BackgroundImage>
+            <Value>assets/watermark.png</Value>
+          </BackgroundImage>
+        </Style>
+        <ReportItems>
+          <Textbox Name="HeaderTitle">
+            <Left>0.5in</Left>
+            <Top>2.54cm</Top>
+            <Width>72pt</Width>
+            <Height>6pc</Height>
+            <ZIndex>3</ZIndex>
+            <Paragraphs>
+              <Paragraph>
+                <TextRuns>
+                  <TextRun>
+                    <Value>Quarterly Sales Summary</Value>
+                  </TextRun>
+                </TextRuns>
+              </Paragraph>
+            </Paragraphs>
+          </Textbox>
+          <Rectangle Name="ContainerRect">
+            <Left>1in</Left>
+            <Top>25.4mm</Top>
+            <Width>5in</Width>
+            <Height>3in</Height>
+            <Visibility>
+              <Hidden>true</Hidden>
+            </Visibility>
+            <ReportItems>
+              <Tablix Name="SalesTable">
+                <DataSetName>SalesDS</DataSetName>
+                <Left>0.5in</Left>
+                <Top>0.25in</Top>
+                <Width>4in</Width>
+                <Height>2in</Height>
+                <Filters>
+                  <Filter>
+                    <FilterExpression>=Fields!OrderId.Value</FilterExpression>
+                  </Filter>
+                </Filters>
+                <SortExpressions>
+                  <SortExpression>
+                    <Value>=Fields!GrandTotal.Value</Value>
+                  </SortExpression>
+                </SortExpressions>
+                <TablixBody>
+                  <TablixRows>
+                    <TablixRow>
+                      <TablixCells>
+                        <TablixCell>
+                          <CellContents>
+                            <Textbox Name="CellTotal">
+                              <Style>
+                                <Color>=IIf(Fields!GrandTotal.Value &gt; 0, "Black", "Red")</Color>
+                              </Style>
+                              <Paragraphs>
+                                <Paragraph>
+                                  <TextRuns>
+                                    <TextRun>
+                                      <Value>=Lookup(Fields!RegionId.Value, Fields!Id.Value, Fields!RegionName.Value, "LookupDS") &amp; " Fields!Ignored.Value " &amp; Sum(Fields!Revenue.Value, "CubeDS")</Value>
+                                    </TextRun>
+                                  </TextRuns>
+                                </Paragraph>
+                              </Paragraphs>
+                            </Textbox>
+                          </CellContents>
+                        </TablixCell>
+                      </TablixCells>
+                    </TablixRow>
+                  </TablixRows>
+                </TablixBody>
+              </Tablix>
+              <Image Name="LogoImage">
+                <Left>0in</Left>
+                <Top>0in</Top>
+                <Value>images/logo.png</Value>
+              </Image>
+              <Image Name="EmbeddedDataUri">
+                <Left>1in</Left>
+                <Top>0in</Top>
+                <Value>data:image/png;base64,AAAA</Value>
+              </Image>
+              <Subreport Name="DetailSub">
+                <ReportName>OrderDetails</ReportName>
+              </Subreport>
+              <CustomReportItem Name="MapWidget">
+                <Type>EsriMap</Type>
+              </CustomReportItem>
+            </ReportItems>
+          </Rectangle>
+          <Chart Name="RevenueChart">
+            <DataSetName>CubeDS</DataSetName>
+            <ChartTitles>
+              <ChartTitle Name="Default">
+                <Caption>Revenue Trend</Caption>
+              </ChartTitle>
+            </ChartTitles>
+            <Visibility>
+              <Hidden>=Fields!Revenue.Value = 0</Hidden>
+            </Visibility>
+          </Chart>
+        </ReportItems>
+      </Body>
+      <Width>8.5in</Width>
+      <Page>
+        <PageWidth>8.5in</PageWidth>
+        <PageHeight>11in</PageHeight>
+        <Style>
+          <BackgroundColor>White</BackgroundColor>
+        </Style>
+      </Page>
+    </ReportSection>
+  </ReportSections>
+</Report>"#
+
+priv const RDL_2008_PREFIXED: str = r#"<?xml version="1.0" encoding="utf-8"?>
+<r:Report xmlns:r="http://schemas.microsoft.com/sqlserver/reporting/2008/01/reportdefinition"
+          xmlns:rd="http://schemas.microsoft.com/SQLServer/reporting/reportdesigner">
+  <r:DataSets>
+    <r:DataSet Name="OnlyDS">
+      <r:Query>
+        <r:DataSourceName>DS</r:DataSourceName>
+        <r:CommandText>SELECT Customer FROM Customers</r:CommandText>
+      </r:Query>
+      <r:Fields>
+        <r:Field Name="Customer">
+          <r:DataField>Customer</r:DataField>
+          <rd:TypeName>System.String</rd:TypeName>
+        </r:Field>
+      </r:Fields>
+    </r:DataSet>
+  </r:DataSets>
+  <r:Body>
+    <r:Height>3in</r:Height>
+    <r:ReportItems>
+      <r:Textbox Name="SoloBox">
+        <r:Left>1in</r:Left>
+        <r:Top>2in</r:Top>
+        <r:Paragraphs>
+          <r:Paragraph>
+            <r:TextRuns>
+              <r:TextRun>
+                <r:Value>=Fields!Customer.Value</r:Value>
+              </r:TextRun>
+            </r:TextRuns>
+          </r:Paragraph>
+        </r:Paragraphs>
+      </r:Textbox>
+    </r:ReportItems>
+  </r:Body>
+  <r:Width>6.5in</r:Width>
+  <r:Page>
+    <r:PageHeight>9in</r:PageHeight>
+    <r:PageWidth>6.5in</r:PageWidth>
+  </r:Page>
+</r:Report>"#
+
+priv fn encode_utf16be(text: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(text)
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2 + 2)
+    bytes.push_u16_be(0xFEFF)
+    for unit in units {
+        bytes.push_u16_be(unit)
+    }
+    bytes
+}
+
+test "is_rdl_xml recognizes default, prefixed and unnamespaced RDL documents and rejects others" {
+    assert is_rdl_xml(RDL_2016_SAMPLE)
+    assert is_rdl_xml(RDL_2008_PREFIXED)
+    assert is_rdl_xml("<Report><DataSets/><Body/></Report>")
+    assert is_rdl_xml("<?xml version=\"1.0\"?><Report><ReportSections/></Report>")
+    assert !is_rdl_xml("<Report/>")
+    assert !is_rdl_xml("<Report xmlns=\"http://example.com/other\"><Body/></Report>")
+    assert !is_rdl_xml("<Report><Unrelated/></Report>")
+    assert !is_rdl_xml("<DataMashup/>")
+    assert !is_rdl_xml("not xml")
+    assert !is_rdl_xml("")
+}
+
+test "parse_bytes decodes RDL 2016 data sources, datasets, dialects, parameters and layout" {
+    let decoded = parse_bytes("reports/Quarterly.RDL", RDL_2016_SAMPLE)?
+    assert decoded.report.name == "Quarterly"
+
+    let .Some(model) = decoded.semantic_model else { return assert false }
+    assert model.data_sources.len() == 3
+    assert model.data_sources[0].provider == "SQL"
+    assert model.data_sources[0].kind == "provider"
+    assert model.data_sources[2].kind == "reference"
+    assert model.data_sources[2].connection_string == "/Data Sources/SharedCorp"
+
+    assert model.tables.len() == 5
+    let sales = model.tables[0]
+    assert sales.name == "SalesDS"
+    assert sales.partitions[0].kind is .Query
+    assert sales.partitions[0].mode is .DirectQuery
+    assert sales.partitions[0].query_language == "tsql"
+    assert sales.columns[0].data_type is .Int64
+    assert sales.columns[1].data_type is .String
+    assert sales.columns[2].data_type is .Decimal
+    assert sales.columns[4].kind is .Calculated
+    assert sales.columns[4].expression == ""
+    assert sales.columns[4].data_type is .Double
+
+    assert model.tables[1].partitions[0].query_language == "dax"
+    assert model.tables[2].partitions[0].query_language == "mdx"
+    assert model.tables[3].partitions[0].query_language == "storedProcedure"
+    assert model.tables[4].partitions[0].kind is .Entity
+    assert model.tables[4].partitions[0].entity_name == "/Datasets/SharedSales"
+    assert model.tables[4].columns[0].data_type is .Boolean
+    assert model.tables[4].columns[1].data_type is .Binary
+
+    let param_names = ["${r.origin.as_str()}:${r.table}.${r.name}" for r in decoded.report.field_refs]
+    assert param_names == ["reportFilter:ProcDS.PeriodKey", "reportFilter:ProcDS.PeriodLabel"]
+
+    assert decoded.report.pages.len() == 1
+    let page = decoded.report.pages[0]
+    assert page.id == "Section1"
+    assert page.display_name == "Section 1"
+    assert page.width == 816.0
+    assert page.height == 1056.0
+    assert page.background_color == "White"
+    assert page.background_image == "assets/watermark.png"
+
+    assert [v.id.clone() for v in page.visuals] == [
+        "HeaderTitle",
+        "ContainerRect",
+        "SalesTable",
+        "LogoImage",
+        "EmbeddedDataUri",
+        "DetailSub",
+        "MapWidget",
+        "RevenueChart",
+    ]
+    assert page.visuals[0].text_preview == "Quarterly Sales Summary"
+    assert page.visuals[0].x == 48.0
+    assert page.visuals[0].y == 96.0
+    assert page.visuals[0].width == 96.0
+    assert page.visuals[0].height == 96.0
+    assert page.visuals[0].z == 3.0
+
+    assert page.visuals[1].visual_type == "group"
+    assert page.visuals[1].is_hidden
+    assert page.visuals[2].parent_group == "ContainerRect"
+    assert page.visuals[2].visual_type == "tablix"
+
+    let tablix_refs = ["${r.origin.as_str()}:${r.table}.${r.name}" for r in page.visuals[2].field_refs]
+    assert tablix_refs.contains("visualFilter:SalesDS.OrderId")
+    assert tablix_refs.contains("sort:SalesDS.GrandTotal")
+    assert tablix_refs.contains("sort:SalesDS.LineTotal")
+    assert tablix_refs.contains("sort:SalesDS.UnitPrice")
+    assert tablix_refs.contains("sort:SalesDS.Qty")
+    assert tablix_refs.contains("formatting:SalesDS.GrandTotal")
+    assert tablix_refs.contains("projection:SalesDS.RegionId")
+    assert tablix_refs.contains("projection:LookupDS.Id")
+    assert tablix_refs.contains("projection:LookupDS.RegionName")
+    assert tablix_refs.contains("projection:CubeDS.Revenue")
+    assert !tablix_refs.any({ item => item.contains("Ignored") })
+
+    assert page.visuals[3].image_path == "images/logo.png"
+    assert page.visuals[4].image_path == ""
+    assert page.visuals[5].title == "OrderDetails"
+    assert page.visuals[6].visual_type == "EsriMap"
+    assert page.visuals[7].title == "Revenue Trend"
+    assert !page.visuals[7].is_hidden
+}
+
+test "parse_bytes handles prefixed RDL 2008, sole dataset binding, UTF-16LE and UTF-16BE" {
+    let utf8_decoded = parse_bytes("Legacy.rdl", RDL_2008_PREFIXED)?
+    let utf16le_decoded = parse_bytes("Legacy.rdl", bloodpbi.model.encode_utf16le(RDL_2008_PREFIXED))?
+    let utf16be_decoded = parse_bytes("Legacy.rdl", encode_utf16be(RDL_2008_PREFIXED))?
+    assert utf8_decoded == utf16le_decoded
+    assert utf8_decoded == utf16be_decoded
+    assert utf8_decoded.report.pages.len() == 1
+    assert utf8_decoded.report.pages[0].visuals[0].field_refs == [bloodpbi.model.FieldRef {
+        kind: .Column
+        origin: .Projection
+        table: "OnlyDS"
+        name: "Customer"
+    }]
+}
+
+test "calculated field cycles terminate safely and empty reports have no semantic model" {
+    let cyclic = r#"<Report xmlns="http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition">
+      <DataSets>
+        <DataSet Name="LoopDS">
+          <Fields>
+            <Field Name="A"><Value>=Fields!B.Value</Value></Field>
+            <Field Name="B"><Value>=Fields!A.Value</Value></Field>
+          </Fields>
+        </DataSet>
+      </DataSets>
+      <Body><ReportItems>
+        <Textbox Name="T"><Paragraphs><Paragraph><TextRuns><TextRun><Value>=Fields!A.Value</Value></TextRun></TextRuns></Paragraph></Paragraphs></Textbox>
+      </ReportItems></Body>
+    </Report>"#
+    let decoded = parse_bytes("Cycle.rdl", cyclic)?
+    let refs = decoded.report.pages[0].visuals[0].field_refs
+    assert [r.name.clone() for r in refs] == ["A", "B"]
+
+    let empty_report = parse_bytes("Blank.rdl", "<Report/>")?
+    assert empty_report.semantic_model is .None
+    assert empty_report.report.pages.is_empty()
+}
+
+test "query dialect classifier distinguishes storedProcedure, tableDirect, dax, mdx and tsql" {
+    assert classify_query("StoredProcedure", "SQL", "dbo.MyProc") == "storedProcedure"
+    assert classify_query("TableDirect", "SQL", "dbo.Orders") == "tableDirect"
+    assert classify_query("Text", "PBIDATASET", "/* c */ DEFINE MEASURE X = 1 EVALUATE T") == "dax"
+    assert classify_query("Text", "SQL", "// c\nEVALUATE SUMMARIZECOLUMNS(T[A])") == "dax"
+    assert classify_query("Text", "PBIDATASET", "SELECT [Measures].[A] FROM [Model]") == "mdx"
+    assert classify_query("Text", "MSOLAP", "SELECT [Measures].[A] FROM [Model]") == "mdx"
+    assert classify_query("Text", "SQL", "WITH MEMBER [Measures].[X] AS 1 SELECT [Measures].[X] ON 0 FROM [C]") == "mdx"
+    assert classify_query("Text", "SQL", "SELECT {[Measures].[X]} ON AXIS(0) FROM [Cube]") == "mdx"
+    assert classify_query("Text", "SQL", "SELECT 'ON COLUMNS' AS Label FROM Orders") == "tsql"
+    assert classify_query("Text", "SQL", "SELECT * FROM Orders JOIN Items ON Orders.Id = Items.OrderId") == "tsql"
+}
+
+test "parse_bytes fails closed on malformed, truncated, non-RDL and overly deep XML" {
+    assert (try parse_bytes("a.rdl", b"\xFF\xFE<")).err() is .Some(Error { kind: .InvalidText, .. })
+    assert (try parse_bytes("a.rdl", "<NotAReport/>")).err() is .Some(Error { kind: .NotRdl, .. })
+    assert (try parse_bytes("a.rdl", "")).err() is .Some(Error { kind: .NotRdl, .. })
+    assert (try parse_bytes("a.rdl", "<Report><Body></Report>")).err() is .Some(Error { kind: .InvalidXml, .. })
+    assert (try parse_bytes("a.rdl", "<Report><Body>")).err() is .Some(Error { kind: .Truncated, .. })
+    assert (try parse_bytes("a.rdl", "<Report/><Extra/>")).err() is .Some(Error { kind: .InvalidXml, .. })
+
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("<Report>")
+    for _ in 0..MAX_XML_DEPTH { deep.push_str("<A>") }
+    for _ in 0..MAX_XML_DEPTH { deep.push_str("</A>") }
+    deep.push_str("</Report>")
+    assert (try parse_bytes("deep.rdl", deep)).err() is .Some(Error { kind: .DepthExceeded, .. })
+}
+
+@overflow(wrap)
+priv fn next_prng(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state
+}
+
+test "mutated and truncated RDL byte slices fail closed or decode without trapping" (seed: u64) {
+    let source = std.bytes.of_str(RDL_2016_SAMPLE)
+    let state = seed + 1
+    let cut = next_prng(mut state) % source.len()
+    let truncated = source[..cut].to_vec()
+    assert (try parse_bytes("cut.rdl", truncated)).is_err()
+
+    let mutated = source.clone()
+    for _ in 0..8 {
+        let value = next_prng(mut state)
+        let at = value % mutated.len()
+        mutated[at] ^= (1 + (value >> 16) % 255).to_u8()
+    }
+    let outcome = try parse_bytes("mutated.rdl", mutated)
+    let _ = is_rdl_bytes(mutated)
+    assert outcome.is_ok() || outcome.is_err()
+
+    let random_len = next_prng(mut state) % 128
+    let random_bytes: Vec<u8> = Vec.with_capacity(random_len)
+    for _ in 0..random_len {
+        random_bytes.push((next_prng(mut state) >> 24).to_u8())
+    }
+    let random_outcome = try parse_bytes("random.rdl", random_bytes)
+    let _ = is_rdl_bytes(random_bytes)
+    assert random_outcome.is_ok() || random_outcome.is_err()
+}

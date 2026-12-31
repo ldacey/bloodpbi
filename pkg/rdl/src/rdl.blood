@@ -1,0 +1,1401 @@
+/// Decodes [MS-RDL] Power BI Paginated Reports into the canonical semantic model and report types.
+namespace bloodpbi.rdl
+
+/// The decoded paginated report and its optional dataset/data-source model.
+@derive(Eq, Show)
+pub struct Decoded {
+    pub semantic_model: Option<bloodpbi.model.SemanticModel> = .None
+    pub report: bloodpbi.model.Report
+}
+
+/// One dataset query partition whose dialect is resolved after all data sources are read.
+priv struct RawQueryPartition {
+    table_index: u64
+    partition_index: u64
+    data_source: str
+    command_type: str
+    command_text: str
+}
+
+/// One RDL calculated field whose VB.NET expression is expanded into intra-dataset dependencies.
+priv struct RawCalcField {
+    dataset: str
+    field_name: str
+    expression: str
+}
+
+/// One report parameter binding to a dataset value or label field.
+priv struct RawParamRef {
+    data_set_name: str
+    value_field: str
+    label_field: str
+}
+
+/// One VB.NET =... expression captured during XML parsing for post-pass scope resolution.
+priv struct PendingExpr {
+    expression: str
+    dataset_scope: str
+    origin: bloodpbi.model.RefOrigin
+}
+
+/// One visual collected from Body or Rectangle ReportItems before expression resolution.
+priv struct RawVisual {
+    visual: bloodpbi.model.Visual
+    own_dataset: str = ""
+    pending_exprs: Vec<PendingExpr> = []
+}
+
+/// One ReportSection (RDL 2010/2016) or root Body/Page (RDL 2005/2008) before finalization.
+priv struct RawSection {
+    body_height: f64 = 0.0
+    section_width: f64 = 0.0
+    page_width: f64 = 0.0
+    page_height: f64 = 0.0
+    body_bg_color: str = ""
+    page_bg_color: str = ""
+    body_bg_image: str = ""
+    page_bg_image: str = ""
+    visuals: Vec<RawVisual> = []
+    pending_exprs: Vec<PendingExpr> = []
+}
+
+/// Mutable state threaded through the single-pass RDL XML parser.
+priv struct ParseState {
+    data_sources: Vec<bloodpbi.model.DataSource> = []
+    tables: Vec<bloodpbi.model.Table> = []
+    raw_queries: Vec<RawQueryPartition> = []
+    calc_fields: Vec<RawCalcField> = []
+    param_refs: Vec<RawParamRef> = []
+    sections: Vec<RawSection> = []
+    root_section: RawSection = RawSection {}
+    has_root_section: bool = false
+    non_dataset_scopes: std.BTreeSet<str> = std.BTreeSet.new()
+    next_visual_id: u64 = 1
+}
+
+/// Active dataset scope frame pushed when walking a nested data region inside an outer data region.
+priv struct NestedScope {
+    start_expr_index: u64
+    depth: u64
+    dataset: str = ""
+}
+
+/// Parses raw bytes (UTF-8, UTF-16LE, or UTF-16BE) of an [MS-RDL] Paginated Report.
+pub fn parse_bytes(name: str, bytes: [u8]) -> Decoded fails { Error } {
+    let text = decode_text(name, bytes)?
+    let reader = open_xml(text, name)
+    let state = ParseState {}
+
+    let root_found = false
+    let root_empty = false
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        match token.kind {
+            .Pi | .Comment | .Declaration => continue,
+            .Text => {
+                if !token_text(token, buffer).trim_view().is_empty() {
+                    fail Error { kind: .InvalidXml, path: name.clone(), at: token.start }
+                }
+                continue
+            }
+            .StartTag | .EmptyTag => {
+                if !token.named(buffer, "Report") {
+                    fail Error { kind: .NotRdl, path: name.clone(), at: token.start }
+                }
+                root_found = true
+                root_empty = token.kind is .EmptyTag
+                break
+            }
+            _ => fail Error { kind: .InvalidXml, path: name.clone(), at: token.start },
+        }
+    }
+    if !root_found { fail Error { kind: .NotRdl, path: name.clone(), at: 0 } }
+
+    if !root_empty {
+        parse_report_children(mut reader, mut state)?
+    }
+    verify_trailing_eof(mut reader, name)?
+    finalize_decoded(report_stem(name), move state)
+}
+
+priv fn verify_trailing_eof(mut reader: XmlReader, path: str) fails { Error } {
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        match token.kind {
+            .Pi | .Comment => continue,
+            .Text => {
+                if !token_text(token, buffer).trim_view().is_empty() {
+                    fail Error { kind: .InvalidXml, path: path.clone(), at: token.start }
+                }
+            }
+            _ => fail Error { kind: .InvalidXml, path: path.clone(), at: token.start },
+        }
+    }
+}
+
+priv fn parse_report_children(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.is_empty() { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "DataSources" => if token.kind is .StartTag { parse_data_sources(mut reader, mut state)? },
+            "DataSets" => if token.kind is .StartTag { parse_data_sets(mut reader, mut state)? },
+            "ReportParameters" => if token.kind is .StartTag { parse_report_parameters(mut reader, mut state)? },
+            "ReportSections" => if token.kind is .StartTag { parse_report_sections(mut reader, mut state)? },
+            "Body" => {
+                state.has_root_section = true
+                if token.kind is .StartTag {
+                    let section = std.mem.replace(mut state.root_section, RawSection {})
+                    parse_body(mut reader, mut state, mut section)?
+                    state.root_section = section
+                }
+            }
+            "Page" => {
+                state.has_root_section = true
+                if token.kind is .StartTag { parse_page(mut reader, mut state.root_section)? }
+            }
+            "Width" => {
+                state.root_section.section_width = parse_length(read_tag_text(mut reader, token)?)
+            }
+            "PageWidth" => {
+                state.has_root_section = true
+                state.root_section.page_width = parse_length(read_tag_text(mut reader, token)?)
+            }
+            "PageHeight" => {
+                state.has_root_section = true
+                state.root_section.page_height = parse_length(read_tag_text(mut reader, token)?)
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_data_sources(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "DataSource" {
+            let source_name = attribute_value(token, reader.scanner.buffer(), "Name").trim()
+            let source = bloodpbi.model.DataSource { name: source_name, kind: "provider" }
+            if token.kind is .StartTag { parse_data_source(mut reader, mut source)? }
+            state.data_sources.push(source)
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_data_source(mut reader: XmlReader, mut source: bloodpbi.model.DataSource) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "ConnectionProperties" => {
+                if token.kind is .StartTag { parse_connection_properties(mut reader, mut source)? }
+            }
+            "DataSourceReference" => {
+                source.kind = "reference"
+                source.connection_string = read_tag_text(mut reader, token)?.trim()
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_connection_properties(mut reader: XmlReader, mut source: bloodpbi.model.DataSource) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "DataProvider" => source.provider = read_tag_text(mut reader, token)?.trim(),
+            "ConnectString" => source.connection_string = read_tag_text(mut reader, token)?.trim(),
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_data_sets(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "DataSet" {
+            let dataset_name = attribute_value(token, reader.scanner.buffer(), "Name").trim()
+            let table_index = state.tables.len()
+            let table = bloodpbi.model.Table { name: dataset_name }
+            if token.kind is .StartTag { parse_data_set(mut reader, table_index, mut table, mut state)? }
+            state.tables.push(table)
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_data_set(
+    mut reader: XmlReader,
+    table_index: u64,
+    mut table: bloodpbi.model.Table,
+    mut state: ParseState,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "Query" => {
+                let data_source = ""
+                let command_type = ""
+                let command_text = ""
+                if token.kind is .StartTag {
+                    parse_query(mut reader, mut data_source, mut command_type, mut command_text)?
+                }
+                let partition_index = table.partitions.len()
+                table.partitions.push(bloodpbi.model.Partition {
+                    name: table.name.clone()
+                    kind: .Query
+                    mode: .DirectQuery
+                    data_source: data_source.clone()
+                    expression: command_text.clone()
+                })
+                state.raw_queries.push(RawQueryPartition {
+                    table_index
+                    partition_index
+                    data_source
+                    command_type
+                    command_text
+                })
+            }
+            "SharedDataSet" => {
+                let reference = if token.kind is .StartTag { parse_shared_data_set(mut reader)? } else { "" }
+                table.partitions.push(bloodpbi.model.Partition {
+                    name: table.name.clone()
+                    kind: .Entity
+                    mode: .DirectQuery
+                    entity_name: reference
+                })
+            }
+            "Fields" => {
+                if token.kind is .StartTag { parse_fields(mut reader, table.name, mut table.columns, mut state)? }
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_query(
+    mut reader: XmlReader,
+    mut data_source: str,
+    mut command_type: str,
+    mut command_text: str,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "DataSourceName" => data_source = read_tag_text(mut reader, token)?.trim(),
+            "CommandType" => command_type = read_tag_text(mut reader, token)?.trim(),
+            "CommandText" => command_text = read_tag_text(mut reader, token)?,
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_shared_data_set(mut reader: XmlReader) -> str fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    let reference = ""
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return reference }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "SharedDataSetReference" {
+            reference = read_tag_text(mut reader, token)?.trim()
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+    reference
+}
+
+priv fn parse_fields(
+    mut reader: XmlReader,
+    dataset_name: str,
+    mut columns: Vec<bloodpbi.model.Column>,
+    mut state: ParseState,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "Field" {
+            let buffer = reader.scanner.buffer()
+            let field_name = attribute_value(token, buffer, "Name").trim()
+            let type_name = attribute_value(token, buffer, "TypeName").trim()
+            let data_field = ""
+            let has_data_field = false
+            let calc_value = ""
+            let has_value = false
+            if token.kind is .StartTag {
+                parse_field_children(
+                    mut reader,
+                    mut data_field,
+                    mut has_data_field,
+                    mut calc_value,
+                    mut has_value,
+                    mut type_name,
+                )?
+            }
+            let data_type = map_clr_type(type_name)
+            if has_data_field {
+                columns.push(bloodpbi.model.Column {
+                    name: field_name
+                    kind: .Data
+                    data_type
+                    source_column: data_field
+                })
+            } else if has_value {
+                columns.push(bloodpbi.model.Column {
+                    name: field_name.clone()
+                    kind: .Calculated
+                    data_type
+                    expression: ""
+                })
+                state.calc_fields.push(RawCalcField {
+                    dataset: dataset_name.clone()
+                    field_name
+                    expression: calc_value
+                })
+            } else {
+                columns.push(bloodpbi.model.Column {
+                    name: field_name
+                    kind: .Data
+                    data_type
+                })
+            }
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_field_children(
+    mut reader: XmlReader,
+    mut data_field: str,
+    mut has_data_field: bool,
+    mut calc_value: str,
+    mut has_value: bool,
+    mut type_name: str,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "DataField" => {
+                has_data_field = true
+                data_field = read_tag_text(mut reader, token)?.trim()
+            }
+            "Value" => {
+                has_value = true
+                calc_value = read_tag_text(mut reader, token)?
+            }
+            "TypeName" => {
+                let candidate = read_tag_text(mut reader, token)?.trim()
+                if !candidate.is_empty() { type_name = candidate }
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_report_parameters(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "ReportParameter" {
+            if token.kind is .StartTag { parse_report_parameter(mut reader, mut state)? }
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_report_parameter(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        if (tag == "ValidValues" || tag == "DefaultValue") && token.kind is .StartTag {
+            parse_parameter_values(mut reader, mut state)?
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_parameter_values(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "DataSetReference" {
+            if token.kind is .StartTag { parse_dataset_reference(mut reader, mut state)? }
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_dataset_reference(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    let data_set_name = ""
+    let value_field = ""
+    let label_field = ""
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { break }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "DataSetName" => data_set_name = read_tag_text(mut reader, token)?.trim(),
+            "ValueField" => value_field = read_tag_text(mut reader, token)?.trim(),
+            "LabelField" => label_field = read_tag_text(mut reader, token)?.trim(),
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+    if !data_set_name.is_empty() {
+        state.param_refs.push(RawParamRef { data_set_name, value_field, label_field })
+    }
+}
+
+priv fn parse_report_sections(mut reader: XmlReader, mut state: ParseState) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "ReportSection" {
+            let section = RawSection {}
+            if token.kind is .StartTag { parse_report_section(mut reader, mut state, mut section)? }
+            state.sections.push(section)
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn parse_report_section(mut reader: XmlReader, mut state: ParseState, mut section: RawSection) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "Body" => if token.kind is .StartTag { parse_body(mut reader, mut state, mut section)? },
+            "Page" => if token.kind is .StartTag { parse_page(mut reader, mut section)? },
+            "Width" => section.section_width = parse_length(read_tag_text(mut reader, token)?),
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_body(mut reader: XmlReader, mut state: ParseState, mut section: RawSection) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "ReportItems" => {
+                if token.kind is .StartTag { parse_report_items(mut reader, "", mut state, mut section)? }
+            }
+            "Height" => section.body_height = parse_length(read_tag_text(mut reader, token)?),
+            "Style" => {
+                if token.kind is .StartTag {
+                    parse_container_style(
+                        mut reader,
+                        mut section.body_bg_color,
+                        mut section.body_bg_image,
+                        mut section.pending_exprs,
+                    )?
+                }
+            }
+            "Filters" => {
+                if token.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .PageFilter, mut section.pending_exprs)?
+                }
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_page(mut reader: XmlReader, mut section: RawSection) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "PageWidth" => section.page_width = parse_length(read_tag_text(mut reader, token)?),
+            "PageHeight" => section.page_height = parse_length(read_tag_text(mut reader, token)?),
+            "Style" => {
+                if token.kind is .StartTag {
+                    parse_container_style(
+                        mut reader,
+                        mut section.page_bg_color,
+                        mut section.page_bg_image,
+                        mut section.pending_exprs,
+                    )?
+                }
+            }
+            "Filters" => {
+                if token.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .PageFilter, mut section.pending_exprs)?
+                }
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn parse_container_style(
+    mut reader: XmlReader,
+    mut background_color: str,
+    mut background_image: str,
+    mut pending_exprs: Vec<PendingExpr>,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        match tag {
+            "BackgroundColor" => {
+                let value = read_tag_text(mut reader, token)?
+                let trimmed = value.trim()
+                if trimmed.starts_with("=") {
+                    pending_exprs.push(PendingExpr { expression: value, dataset_scope: "", origin: .Formatting })
+                } else if !trimmed.is_empty() {
+                    background_color = trimmed
+                }
+            }
+            "BackgroundImage" => {
+                if token.kind is .StartTag {
+                    parse_background_image(mut reader, mut background_image, mut pending_exprs)?
+                }
+            }
+            _ => {
+                if token.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .Formatting, mut pending_exprs)?
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_background_image(
+    mut reader: XmlReader,
+    mut background_image: str,
+    mut pending_exprs: Vec<PendingExpr>,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "Value" {
+            let value = read_tag_text(mut reader, token)?
+            let trimmed = value.trim()
+            if trimmed.starts_with("=") {
+                pending_exprs.push(PendingExpr { expression: value, dataset_scope: "", origin: .Formatting })
+            } else if is_static_image(trimmed) {
+                background_image = trimmed
+            }
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn scan_subtree_expressions(
+    mut reader: XmlReader,
+    origin: bloodpbi.model.RefOrigin,
+    mut pending_exprs: Vec<PendingExpr>,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    let current_text = ""
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => current_text = "",
+            .Text | .Cdata => {
+                append_bounded(mut current_text, token_text(token, buffer), reader.path, token.start)?
+            }
+            .EndTag => {
+                if current_text.trim_view().starts_with("=") {
+                    pending_exprs.push(PendingExpr {
+                        expression: current_text.clone()
+                        dataset_scope: ""
+                        origin
+                    })
+                }
+                current_text = ""
+                if reader.open_names.len() == parent_depth { return }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn parse_report_items(
+    mut reader: XmlReader,
+    parent_group: str,
+    mut state: ParseState,
+    mut section: RawSection,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let tag = local_name(token, reader.scanner.buffer())
+        let item_name = attribute_value(token, reader.scanner.buffer(), "Name").trim()
+        match tag {
+            "Rectangle" => parse_rectangle_item(mut reader, token, item_name, parent_group, mut state, mut section)?,
+            "Tablix" | "Chart" | "GaugePanel" | "Map" | "Table" | "Matrix" | "List" => {
+                parse_data_region_item(mut reader, token, tag, item_name, parent_group, mut state, mut section)?
+            }
+            "Textbox" | "Image" | "Subreport" | "Line" | "CustomReportItem" => {
+                parse_simple_item(mut reader, token, tag, item_name, parent_group, mut state, mut section)?
+            }
+            _ => skip_tag(mut reader, token)?,
+        }
+    }
+}
+
+priv fn assign_visual_id(name: str, mut state: ParseState) -> str {
+    if !name.is_empty() { return name.clone() }
+    let id = "item_${state.next_visual_id}"
+    state.next_visual_id += 1
+    id
+}
+
+priv fn parse_rectangle_item(
+    mut reader: XmlReader,
+    token: xml.Token,
+    item_name: str,
+    parent_group: str,
+    mut state: ParseState,
+    mut section: RawSection,
+) fails { Error } {
+    let id = assign_visual_id(item_name, mut state)
+    let visual_index = section.visuals.len()
+    section.visuals.push(RawVisual {
+        visual: bloodpbi.model.Visual {
+            id: id.clone()
+            visual_type: "group"
+            parent_group: parent_group.clone()
+        }
+    })
+    if token.kind is .EmptyTag { return }
+
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(child) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(child.kind is .StartTag || child.kind is .EmptyTag) { continue }
+        let tag = local_name(child, reader.scanner.buffer())
+        match tag {
+            "ReportItems" => {
+                if child.kind is .StartTag {
+                    parse_report_items(mut reader, id, mut state, mut section)?
+                }
+            }
+            "Left" => section.visuals[visual_index].visual.x = parse_length(read_tag_text(mut reader, child)?),
+            "Top" => section.visuals[visual_index].visual.y = parse_length(read_tag_text(mut reader, child)?),
+            "Width" => section.visuals[visual_index].visual.width = parse_length(read_tag_text(mut reader, child)?),
+            "Height" => section.visuals[visual_index].visual.height = parse_length(read_tag_text(mut reader, child)?),
+            "ZIndex" => section.visuals[visual_index].visual.z = parse_f64_or_zero(read_tag_text(mut reader, child)?),
+            "Visibility" => {
+                if child.kind is .StartTag {
+                    parse_visibility(
+                        mut reader,
+                        mut section.visuals[visual_index].visual.is_hidden,
+                        mut section.visuals[visual_index].pending_exprs,
+                    )?
+                }
+            }
+            "Style" => {
+                if child.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .Formatting, mut section.visuals[visual_index].pending_exprs)?
+                }
+            }
+            _ => {
+                if child.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .Projection, mut section.visuals[visual_index].pending_exprs)?
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_simple_item(
+    mut reader: XmlReader,
+    token: xml.Token,
+    tag: str,
+    item_name: str,
+    parent_group: str,
+    mut state: ParseState,
+    mut section: RawSection,
+) fails { Error } {
+    let id = assign_visual_id(item_name, mut state)
+    let visual_type = match tag {
+        "Textbox" => "textbox",
+        "Image" => "image",
+        "Subreport" => "subreport",
+        "Line" => "line",
+        _ => "customReportItem",
+    }
+    let raw = RawVisual {
+        visual: bloodpbi.model.Visual {
+            id
+            visual_type
+            parent_group: parent_group.clone()
+        }
+    }
+    if token.kind is .EmptyTag {
+        section.visuals.push(raw)
+        return
+    }
+
+    let paragraphs: Vec<str> = []
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(child) {
+        if reader.open_names.len() == parent_depth { break }
+        if !(child.kind is .StartTag || child.kind is .EmptyTag) { continue }
+        let child_tag = local_name(child, reader.scanner.buffer())
+        match child_tag {
+            "Left" => raw.visual.x = parse_length(read_tag_text(mut reader, child)?),
+            "Top" => raw.visual.y = parse_length(read_tag_text(mut reader, child)?),
+            "Width" => raw.visual.width = parse_length(read_tag_text(mut reader, child)?),
+            "Height" => raw.visual.height = parse_length(read_tag_text(mut reader, child)?),
+            "ZIndex" => raw.visual.z = parse_f64_or_zero(read_tag_text(mut reader, child)?),
+            "DataSetName" => raw.own_dataset = read_tag_text(mut reader, child)?.trim(),
+            "Visibility" => {
+                if child.kind is .StartTag {
+                    parse_visibility(mut reader, mut raw.visual.is_hidden, mut raw.pending_exprs)?
+                }
+            }
+            "Paragraphs" => {
+                if child.kind is .StartTag {
+                    parse_paragraphs(mut reader, mut paragraphs, mut raw.pending_exprs)?
+                }
+            }
+            "Value" => {
+                let value = read_tag_text(mut reader, child)?
+                let trimmed = value.trim()
+                if trimmed.starts_with("=") {
+                    raw.pending_exprs.push(PendingExpr { expression: value, dataset_scope: "", origin: .Projection })
+                } else if tag == "Image" && is_static_image(trimmed) {
+                    raw.visual.image_path = trimmed
+                } else if tag == "Textbox" && !trimmed.is_empty() {
+                    paragraphs.push(value)
+                }
+            }
+            "ReportName" => {
+                if tag == "Subreport" {
+                    let report_name = read_tag_text(mut reader, child)?.trim()
+                    if !report_name.is_empty() { raw.visual.title = report_name }
+                } else {
+                    skip_tag(mut reader, child)?
+                }
+            }
+            "Type" => {
+                if tag == "CustomReportItem" {
+                    let custom_type = read_tag_text(mut reader, child)?.trim()
+                    if !custom_type.is_empty() { raw.visual.visual_type = custom_type }
+                } else {
+                    skip_tag(mut reader, child)?
+                }
+            }
+            "Filters" => {
+                if child.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .VisualFilter, mut raw.pending_exprs)?
+                }
+            }
+            "SortExpressions" => {
+                if child.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .Sort, mut raw.pending_exprs)?
+                }
+            }
+            "Style" => {
+                if child.kind is .StartTag {
+                    scan_subtree_expressions(mut reader, .Formatting, mut raw.pending_exprs)?
+                }
+            }
+            _ => {
+                if child.kind is .StartTag {
+                    scan_data_region_subtree(mut reader, false, mut raw, mut state)?
+                }
+            }
+        }
+    }
+
+    if tag == "Textbox" && !paragraphs.is_empty() {
+        raw.visual.text_preview = std.text.join(paragraphs, "\n").trim()
+    }
+    section.visuals.push(raw)
+}
+
+priv fn parse_paragraphs(
+    mut reader: XmlReader,
+    mut paragraphs: Vec<str>,
+    mut pending_exprs: Vec<PendingExpr>,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    let in_paragraph = false
+    let in_text_run = false
+    let paragraph_text = ""
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        let tag = local_name(token, reader.scanner.buffer())
+        match token.kind {
+            .StartTag => {
+                if tag == "Paragraph" {
+                    in_paragraph = true
+                    paragraph_text = ""
+                } else if tag == "TextRun" {
+                    in_text_run = true
+                } else if tag == "Style" {
+                    scan_subtree_expressions(mut reader, .Formatting, mut pending_exprs)?
+                } else if tag == "Value" && in_text_run {
+                    let value = read_element_text(mut reader)?
+                    if value.trim_view().starts_with("=") {
+                        pending_exprs.push(PendingExpr {
+                            expression: value
+                            dataset_scope: ""
+                            origin: .Projection
+                        })
+                    } else if !value.trim_view().is_empty() {
+                        append_bounded(mut paragraph_text, value, reader.path, token.start)?
+                    }
+                }
+            }
+            .EndTag => {
+                if tag == "Paragraph" && in_paragraph {
+                    let trimmed = paragraph_text.trim()
+                    if !trimmed.is_empty() { paragraphs.push(trimmed) }
+                    paragraph_text = ""
+                    in_paragraph = false
+                } else if tag == "TextRun" {
+                    in_text_run = false
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn parse_data_region_item(
+    mut reader: XmlReader,
+    token: xml.Token,
+    tag: str,
+    item_name: str,
+    parent_group: str,
+    mut state: ParseState,
+    mut section: RawSection,
+) fails { Error } {
+    let id = assign_visual_id(item_name, mut state)
+    if !item_name.is_empty() {
+        let _ = state.non_dataset_scopes.insert(bloodpbi.model.to_ascii_lower(item_name))
+    }
+    let visual_type = match tag {
+        "Tablix" => "tablix",
+        "Chart" => "chart",
+        "GaugePanel" => "gaugePanel",
+        "Map" => "map",
+        "Table" => "table",
+        "Matrix" => "matrix",
+        _ => "list",
+    }
+    let raw = RawVisual {
+        visual: bloodpbi.model.Visual {
+            id
+            visual_type
+            parent_group: parent_group.clone()
+        }
+    }
+    if token.kind is .EmptyTag {
+        section.visuals.push(raw)
+        return
+    }
+
+    let is_chart = tag == "Chart"
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(child) {
+        if reader.open_names.len() == parent_depth { break }
+        if !(child.kind is .StartTag || child.kind is .EmptyTag) { continue }
+        let child_tag = local_name(child, reader.scanner.buffer())
+        match child_tag {
+            "Left" => raw.visual.x = parse_length(read_tag_text(mut reader, child)?),
+            "Top" => raw.visual.y = parse_length(read_tag_text(mut reader, child)?),
+            "Width" => raw.visual.width = parse_length(read_tag_text(mut reader, child)?),
+            "Height" => raw.visual.height = parse_length(read_tag_text(mut reader, child)?),
+            "ZIndex" => raw.visual.z = parse_f64_or_zero(read_tag_text(mut reader, child)?),
+            "DataSetName" => raw.own_dataset = read_tag_text(mut reader, child)?.trim(),
+            "Visibility" => {
+                if child.kind is .StartTag {
+                    parse_visibility(mut reader, mut raw.visual.is_hidden, mut raw.pending_exprs)?
+                }
+            }
+            "Filters" => {
+                if child.kind is .StartTag {
+                    scan_data_region_subtree_with_origin(mut reader, is_chart, .VisualFilter, mut raw, mut state)?
+                }
+            }
+            "SortExpressions" => {
+                if child.kind is .StartTag {
+                    scan_data_region_subtree_with_origin(mut reader, is_chart, .Sort, mut raw, mut state)?
+                }
+            }
+            "Style" => {
+                if child.kind is .StartTag {
+                    scan_data_region_subtree_with_origin(mut reader, is_chart, .Formatting, mut raw, mut state)?
+                }
+            }
+            _ => {
+                if child.kind is .StartTag {
+                    scan_data_region_subtree(mut reader, is_chart, mut raw, mut state)?
+                }
+            }
+        }
+    }
+    section.visuals.push(raw)
+}
+
+priv fn parse_visibility(
+    mut reader: XmlReader,
+    mut is_hidden: bool,
+    mut pending_exprs: Vec<PendingExpr>,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == parent_depth { return }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        if local_name(token, reader.scanner.buffer()) == "Hidden" {
+            let value = read_tag_text(mut reader, token)?
+            let trimmed = value.trim()
+            if trimmed.starts_with("=") {
+                pending_exprs.push(PendingExpr { expression: value, dataset_scope: "", origin: .Projection })
+            } else if bloodpbi.model.eq_ignore_ascii_case(trimmed, "true") {
+                is_hidden = true
+            }
+        } else {
+            skip_tag(mut reader, token)?
+        }
+    }
+}
+
+priv fn scan_data_region_subtree(
+    mut reader: XmlReader,
+    capture_chart_title: bool,
+    mut raw: RawVisual,
+    mut state: ParseState,
+) fails { Error } {
+    scan_data_region_subtree_with_origin(mut reader, capture_chart_title, .Projection, mut raw, mut state)?
+}
+
+priv fn scan_data_region_subtree_with_origin(
+    mut reader: XmlReader,
+    capture_chart_title: bool,
+    base_origin: bloodpbi.model.RefOrigin,
+    mut raw: RawVisual,
+    mut state: ParseState,
+) fails { Error } {
+    let parent_depth = reader.open_names.len() - 1
+    let filter_depth: u64 = if base_origin is .VisualFilter { 1 } else { 0 }
+    let sort_depth: u64 = if base_origin is .Sort { 1 } else { 0 }
+    let style_depth: u64 = if base_origin is .Formatting { 1 } else { 0 }
+    let chart_title_depth: u64 = 0
+    let nested_scopes: Vec<NestedScope> = []
+    let current_text = ""
+
+    while next_token(mut reader)? is .Some(token) {
+        let buffer = reader.scanner.buffer()
+        let tag = local_name(token, buffer)
+        match token.kind {
+            .StartTag => {
+                current_text = ""
+                if tag == "Group" || is_data_region_tag(tag) {
+                    let scope_name = attribute_value(token, buffer, "Name").trim()
+                    if !scope_name.is_empty() {
+                        let _ = state.non_dataset_scopes.insert(bloodpbi.model.to_ascii_lower(scope_name))
+                    }
+                }
+                if is_data_region_tag(tag) {
+                    nested_scopes.push(NestedScope {
+                        start_expr_index: raw.pending_exprs.len()
+                        depth: reader.open_names.len()
+                    })
+                }
+                if tag == "Filters" { filter_depth += 1 }
+                if tag == "SortExpressions" { sort_depth += 1 }
+                if tag == "Style" { style_depth += 1 }
+                if capture_chart_title && tag == "ChartTitle" { chart_title_depth += 1 }
+            }
+            .EmptyTag => {
+                current_text = ""
+                if tag == "Group" || is_data_region_tag(tag) {
+                    let scope_name = attribute_value(token, buffer, "Name").trim()
+                    if !scope_name.is_empty() {
+                        let _ = state.non_dataset_scopes.insert(bloodpbi.model.to_ascii_lower(scope_name))
+                    }
+                }
+            }
+            .Text | .Cdata => {
+                append_bounded(mut current_text, token_text(token, buffer), reader.path, token.start)?
+            }
+            .EndTag => {
+                let closed_depth = reader.open_names.len() + 1
+                let trimmed = current_text.trim()
+                if tag == "DataSetName" && !nested_scopes.is_empty() {
+                    let top_index = nested_scopes.len() - 1
+                    if closed_depth == nested_scopes[top_index].depth + 1 && !trimmed.is_empty() {
+                        nested_scopes[top_index].dataset = trimmed.clone()
+                    }
+                }
+                if capture_chart_title && chart_title_depth > 0 && tag == "Caption" {
+                    if trimmed.starts_with("=") {
+                        raw.pending_exprs.push(PendingExpr {
+                            expression: current_text.clone()
+                            dataset_scope: active_nested_dataset(nested_scopes)
+                            origin: current_origin(filter_depth, sort_depth, style_depth)
+                        })
+                    } else if !trimmed.is_empty() && raw.visual.title.is_empty() {
+                        raw.visual.title = trimmed
+                    }
+                } else if trimmed.starts_with("=") {
+                    raw.pending_exprs.push(PendingExpr {
+                        expression: current_text.clone()
+                        dataset_scope: active_nested_dataset(nested_scopes)
+                        origin: current_origin(filter_depth, sort_depth, style_depth)
+                    })
+                }
+                current_text = ""
+
+                if !nested_scopes.is_empty() {
+                    let top_index = nested_scopes.len() - 1
+                    if closed_depth == nested_scopes[top_index].depth {
+                        let finished = nested_scopes.try_pop() ?? NestedScope { start_expr_index: 0, depth: 0 }
+                        if !finished.dataset.is_empty() {
+                            for expr_index in finished.start_expr_index..raw.pending_exprs.len() {
+                                if raw.pending_exprs[expr_index].dataset_scope.is_empty() {
+                                    raw.pending_exprs[expr_index].dataset_scope = finished.dataset.clone()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if tag == "Filters" && filter_depth > 0 { filter_depth -= 1 }
+                if tag == "SortExpressions" && sort_depth > 0 { sort_depth -= 1 }
+                if tag == "Style" && style_depth > 0 { style_depth -= 1 }
+                if capture_chart_title && tag == "ChartTitle" && chart_title_depth > 0 { chart_title_depth -= 1 }
+
+                if reader.open_names.len() == parent_depth { return }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn active_nested_dataset(nested_scopes: [NestedScope]) -> str {
+    let index = nested_scopes.len()
+    while index > 0 {
+        index -= 1
+        if !nested_scopes[index].dataset.is_empty() { return nested_scopes[index].dataset.clone() }
+    }
+    ""
+}
+
+priv fn current_origin(filter_depth: u64, sort_depth: u64, style_depth: u64) -> bloodpbi.model.RefOrigin {
+    if filter_depth > 0 { return .VisualFilter }
+    if sort_depth > 0 { return .Sort }
+    if style_depth > 0 { return .Formatting }
+    .Projection
+}
+
+priv fn is_data_region_tag(tag: str) -> bool {
+    match tag {
+        "Tablix" | "Chart" | "GaugePanel" | "Map" | "Table" | "Matrix" | "List" => true,
+        _ => false,
+    }
+}
+
+priv fn is_static_image(trimmed: str) -> bool {
+    !trimmed.is_empty()
+        && !trimmed.starts_with("=")
+        && !bloodpbi.model.to_ascii_lower(trimmed).starts_with("data:")
+}
+
+priv fn report_stem(name: str) -> str {
+    let base = bloodpbi.model.path_basename(bloodpbi.model.normalize_slash_path(name))
+    if bloodpbi.model.to_ascii_lower(base).ends_with(".rdl") {
+        return base[..base.len() - 4].clone()
+    }
+    base
+}
+
+priv fn finalize_decoded(report_name: str, move state: ParseState) -> Decoded {
+    let providers = std.BTreeMap.new<str, str>()
+    for source in state.data_sources {
+        if !source.name.is_empty() {
+            providers.insert(bloodpbi.model.to_ascii_lower(source.name), source.provider.clone())
+        }
+    }
+
+    for raw_query in state.raw_queries {
+        let provider = providers.get_cloned(bloodpbi.model.to_ascii_lower(raw_query.data_source)) ?? ""
+        let language = classify_query(raw_query.command_type, provider, raw_query.command_text)
+        state.tables[raw_query.table_index].partitions[raw_query.partition_index].query_language = language
+    }
+
+    let dataset_names = std.BTreeMap.new<str, str>()
+    let dataset_fields = std.BTreeMap.new<str, std.BTreeMap<str, str>>()
+    for table in state.tables {
+        let ds_key = bloodpbi.model.to_ascii_lower(table.name)
+        dataset_names.insert(ds_key.clone(), table.name.clone())
+        let fields = std.BTreeMap.new<str, str>()
+        for column in table.columns {
+            fields.insert(bloodpbi.model.to_ascii_lower(column.name), column.name.clone())
+        }
+        dataset_fields.insert(ds_key, fields)
+    }
+
+    let sole_dataset = if state.tables.len() == 1 { state.tables[0].name.clone() } else { "" }
+
+    let calc_deps = build_calc_dependencies(state.calc_fields, dataset_names, state.non_dataset_scopes)
+
+    let report_refs: Vec<bloodpbi.model.FieldRef> = []
+    let report_seen = std.BTreeSet.new<str>()
+    for param in state.param_refs {
+        let ds_name = canonical_dataset_name(param.data_set_name, dataset_names)
+        if !param.value_field.is_empty() {
+            add_expanded_field_ref(
+                ds_name,
+                param.value_field,
+                .ReportFilter,
+                dataset_fields,
+                calc_deps,
+                mut report_seen,
+                mut report_refs,
+            )
+        }
+        if !param.label_field.is_empty() {
+            add_expanded_field_ref(
+                ds_name,
+                param.label_field,
+                .ReportFilter,
+                dataset_fields,
+                calc_deps,
+                mut report_seen,
+                mut report_refs,
+            )
+        }
+    }
+
+    let raw_sections: Vec<RawSection> = if !state.sections.is_empty() {
+        state.sections
+    } else if state.has_root_section {
+        [state.root_section].to_vec()
+    } else {
+        []
+    }
+
+    let pages: Vec<bloodpbi.model.ReportPage> = []
+    for index in 0..raw_sections.len() {
+        let raw_section = raw_sections[index]
+        let page_refs: Vec<bloodpbi.model.FieldRef> = []
+        let page_seen = std.BTreeSet.new<str>()
+        for pending in raw_section.pending_exprs {
+            let scope = if !pending.dataset_scope.is_empty() { pending.dataset_scope } else { sole_dataset }
+            let refs = extract_vb_field_refs(pending.expression, scope, dataset_names, state.non_dataset_scopes)
+            for item in refs {
+                add_expanded_field_ref(
+                    canonical_dataset_name(item.table, dataset_names),
+                    item.name,
+                    pending.origin,
+                    dataset_fields,
+                    calc_deps,
+                    mut page_seen,
+                    mut page_refs,
+                )
+            }
+        }
+
+        let visuals: Vec<bloodpbi.model.Visual> = []
+        for raw_visual in raw_section.visuals {
+            let visual = raw_visual.visual.clone()
+            let visual_seen = std.BTreeSet.new<str>()
+            let fallback_scope = if !raw_visual.own_dataset.is_empty() {
+                raw_visual.own_dataset
+            } else {
+                sole_dataset
+            }
+            for pending in raw_visual.pending_exprs {
+                let scope = if !pending.dataset_scope.is_empty() {
+                    pending.dataset_scope
+                } else {
+                    fallback_scope
+                }
+                let refs = extract_vb_field_refs(pending.expression, scope, dataset_names, state.non_dataset_scopes)
+                for item in refs {
+                    add_expanded_field_ref(
+                        canonical_dataset_name(item.table, dataset_names),
+                        item.name,
+                        pending.origin,
+                        dataset_fields,
+                        calc_deps,
+                        mut visual_seen,
+                        mut visual.field_refs,
+                    )
+                }
+            }
+            visuals.push(visual)
+        }
+
+        let width = if raw_section.page_width > 0.0 { raw_section.page_width } else { raw_section.section_width }
+        let height = if raw_section.page_height > 0.0 { raw_section.page_height } else { raw_section.body_height }
+        let background_color = if !raw_section.page_bg_color.is_empty() {
+            raw_section.page_bg_color.clone()
+        } else {
+            raw_section.body_bg_color.clone()
+        }
+        let background_image = if !raw_section.page_bg_image.is_empty() {
+            raw_section.page_bg_image.clone()
+        } else {
+            raw_section.body_bg_image.clone()
+        }
+        let section_number = index + 1
+        pages.push(bloodpbi.model.ReportPage {
+            id: "Section$section_number"
+            display_name: "Section $section_number"
+            ordinal: index
+            width
+            height
+            background_color
+            background_image
+            visuals
+            field_refs: page_refs
+        })
+    }
+
+    let semantic_model: Option<bloodpbi.model.SemanticModel> = if !state.data_sources.is_empty()
+        || !state.tables.is_empty() {
+        .Some(bloodpbi.model.SemanticModel {
+            name: report_name.clone()
+            default_mode: .DirectQuery
+            tables: state.tables
+            data_sources: state.data_sources
+        })
+    } else {
+        .None
+    }
+
+    Decoded {
+        semantic_model
+        report: bloodpbi.model.Report {
+            name: report_name.clone()
+            pages
+            field_refs: report_refs
+        }
+    }
+}
+
+priv fn canonical_dataset_name(name: str, dataset_names: std.BTreeMap<str, str>) -> str {
+    if name.is_empty() { return "" }
+    dataset_names.get_cloned(bloodpbi.model.to_ascii_lower(name)) ?? name.clone()
+}
+
+priv fn build_calc_dependencies(
+    calc_fields: [RawCalcField],
+    dataset_names: std.BTreeMap<str, str>,
+    non_dataset_scopes: std.BTreeSet<str>,
+) -> std.BTreeMap<str, Vec<str>> {
+    let deps = std.BTreeMap.new<str, Vec<str>>()
+    for field in calc_fields {
+        let refs = extract_vb_field_refs(field.expression, field.dataset, dataset_names, non_dataset_scopes)
+        let direct: Vec<str> = []
+        for item in refs {
+            if item.table.is_empty() || bloodpbi.model.eq_ignore_ascii_case(item.table, field.dataset) {
+                direct.push(item.name.clone())
+            }
+        }
+        let key = calc_field_key(field.dataset, field.field_name)
+        deps.insert(key, direct)
+    }
+    deps
+}
+
+priv fn calc_field_key(dataset: str, field_name: str) -> str {
+    let lower_ds = bloodpbi.model.to_ascii_lower(dataset)
+    let lower_field = bloodpbi.model.to_ascii_lower(field_name)
+    "${lower_ds.len()}\n$lower_ds\n$lower_field"
+}
+
+priv fn add_expanded_field_ref(
+    dataset: str,
+    field_name: str,
+    origin: bloodpbi.model.RefOrigin,
+    dataset_fields: std.BTreeMap<str, std.BTreeMap<str, str>>,
+    calc_deps: std.BTreeMap<str, Vec<str>>,
+    mut seen_refs: std.BTreeSet<str>,
+    mut out: Vec<bloodpbi.model.FieldRef>,
+) {
+    let queue: Vec<str> = [field_name.clone()]
+    let visited = std.BTreeSet.new<str>()
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let current = queue[cursor].clone()
+        cursor += 1
+        let lower_field = bloodpbi.model.to_ascii_lower(current)
+        if !visited.insert(lower_field.clone()) { continue }
+
+        let resolved_name = canonical_field_name(dataset, current, dataset_fields)
+        let ref_key = "${origin.as_str()}\n${bloodpbi.model.to_ascii_lower(dataset)}\n$lower_field"
+        if seen_refs.insert(ref_key) {
+            out.push(bloodpbi.model.FieldRef {
+                kind: .Column
+                origin
+                table: dataset.clone()
+                name: resolved_name.clone()
+            })
+        }
+
+        if !dataset.is_empty() {
+            let dep_key = calc_field_key(dataset, current)
+            if calc_deps.get_cloned(dep_key) is .Some(targets) {
+                for target in targets {
+                    queue.push(target.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn canonical_field_name(
+    dataset: str,
+    field_name: str,
+    dataset_fields: std.BTreeMap<str, std.BTreeMap<str, str>>,
+) -> str {
+    if dataset.is_empty() { return field_name.clone() }
+    let ds_key = bloodpbi.model.to_ascii_lower(dataset)
+    let .Some(fields) = dataset_fields.get_view(ds_key) else { return field_name.clone() }
+    fields.get_cloned(bloodpbi.model.to_ascii_lower(field_name)) ?? field_name.clone()
+}

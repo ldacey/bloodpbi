@@ -8,6 +8,12 @@
       "scope": "DataMashup binary framing, inner OPC ZIP Formulas/Section1.m, Permissions XML, Metadata XML"
     },
     {
+      "name": "Microsoft Open Specification [MS-RDL] (Report Definition Language File Format)",
+      "url": "https://learn.microsoft.com/en-us/openspecs/sql_server_protocols/ms-rdl/",
+      "spdx": "MS-OPEN-SPEC",
+      "scope": "Power BI Paginated Report (.rdl) XML schema across RDL 2005/01, 2008/01, 2010/01, and 2016/01: DataSources, DataSets, Fields, Query, SharedDataSet, ReportParameters, ReportSections/Body/Page layout, ReportItems, and VB.NET Fields! expressions"
+    },
+    {
       "name": "Microsoft Open Specification [MS-CFB] (Compound File Binary File Format)",
       "url": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cfb/",
       "spdx": "MS-OPEN-SPEC",

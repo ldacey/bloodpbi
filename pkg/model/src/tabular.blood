@@ -163,6 +163,7 @@ pub struct Partition {
     pub policy_end: str = ""
     pub policy_granularity: str = ""
     pub query_group: str = ""
+    pub query_language: str = ""
     pub annotations: Vec<Annotation> = []
 }
 

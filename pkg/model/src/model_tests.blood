@@ -47,6 +47,10 @@ test "artifact kind names round trip" {
     assert ArtifactKind.from_name("metadataSqlite") == .Some(.MetadataSqlite)
     assert ArtifactKind.from_name("vpax") == .Some(.Vpax)
     assert ArtifactKind.from_name("VPAX") == .Some(.Vpax)
+    assert ArtifactKind.from_name("rdl") == .Some(.Rdl)
+    assert ArtifactKind.from_name("RDL") == .Some(.Rdl)
+    assert ArtifactKind.from_name("paginatedReport") == .Some(.Rdl)
+    assert ArtifactKind.from_name("paginated_report") == .Some(.Rdl)
     assert ArtifactKind.from_name("xlsx") is .None
 }
 

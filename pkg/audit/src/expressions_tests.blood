@@ -318,3 +318,25 @@ test "references to loaded tables and failed evaluations are inferred" {
         "FailedRate expr true",
     ]
 }
+
+test "query partitions honor query_language and omit storedProcedure and tableDirect" {
+    let model = bloodpbi.model.SemanticModel {
+        tables: [bloodpbi.model.Table {
+            name: "Sales"
+            partitions: [
+                bloodpbi.model.Partition { name: "DefaultSql", kind: .Query, expression: "SELECT 1" },
+                bloodpbi.model.Partition { name: "DaxDs", kind: .Query, expression: "EVALUATE Sales", query_language: "dax" },
+                bloodpbi.model.Partition { name: "MdxDs", kind: .Query, expression: "SELECT [Measures].[X] ON COLUMNS FROM [Cube]", query_language: "mdx" },
+                bloodpbi.model.Partition { name: "ProcDs", kind: .Query, expression: "dbo.GetSales", query_language: "storedProcedure" },
+                bloodpbi.model.Partition { name: "DirectDs", kind: .Query, expression: "dbo.SalesTable", query_language: "tableDirect" },
+            ]
+        }]
+    }
+    let extracted = extract_expressions(bloodpbi.model.Artifact { kind: .Rdl, semantic_model: .Some(model) })
+    let summary = ["${item.name} ${item.source_lang} ${item.mode} ${item.kind}" for item in extracted]
+    assert summary == [
+        "DefaultSql tsql stmt nativeQuery",
+        "DaxDs dax stmt nativeQuery",
+        "MdxDs mdx stmt nativeQuery",
+    ]
+}

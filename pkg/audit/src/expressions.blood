@@ -150,11 +150,21 @@ priv fn extract_table(mut extracted: Vec<ExtractedExpression>, table: bloodpbi.m
         let kind: ExpressionKind = match partition.kind {
             .M | .PolicyRange => .Partition,
             .Calculated => .CalculatedTable,
-            .Query => .NativeQuery,
+            .Query => {
+                if partition.query_language == "storedProcedure" || partition.query_language == "tableDirect" {
+                    continue
+                }
+                .NativeQuery
+            }
             .None | .Entity | .CalculationGroup | .Inferred => continue,
         }
         let mode: ExpressionMode = if kind is .CalculatedTable { .Expression } else { .Statement }
-        push_expression(mut extracted, kind, mode, table_owner(table, "partitions", partition.name), partition.expression)
+        let owner = table_owner(table, "partitions", partition.name)
+        if kind is .NativeQuery && !partition.query_language.is_empty() {
+            push_expression_with_language(mut extracted, kind, partition.query_language, mode, owner, partition.expression)
+        } else {
+            push_expression(mut extracted, kind, mode, owner, partition.expression)
+        }
     }
     for column in table.columns {
         push_expression(
@@ -228,10 +238,21 @@ priv fn push_expression(
     owner: ExpressionOwner,
     expression: str,
 ) {
+    push_expression_with_language(mut extracted, kind, expression_language(kind), mode, owner, expression)
+}
+
+priv fn push_expression_with_language(
+    mut extracted: Vec<ExtractedExpression>,
+    kind: ExpressionKind,
+    source_lang: str,
+    mode: ExpressionMode,
+    owner: ExpressionOwner,
+    expression: str,
+) {
     if expression.trim_view().is_empty() { return }
     extracted.push(ExtractedExpression {
         id: expression_id(kind, owner.table, owner.name)
-        source_lang: expression_language(kind)
+        source_lang: source_lang.clone()
         mode: if mode is .Expression { "expr" } else { "stmt" }
         is_mode_decided: !(mode is .UndecidedStatement)
         kind: expression_kind_name(kind)

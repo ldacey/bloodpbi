@@ -1,0 +1,243 @@
+/// Query dialect classification, CLR data type mapping and physical unit conversion for RDL.
+namespace bloodpbi.rdl
+
+/// Classifies an RDL dataset query into storedProcedure, tableDirect, dax, mdx or tsql.
+priv fn classify_query(command_type: str, provider: str, command_text: str) -> str {
+    let trimmed_type = command_type.trim()
+    if bloodpbi.model.eq_ignore_ascii_case(trimmed_type, "StoredProcedure") { return "storedProcedure" }
+    if bloodpbi.model.eq_ignore_ascii_case(trimmed_type, "TableDirect") { return "tableDirect" }
+
+    let start = skip_leading_trivia(command_text)
+    let (first_word, after_first) = read_ascii_word(command_text, start)
+    if bloodpbi.model.eq_ignore_ascii_case(first_word, "EVALUATE")
+        || bloodpbi.model.eq_ignore_ascii_case(first_word, "DEFINE") {
+        return "dax"
+    }
+
+    let trimmed_provider = provider.trim()
+    if is_olap_provider(trimmed_provider) { return "mdx" }
+
+    if bloodpbi.model.eq_ignore_ascii_case(first_word, "WITH") {
+        let next_start = skip_trivia_from(command_text, after_first)
+        let (second_word, _) = read_ascii_word(command_text, next_start)
+        if bloodpbi.model.eq_ignore_ascii_case(second_word, "MEMBER")
+            || bloodpbi.model.eq_ignore_ascii_case(second_word, "SET")
+            || bloodpbi.model.eq_ignore_ascii_case(second_word, "CELL") {
+            return "mdx"
+        }
+    }
+
+    if contains_mdx_axis_clause(command_text) { return "mdx" }
+    "tsql"
+}
+
+priv fn is_olap_provider(provider: str) -> bool {
+    bloodpbi.model.eq_ignore_ascii_case(provider, "PBIDATASET")
+        || bloodpbi.model.eq_ignore_ascii_case(provider, "AZUREAS")
+        || bloodpbi.model.eq_ignore_ascii_case(provider, "MSOLAP")
+        || bloodpbi.model.eq_ignore_ascii_case(provider, "OLEDB-MD")
+        || bloodpbi.model.eq_ignore_ascii_case(provider, "ESSBASE")
+}
+
+priv fn skip_leading_trivia(text: str) -> u64 {
+    skip_trivia_from(text, 0)
+}
+
+priv fn skip_trivia_from(text: str, from: u64) -> u64 {
+    let pos = from
+    let length = text.len()
+    while pos < length {
+        let byte = text.byte(pos)
+        if is_ascii_space(byte) {
+            pos += 1
+            continue
+        }
+        if byte == '-' && pos + 1 < length && text.byte(pos + 1) == '-' {
+            pos += 2
+            while pos < length && text.byte(pos) != '\n' { pos += 1 }
+            continue
+        }
+        if byte == '/' && pos + 1 < length && text.byte(pos + 1) == '/' {
+            pos += 2
+            while pos < length && text.byte(pos) != '\n' { pos += 1 }
+            continue
+        }
+        if byte == '/' && pos + 1 < length && text.byte(pos + 1) == '*' {
+            pos += 2
+            while pos + 1 < length {
+                if text.byte(pos) == '*' && text.byte(pos + 1) == '/' {
+                    pos += 2
+                    break
+                }
+                pos += 1
+            }
+            if pos + 1 == length { pos = length }
+            continue
+        }
+        break
+    }
+    pos
+}
+
+priv fn read_ascii_word(text: str, start: u64) -> (str, u64) {
+    let length = text.len()
+    if start >= length || !is_word_start(text.byte(start)) { return ("", start) }
+    let end = start + 1
+    while end < length && is_word_continue(text.byte(end)) { end += 1 }
+    (text[start..end].clone(), end)
+}
+
+/// Detects MDX axis clauses (ON COLUMNS, ON ROWS, ON 0, ON 1, ON AXIS() outside quoted strings.
+priv fn contains_mdx_axis_clause(text: str) -> bool {
+    let pos: u64 = 0
+    let length = text.len()
+    while pos < length {
+        let next = skip_trivia_from(text, pos)
+        if next != pos {
+            pos = next
+            continue
+        }
+        let byte = text.byte(pos)
+        if byte == '\'' || byte == '"' {
+            let quote = byte
+            pos += 1
+            while pos < length {
+                if text.byte(pos) == quote {
+                    pos += 1
+                    if pos < length && text.byte(pos) == quote {
+                        pos += 1
+                        continue
+                    }
+                    break
+                }
+                pos += 1
+            }
+            continue
+        }
+        if is_word_start(byte) {
+            let (word, after_word) = read_ascii_word(text, pos)
+            if bloodpbi.model.eq_ignore_ascii_case(word, "ON") && after_word < length {
+                let target_start = skip_trivia_from(text, after_word)
+                if target_start > after_word && target_start < length {
+                    if matches_mdx_axis_target(text, target_start) { return true }
+                }
+            }
+            pos = after_word
+            continue
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn matches_mdx_axis_target(text: str, start: u64) -> bool {
+    let length = text.len()
+    let byte = text.byte(start)
+    if byte == '0' || byte == '1' {
+        let after = start + 1
+        return after >= length || !is_word_continue(text.byte(after))
+    }
+    if !is_word_start(byte) { return false }
+    let (word, after) = read_ascii_word(text, start)
+    if bloodpbi.model.eq_ignore_ascii_case(word, "COLUMNS")
+        || bloodpbi.model.eq_ignore_ascii_case(word, "ROWS") {
+        return true
+    }
+    if bloodpbi.model.eq_ignore_ascii_case(word, "AXIS") {
+        let paren = skip_trivia_from(text, after)
+        return paren < length && text.byte(paren) == '('
+    }
+    false
+}
+
+/// Maps a .NET CLR rd:TypeName string to the canonical tabular DataType.
+priv fn map_clr_type(type_name: str) -> bloodpbi.model.DataType {
+    match bloodpbi.model.to_ascii_lower(type_name.trim()) {
+        "system.string" | "system.char" | "system.guid" => .String,
+        "system.int16" | "system.int32" | "system.int64" | "system.byte" | "system.sbyte" | "system.uint16"
+            | "system.uint32" | "system.uint64" => .Int64,
+        "system.decimal" => .Decimal,
+        "system.double" | "system.single" => .Double,
+        "system.boolean" => .Boolean,
+        "system.datetime" | "system.datetimeoffset" | "system.timespan" => .DateTime,
+        "system.byte[]" => .Binary,
+        _ => .Automatic,
+    }
+}
+
+/// Converts an RDL physical length string (in, cm, mm, pt, pc, px or unitless) to pixels.
+priv fn parse_length(text: str) -> f64 {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return 0.0 }
+
+    let split = scan_number_prefix(trimmed)
+    if split == 0 { return 0.0 }
+    let value = std.num.parse_f64(trimmed[..split]) catch { std.Malformed { .. } => return 0.0 }
+    if !value.is_finite() { return 0.0 }
+
+    let unit = bloodpbi.model.to_ascii_lower(trimmed[split..].trim())
+    let factor: f64 = match unit {
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "px" | "" => 1.0,
+        _ => return 0.0,
+    }
+    value * factor
+}
+
+/// Parses a plain decimal number such as ZIndex, returning 0.0 when absent or invalid.
+priv fn parse_f64_or_zero(text: str) -> f64 {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return 0.0 }
+    let value = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return 0.0 }
+    if value.is_finite() { value } else { 0.0 }
+}
+
+priv fn scan_number_prefix(text: str) -> u64 {
+    let length = text.len()
+    let pos: u64 = 0
+    if pos < length && (text.byte(pos) == '+' || text.byte(pos) == '-') { pos += 1 }
+    let saw_digit = false
+    while pos < length && is_ascii_digit(text.byte(pos)) {
+        saw_digit = true
+        pos += 1
+    }
+    if pos < length && text.byte(pos) == '.' {
+        pos += 1
+        while pos < length && is_ascii_digit(text.byte(pos)) {
+            saw_digit = true
+            pos += 1
+        }
+    }
+    if !saw_digit { return 0 }
+    if pos < length && (text.byte(pos) == 'e' || text.byte(pos) == 'E') {
+        let exp_pos = pos + 1
+        if exp_pos < length && (text.byte(exp_pos) == '+' || text.byte(exp_pos) == '-') { exp_pos += 1 }
+        let exp_digits: u64 = 0
+        while exp_pos < length && is_ascii_digit(text.byte(exp_pos)) {
+            exp_digits += 1
+            exp_pos += 1
+        }
+        if exp_digits > 0 { pos = exp_pos }
+    }
+    pos
+}
+
+priv fn is_ascii_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n'
+}
+
+priv fn is_ascii_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+priv fn is_word_start(byte: u8) -> bool {
+    (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || byte == '_'
+}
+
+priv fn is_word_continue(byte: u8) -> bool {
+    is_word_start(byte) || is_ascii_digit(byte)
+}

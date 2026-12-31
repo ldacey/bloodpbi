@@ -1,0 +1,21 @@
+/// Typed failures of the RDL paginated report decoder.
+namespace bloodpbi.rdl
+
+/// Input the RDL decoder refused. The path names the file or element, and at counts bytes.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub path: str = ""
+    pub at: u64 = 0
+}
+
+/// Why the RDL decoder refused its input.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidText
+    InvalidXml
+    Truncated
+    DepthExceeded
+    FieldTooLarge
+    NotRdl
+}

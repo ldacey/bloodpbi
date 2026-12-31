@@ -10,6 +10,7 @@ Package {
         Dep { name: "bloodpbi.tmsl" }
         Dep { name: "bloodpbi.tmdl" }
         Dep { name: "bloodpbi.pbir" }
+        Dep { name: "bloodpbi.rdl" }
         Dep { name: "bloodpbi.xpress9" }
         Dep { name: "bloodpbi.abf" }
         Dep { name: "bloodpbi.vertipaq" }

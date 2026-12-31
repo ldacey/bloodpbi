@@ -99,6 +99,7 @@ priv fn decode_as(
         }
         .DataMashup => artifact.mashup = .Some(read_mashup(bytes)?),
         .Dataflow => add_dataflow(mut artifact, bytes)?,
+        .Rdl => add_rdl(mut artifact, path, bytes)?,
         .Abf => add_data_model(mut artifact, bytes)?,
         .MetadataSqlite => add_metadata(mut artifact, bytes, [])?,
     }
@@ -149,6 +150,12 @@ priv fn add_dataflow(mut artifact: bloodpbi.model.Artifact, bytes: [u8]) fails {
     let decoded = bloodpbi.dataflow.parse_bytes(bytes) catch { cause => fail .Dataflow { cause } }
     artifact.semantic_model = decoded.semantic_model
     artifact.mashup = decoded.mashup
+}
+
+priv fn add_rdl(mut artifact: bloodpbi.model.Artifact, path: str, bytes: [u8]) fails { Error } {
+    let decoded = bloodpbi.rdl.parse_bytes(artifact_name(path), bytes) catch { cause => fail .Rdl { cause } }
+    artifact.semantic_model = decoded.semantic_model
+    artifact.report = .Some(decoded.report)
 }
 
 /// Adds the storage summary (and synthesized semantic model when Model.bim is absent) from DaxModel.json.

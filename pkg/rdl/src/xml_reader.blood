@@ -1,0 +1,245 @@
+/// Bounded XML reader, text decoder and RDL format sniffer.
+namespace bloodpbi.rdl
+
+/// Deepest element nesting accepted in an RDL document.
+priv const MAX_XML_DEPTH: u64 = 96
+
+/// Largest single XML token accepted by the scanner (64 MiB).
+priv const MAX_XML_TOKEN_BYTES: u64 = 67_108_864
+
+/// Largest accumulated text payload for a single element (64 MiB).
+priv const MAX_FIELD_BYTES: u64 = 67_108_864
+
+/// Maximum number of XML tokens inspected while sniffing an unnamespaced Report element.
+priv const MAX_SNIFF_TOKENS: u64 = 65_536
+
+/// Well-known top-level child elements of an unnamespaced [MS-RDL] Report root.
+priv const RDL_ROOT_CHILDREN: [str; 13] = [
+    "DataSources",
+    "DataSets",
+    "ReportSections",
+    "Body",
+    "Page",
+    "ReportParameters",
+    "ReportParametersLayout",
+    "EmbeddedImages",
+    "ConsumeContainerWhitespace",
+    "AutoRefresh",
+    "Width",
+    "PageWidth",
+    "PageHeight",
+]
+
+/// Streaming XML reader with bounded nesting and well-formed end-tag verification.
+priv struct XmlReader {
+    scanner: xml.Scanner
+    open_names: Vec<str>
+    path: str
+}
+
+/// Decodes UTF-8 (with or without BOM), UTF-16LE, or UTF-16BE bytes into UTF-8 text.
+priv fn decode_text(path: str, bytes: [u8]) -> str fails { Error } {
+    if bytes.starts_with(b"\xFE\xFF") { return decode_utf16be_from(path, bytes, 2)? }
+    if bytes.len() >= 2 && bytes[0] == 0 && bytes[1] != 0 { return decode_utf16be_from(path, bytes, 0)? }
+    bloodpbi.model.decode_text_auto(bytes) catch {
+        bloodpbi.model.DecodeError { at, .. } => fail Error { kind: .InvalidText, path: path.clone(), at }
+    }
+}
+
+priv fn decode_utf16be_from(path: str, bytes: [u8], start: u64) -> str fails { Error } {
+    if bytes.len() % 2 != 0 { fail Error { kind: .InvalidText, path: path.clone(), at: bytes.len() } }
+    let units = [std.bytes.load_u16_be(bytes, start + index * 2) for index in 0..(bytes.len() - start) / 2]
+    std.utf16.utf16_to_utf8_strict(units) catch {
+        std.Malformed { at } => fail Error { kind: .InvalidText, path: path.clone(), at: start + at * 2 }
+    }
+}
+
+/// Starts a bounded XML reader over decoded document text.
+priv fn open_xml(text: str, path: str) -> XmlReader {
+    let options = xml.Options { max_token_bytes: MAX_XML_TOKEN_BYTES }
+    let scanner = xml.Scanner.with_options(options)
+    scanner.push(text)
+    scanner.finish()
+    XmlReader { scanner, open_names: [], path: path.clone() }
+}
+
+/// Advances to the next XML token, enforcing depth limits and matching tag names.
+priv fn next_token(mut reader: XmlReader) -> Option<xml.Token> fails { Error } {
+    let path = reader.path.clone()
+    let step = reader.scanner.next() catch {
+        xml.Error.Malformed { at, .. } => fail Error { kind: .InvalidXml, path, at }
+        xml.Error.Truncated { at } => fail Error { kind: .Truncated, path, at }
+        xml.Error.TooLarge { at, .. } => fail Error { kind: .InvalidXml, path, at }
+        xml.Error.TooManyAttributes { at, .. } => fail Error { kind: .InvalidXml, path, at }
+        xml.Error.WrongState { at } => fail Error { kind: .InvalidXml, path, at }
+    }
+    let .Token(token) = step else {
+        if !reader.open_names.is_empty() {
+            fail Error { kind: .Truncated, path, at: reader.scanner.offset() }
+        }
+        return .None
+    }
+
+    if token.kind is .StartTag {
+        if reader.open_names.len() >= MAX_XML_DEPTH {
+            fail Error { kind: .DepthExceeded, path, at: token.start }
+        }
+        let name = std.text.from_utf8_lossy(token.qualified(reader.scanner.buffer()))
+        reader.open_names.push(name)
+    } else if token.kind is .EmptyTag {
+        if reader.open_names.len() >= MAX_XML_DEPTH {
+            fail Error { kind: .DepthExceeded, path, at: token.start }
+        }
+    } else if token.kind is .EndTag {
+        let name = std.text.from_utf8_lossy(token.qualified(reader.scanner.buffer()))
+        let expected = reader.open_names.try_pop() ?? ""
+        if name != expected { fail Error { kind: .InvalidXml, path, at: token.start } }
+    }
+    .Some(token)
+}
+
+/// Skips the remainder of the currently open StartTag element.
+priv fn skip_element(mut reader: XmlReader) fails { Error } {
+    if reader.open_names.is_empty() { return }
+    let target_depth = reader.open_names.len() - 1
+    while next_token(mut reader)? is .Some(_) {
+        if reader.open_names.len() == target_depth { return }
+    }
+}
+
+/// Reads and decodes the text inside the currently open StartTag element up to its matching EndTag.
+priv fn read_element_text(mut reader: XmlReader) -> str fails { Error } {
+    if reader.open_names.is_empty() { return "" }
+    let target_depth = reader.open_names.len() - 1
+    let text_depth = target_depth + 1
+    let out = ""
+    while next_token(mut reader)? is .Some(token) {
+        if reader.open_names.len() == target_depth { return out }
+        if reader.open_names.len() == text_depth && (token.kind is .Text || token.kind is .Cdata) {
+            let chunk = token_text(token, reader.scanner.buffer())
+            append_bounded(mut out, chunk, reader.path, token.start)?
+        }
+    }
+    out
+}
+
+/// Reads the text of a tag that may be either StartTag or EmptyTag.
+priv fn read_tag_text(mut reader: XmlReader, token: xml.Token) -> str fails { Error } {
+    if token.kind is .EmptyTag { return "" }
+    read_element_text(mut reader)?
+}
+
+/// Skips a tag's children when it is a StartTag; does nothing for an EmptyTag.
+priv fn skip_tag(mut reader: XmlReader, token: xml.Token) fails { Error } {
+    if token.kind is .StartTag { skip_element(mut reader)? }
+}
+
+priv fn append_bounded(mut out: str, chunk: str, path: str, at: u64) fails { Error } {
+    if out.len().saturating_add(chunk.len()) > MAX_FIELD_BYTES {
+        fail Error { kind: .FieldTooLarge, path: path.clone(), at }
+    }
+    out.push(chunk)
+}
+
+/// The decoded payload of a Text or Cdata token.
+priv fn token_text(token: xml.Token, buffer: [u8]) -> str {
+    if token.kind is .Cdata { return std.text.from_utf8_lossy(token.content(buffer)) }
+    xml.decode(token.content(buffer))
+}
+
+/// The local element name of a tag with any namespace prefix stripped.
+priv fn local_name(token: xml.Token, buffer: [u8]) -> str {
+    std.text.from_utf8_lossy(token.local(buffer))
+}
+
+/// The decoded value of the first attribute matching this local name, or empty string.
+priv fn attribute_value(token: xml.Token, buffer: [u8], name: str) -> str {
+    if token.attr(buffer, name) is .Some(attribute) { attribute.value(buffer) } else { "" }
+}
+
+/// Whether XML text starts with an [MS-RDL] Report root element.
+pub fn is_rdl_xml(text: str) -> bool {
+    let options = xml.Options { max_token_bytes: MAX_XML_TOKEN_BYTES }
+    let scanner = xml.Scanner.with_options(options)
+    scanner.push(text)
+    scanner.finish()
+
+    let root_found = false
+    let depth: u64 = 0
+    let seen_tokens: u64 = 0
+    while seen_tokens < MAX_SNIFF_TOKENS {
+        seen_tokens += 1
+        let step = scanner.next() catch {
+            xml.Error.Malformed { .. }
+                | xml.Error.Truncated { .. }
+                | xml.Error.TooLarge { .. }
+                | xml.Error.TooManyAttributes { .. }
+                | xml.Error.WrongState { .. } => return false,
+        }
+        let .Token(token) = step else { return false }
+        let buffer = scanner.buffer()
+
+        if !root_found {
+            match token.kind {
+                .Pi | .Comment | .Declaration => continue,
+                .Text => {
+                    if !token_text(token, buffer).trim_view().is_empty() { return false }
+                    continue
+                }
+                .StartTag | .EmptyTag => {
+                    if !token.named(buffer, "Report") { return false }
+                    let root_prefix = std.text.from_utf8_lossy(token.prefix(buffer))
+                    let has_root_ns = false
+                    let attrs = token.attrs(buffer)
+                    while attrs.next(buffer) is .Some(attribute) {
+                        let qualified = std.text.from_utf8_lossy(attribute.qualified(buffer))
+                        if qualified == "xmlns" || qualified.starts_with("xmlns:") {
+                            let uri = bloodpbi.model.to_ascii_lower(attribute.value(buffer))
+                            if uri.contains("schemas.microsoft.com/sqlserver/reporting")
+                                && uri.contains("/reportdefinition") {
+                                return true
+                            }
+                            if root_prefix.is_empty() && qualified == "xmlns" {
+                                has_root_ns = true
+                            } else if !root_prefix.is_empty() && qualified == "xmlns:$root_prefix" {
+                                has_root_ns = true
+                            }
+                        }
+                    }
+                    if has_root_ns || !root_prefix.is_empty() || token.kind is .EmptyTag { return false }
+                    root_found = true
+                    depth = 1
+                }
+                _ => return false,
+            }
+        } else {
+            match token.kind {
+                .StartTag => {
+                    if depth == 1 && is_rdl_root_child(local_name(token, buffer)) { return true }
+                    if depth >= MAX_XML_DEPTH { return false }
+                    depth += 1
+                }
+                .EmptyTag => {
+                    if depth == 1 && is_rdl_root_child(local_name(token, buffer)) { return true }
+                }
+                .EndTag => {
+                    if depth == 0 { return false }
+                    depth -= 1
+                    if depth == 0 { return false }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether raw bytes (UTF-8, UTF-16LE, or UTF-16BE) decode to an [MS-RDL] Report document.
+pub fn is_rdl_bytes(bytes: [u8]) -> bool {
+    let text = decode_text("", bytes) catch { Error { .. } => return false }
+    is_rdl_xml(text)
+}
+
+priv fn is_rdl_root_child(name: str) -> bool {
+    RDL_ROOT_CHILDREN.any { candidate => candidate == name }
+}

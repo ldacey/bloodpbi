@@ -149,6 +149,8 @@ test "the content decides the format of a single file" {
     assert decode("a", mashup_xml()?)?.kind is .DataMashup
     assert decode("a", data_model()?)?.kind is .Abf
     assert decode("a", metadata_database()?)?.kind is .MetadataSqlite
+    assert decode("a", "<Report xmlns=\"http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition\"/>")?.kind
+        is .Rdl
 }
 
 test "the name decides the format of an unclear file" {
@@ -159,6 +161,7 @@ test "the name decides the format of an unclear file" {
     assert detect_kind("x/DataMashup", "") is .Some(.DataMashup)
     assert detect_kind("x/model.json", "{}") is .Some(.Dataflow)
     assert detect_kind("x/mashup.pq", "") is .Some(.Dataflow)
+    assert detect_kind("x/Sales.rdl", "") is .Some(.Rdl)
     assert detect_kind("a.pbit", "") is .Some(.Pbit)
 }
 
@@ -205,6 +208,9 @@ test "a hint sets the format" {
     assert table_names(decode_with_hint("", "PBI_DATAFLOW", MODEL_DATAFLOW)?) == ["Sales"]
     assert table_names(decode_with_hint("", "abf", data_model()?)?) == ["Sales"]
     assert table_names(decode_with_hint("", "metadataSqlite", metadata_database()?)?) == ["Sales"]
+    let rdl_xml = "<Report xmlns=\"http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition\"><DataSets><DataSet Name=\"Sales\"/></DataSets></Report>"
+    assert table_names(decode_with_hint("Quarterly.rdl", "rdl", rdl_xml)?) == ["Sales"]
+    assert table_names(decode_with_hint("Quarterly.rdl", "paginatedReport", rdl_xml)?) == ["Sales"]
     assert decode_with_hint("", "pbit", archive_of(pbir_files("Report/"))?)?.kind is .Pbit
     assert page_names(decode_with_hint("a.json", "", LAYOUT)?) == ["Overview"]
 }
@@ -217,6 +223,7 @@ test "a wrong hint is refused" {
     assert (try decode_with_hint("a", "reportLayout", MODEL_TMSL)).err() is .Some(.Report { .. })
     assert (try decode_with_hint("a", "dataMashup", LAYOUT)).err() is .Some(.Mashup { .. })
     assert (try decode_with_hint("a", "dataflow", LAYOUT)).err() is .Some(.Dataflow { .. })
+    assert (try decode_with_hint("a", "rdl", LAYOUT)).err() is .Some(.Rdl { .. })
     assert (try decode_with_hint("a", "abf", LAYOUT)).err() is .Some(.Backup { .. })
     assert (try decode_with_hint("a", "metadataSqlite", LAYOUT)).err() is .Some(.Metadata { .. })
     assert (try decode_with_hint("a.pbip", "pbip", "{}")).err() == .Some(.UnknownFormat { path: "a.pbip" })
@@ -330,6 +337,14 @@ test "two projects in one folder are refused" {
     let mixed_model_and_flow = [text_file("A.Dataflow/mashup.pq", SECTION), text_file("B.Dataset/model.bim", MODEL_TMSL)].to_vec()
     assert (try decode_files("a", mixed_model_and_flow)).err()
         == .Some(.Ambiguous { first: "A.Dataflow/mashup.pq", second: "B.Dataset/model.bim" })
+
+    let rdl_xml = "<Report xmlns=\"http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition\"/>"
+    assert decode_files("Paginated", [text_file("Paginated/Quarterly.rdl", rdl_xml)])?.kind is .Rdl
+    let two_rdls = [text_file("A.rdl", rdl_xml), text_file("B.rdl", rdl_xml)].to_vec()
+    assert (try decode_files("a", two_rdls)).err() == .Some(.Ambiguous { first: "A.rdl", second: "B.rdl" })
+    let mixed_rdl_and_model = [text_file("A.rdl", rdl_xml), text_file("B/model.bim", MODEL_TMSL)].to_vec()
+    assert (try decode_files("a", mixed_rdl_and_model)).err()
+        == .Some(.Ambiguous { first: "A.rdl", second: "B/model.bim" })
 }
 
 test "folders without parts or with repeated paths are refused" {

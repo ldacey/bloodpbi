@@ -30,6 +30,8 @@ pub enum Error {
     Mashup { cause: bloodpbi.mashup.Error }
     /// The dataflow definition is damaged.
     Dataflow { cause: bloodpbi.dataflow.Error }
+    /// The paginated report (.rdl) definition is damaged.
+    Rdl { cause: bloodpbi.rdl.Error }
     /// The compressed stream of the DataModel part is damaged.
     Compression { cause: bloodpbi.xpress9.Error }
     /// The backup inside the DataModel part is damaged.

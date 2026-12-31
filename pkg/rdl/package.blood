@@ -1,0 +1,10 @@
+/// Power BI Paginated Report (.rdl) decoder from [MS-RDL]. Pure Blood (caps: []).
+Package {
+    name: "bloodpbi.rdl"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodpbi.model" }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

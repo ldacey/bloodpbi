@@ -1,0 +1,376 @@
+/// Scans SSRS VB.NET =... expressions for Fields! references and explicit dataset scopes.
+namespace bloodpbi.rdl
+
+/// Maximum recursion depth when resolving nested function calls inside a VB.NET expression.
+priv const MAX_EXPR_DEPTH: u64 = 64
+
+/// One dataset-qualified field reference extracted from an RDL expression.
+@derive(Eq, Show)
+priv struct ScopedFieldRef {
+    table: str
+    name: str
+}
+
+/// Token classification for VB.NET expression scanning.
+@derive(Copy, Eq, Show)
+priv enum VbTokenKind {
+    Ident
+    StringLit
+    Bang
+    LParen
+    RParen
+    Comma
+    Dot
+    Other
+}
+
+priv struct VbToken {
+    kind: VbTokenKind
+    text: str = ""
+}
+
+@derive(Copy)
+priv struct TokenSpan {
+    start: u64
+    end: u64
+}
+
+/// Extracts dataset-bound Fields! and Fields("...") references from an RDL =... expression.
+priv fn extract_vb_field_refs(
+    expression: str,
+    default_dataset: str,
+    dataset_names: std.BTreeMap<str, str>,
+    non_dataset_scopes: std.BTreeSet<str>,
+) -> Vec<ScopedFieldRef> {
+    let trimmed = expression.trim_view()
+    if !trimmed.starts_with("=") { return [] }
+
+    let tokens = tokenize_vb(trimmed[1..])
+    let refs: Vec<ScopedFieldRef> = []
+    scan_vb_tokens(
+        tokens,
+        0,
+        tokens.len(),
+        default_dataset,
+        dataset_names,
+        non_dataset_scopes,
+        0,
+        mut refs,
+    )
+    refs
+}
+
+priv fn tokenize_vb(text: str) -> Vec<VbToken> {
+    let tokens: Vec<VbToken> = []
+    let pos: u64 = 0
+    let length = text.len()
+    while pos < length {
+        let byte = text.byte(pos)
+        if is_ascii_space(byte) {
+            pos += 1
+            continue
+        }
+        if byte == '"' {
+            pos += 1
+            let value = std.bytes.Bytes.new()
+            while pos < length {
+                let current = text.byte(pos)
+                if current == '"' {
+                    pos += 1
+                    if pos < length && text.byte(pos) == '"' {
+                        value.push_byte('"')
+                        pos += 1
+                        continue
+                    }
+                    break
+                }
+                value.push_byte(current)
+                pos += 1
+            }
+            tokens.push(VbToken { kind: .StringLit, text: std.bytes.Bytes.into_str_lossy(move value) })
+            continue
+        }
+        if is_vb_ident_start(byte) {
+            let start = pos
+            pos += 1
+            while pos < length && is_vb_ident_continue(text.byte(pos)) { pos += 1 }
+            tokens.push(VbToken { kind: .Ident, text: text[start..pos].clone() })
+            continue
+        }
+        let kind: VbTokenKind = match byte {
+            '!' => .Bang,
+            '(' => .LParen,
+            ')' => .RParen,
+            ',' => .Comma,
+            '.' => .Dot,
+            _ => .Other,
+        }
+        tokens.push(VbToken { kind })
+        pos += 1
+    }
+    tokens
+}
+
+priv fn is_vb_ident_start(byte: u8) -> bool {
+    is_word_start(byte) || byte >= 128
+}
+
+priv fn is_vb_ident_continue(byte: u8) -> bool {
+    is_word_continue(byte) || byte >= 128
+}
+
+priv fn scan_vb_tokens(
+    tokens: [VbToken],
+    start: u64,
+    end: u64,
+    current_scope: str,
+    dataset_names: std.BTreeMap<str, str>,
+    non_dataset_scopes: std.BTreeSet<str>,
+    depth: u64,
+    mut out: Vec<ScopedFieldRef>,
+) {
+    let index = start
+    while index < end {
+        let token = tokens[index]
+        if !(token.kind is .Ident) {
+            index += 1
+            continue
+        }
+
+        if bloodpbi.model.eq_ignore_ascii_case(token.text, "Fields") {
+            if index + 2 < end && tokens[index + 1].kind is .Bang && tokens[index + 2].kind is .Ident {
+                push_scoped_ref(mut out, current_scope, tokens[index + 2].text)
+                index += 3
+                continue
+            }
+            if index + 3 < end
+                && tokens[index + 1].kind is .LParen
+                && tokens[index + 2].kind is .StringLit
+                && tokens[index + 3].kind is .RParen {
+                push_scoped_ref(mut out, current_scope, tokens[index + 2].text)
+                index += 4
+                continue
+            }
+            if index + 5 < end
+                && tokens[index + 1].kind is .Dot
+                && tokens[index + 2].kind is .Ident
+                && bloodpbi.model.eq_ignore_ascii_case(tokens[index + 2].text, "Item")
+                && tokens[index + 3].kind is .LParen
+                && tokens[index + 4].kind is .StringLit
+                && tokens[index + 5].kind is .RParen {
+                push_scoped_ref(mut out, current_scope, tokens[index + 4].text)
+                index += 6
+                continue
+            }
+        }
+
+        if depth < MAX_EXPR_DEPTH && index + 1 < end && tokens[index + 1].kind is .LParen {
+            let (args, close_pos) = split_call_args(tokens, index + 2, end)
+            let lower_name = bloodpbi.model.to_ascii_lower(token.text)
+            if is_lookup_call(lower_name) && args.len() >= 4 {
+                if single_string_literal(tokens, args[3]) is .Some(raw_target) {
+                    let target_scope = resolve_lookup_scope(raw_target, current_scope, dataset_names)
+                    scan_vb_tokens(
+                        tokens,
+                        args[0].start,
+                        args[0].end,
+                        current_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                        depth + 1,
+                        mut out,
+                    )
+                    scan_vb_tokens(
+                        tokens,
+                        args[1].start,
+                        args[1].end,
+                        target_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                        depth + 1,
+                        mut out,
+                    )
+                    scan_vb_tokens(
+                        tokens,
+                        args[2].start,
+                        args[2].end,
+                        target_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                        depth + 1,
+                        mut out,
+                    )
+                    for extra in 4..args.len() {
+                        scan_vb_tokens(
+                            tokens,
+                            args[extra].start,
+                            args[extra].end,
+                            current_scope,
+                            dataset_names,
+                            non_dataset_scopes,
+                            depth + 1,
+                            mut out,
+                        )
+                    }
+                    index = if close_pos < end { close_pos + 1 } else { end }
+                    continue
+                }
+            }
+            if is_aggregate_call(lower_name) && args.len() >= 2 {
+                if single_string_literal(tokens, args[1]) is .Some(raw_scope) {
+                    let agg_scope = resolve_aggregate_scope(
+                        raw_scope,
+                        current_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                    )
+                    scan_vb_tokens(
+                        tokens,
+                        args[0].start,
+                        args[0].end,
+                        agg_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                        depth + 1,
+                        mut out,
+                    )
+                    for extra in 2..args.len() {
+                        scan_vb_tokens(
+                            tokens,
+                            args[extra].start,
+                            args[extra].end,
+                            current_scope,
+                            dataset_names,
+                            non_dataset_scopes,
+                            depth + 1,
+                            mut out,
+                        )
+                    }
+                    index = if close_pos < end { close_pos + 1 } else { end }
+                    continue
+                }
+            }
+            if lower_name == "runningvalue" && args.len() >= 3 {
+                if single_string_literal(tokens, args[2]) is .Some(raw_scope) {
+                    let agg_scope = resolve_aggregate_scope(
+                        raw_scope,
+                        current_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                    )
+                    scan_vb_tokens(
+                        tokens,
+                        args[0].start,
+                        args[0].end,
+                        agg_scope,
+                        dataset_names,
+                        non_dataset_scopes,
+                        depth + 1,
+                        mut out,
+                    )
+                    index = if close_pos < end { close_pos + 1 } else { end }
+                    continue
+                }
+            }
+            for arg in args {
+                scan_vb_tokens(
+                    tokens,
+                    arg.start,
+                    arg.end,
+                    current_scope,
+                    dataset_names,
+                    non_dataset_scopes,
+                    depth + 1,
+                    mut out,
+                )
+            }
+            index = if close_pos < end { close_pos + 1 } else { end }
+            continue
+        }
+
+        index += 1
+    }
+}
+
+priv fn push_scoped_ref(mut out: Vec<ScopedFieldRef>, table: str, name: str) {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return }
+    out.push(ScopedFieldRef { table: table.clone(), name: trimmed })
+}
+
+priv fn split_call_args(tokens: [VbToken], start: u64, end: u64) -> (Vec<TokenSpan>, u64) {
+    let args: Vec<TokenSpan> = []
+    let arg_start = start
+    let paren_depth: u64 = 1
+    let pos = start
+    while pos < end {
+        match tokens[pos].kind {
+            .LParen => paren_depth += 1,
+            .RParen => {
+                paren_depth -= 1
+                if paren_depth == 0 {
+                    if pos > arg_start || !args.is_empty() {
+                        args.push(TokenSpan { start: arg_start, end: pos })
+                    }
+                    return (args, pos)
+                }
+            }
+            .Comma => {
+                if paren_depth == 1 {
+                    args.push(TokenSpan { start: arg_start, end: pos })
+                    arg_start = pos + 1
+                }
+            }
+            _ => {}
+        }
+        pos += 1
+    }
+    if end > arg_start || !args.is_empty() {
+        args.push(TokenSpan { start: arg_start, end })
+    }
+    (args, end)
+}
+
+priv fn single_string_literal(tokens: [VbToken], span: TokenSpan) -> Option<str> {
+    if span.end == span.start + 1 && tokens[span.start].kind is .StringLit {
+        return .Some(tokens[span.start].text.clone())
+    }
+    .None
+}
+
+priv fn is_lookup_call(lower_name: str) -> bool {
+    lower_name == "lookup" || lower_name == "lookupset" || lower_name == "multilookup"
+}
+
+priv fn is_aggregate_call(lower_name: str) -> bool {
+    match lower_name {
+        "sum" | "first" | "last" | "count" | "avg" | "min" | "max" | "countdistinct" | "countrows"
+            | "stdev" | "stdevp" | "var" | "varp" | "aggregate" => true,
+        _ => false,
+    }
+}
+
+priv fn resolve_lookup_scope(
+    raw_target: str,
+    current_scope: str,
+    dataset_names: std.BTreeMap<str, str>,
+) -> str {
+    let trimmed = raw_target.trim()
+    if trimmed.is_empty() { return current_scope.clone() }
+    let key = bloodpbi.model.to_ascii_lower(trimmed)
+    dataset_names.get_cloned(key) ?? trimmed
+}
+
+priv fn resolve_aggregate_scope(
+    raw_scope: str,
+    current_scope: str,
+    dataset_names: std.BTreeMap<str, str>,
+    non_dataset_scopes: std.BTreeSet<str>,
+) -> str {
+    let trimmed = raw_scope.trim()
+    if trimmed.is_empty() { return current_scope.clone() }
+    let key = bloodpbi.model.to_ascii_lower(trimmed)
+    if dataset_names.get_cloned(key) is .Some(canonical) { return canonical }
+    if non_dataset_scopes.contains(key) { return current_scope.clone() }
+    trimmed
+}
