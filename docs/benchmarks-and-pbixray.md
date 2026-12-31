@@ -89,7 +89,7 @@ The test fixture places a 10.00 GiB sparse zero hole inside the uncompressed `Da
 | Capability | `bloodpbi` | `pbixray` |
 | --- | --- | --- |
 | License | MIT (`docs/license_audit.json`) | MIT |
-| Implementation | Blood (`v0.0.26`) | Python with Cython and C extensions (`xpress9`, `xmhuffman`, `kaitaistruct`) |
+| Implementation | Blood (`v0.0.28`) | Python with Cython and C extensions (`xpress9`, `xmhuffman`, `kaitaistruct`) |
 | `.pbix` and ZIP64 (> 4 GiB) | Positioned `pread` or `mmap` streaming | In-memory buffer, or `on_disk=True` temporary disk copy |
 | `.pbit` Templates | Yes (`DataModelSchema`, `Report/Layout`, `DataMashup`) | No |
 | `.pbip` Projects (`definition/*.tmdl`, PBIR) | Yes | No |
@@ -124,7 +124,7 @@ Before measuring timings, `tests/test_phase2_rows.py::test_every_sample_row_matc
 | --- | --- |
 | CPU | AMD Ryzen 7 9800X3D 8-Core Processor (`x86_64`, 16 logical CPUs) |
 | Operating System | Linux `7.3.10-1-omarchy` |
-| Blood Compiler | `v0.0.26` (`--release --opt 3 --lto thin`) |
+| Blood Compiler | `v0.0.28` (`--release --opt 3 --lto thin`) |
 | Python | `3.14.3` |
 | `pbixray` / `polars` / `pyarrow` / `duckdb` | `0.15.6` / `2.2.0` / `27.0.0` / `2.0.1` |
 | Iterations | 1 warmup iteration followed by 5 timed iterations per workload |

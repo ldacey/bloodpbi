@@ -158,7 +158,7 @@ def read_blood_compiler_version() -> str:
             )
             if completed.returncode == 0 and completed.stdout.strip():
                 return completed.stdout.strip()
-    return "v0.0.26"
+    return "v0.0.28"
 
 
 def collect_environment_metadata() -> dict[str, Any]:

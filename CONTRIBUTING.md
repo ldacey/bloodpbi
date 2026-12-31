@@ -12,8 +12,8 @@ just check
 
 | Tier | Command | Requirements |
 | --- | --- | --- |
-| Typecheck and lint | `blood check && blood lint --dead` | Blood `v0.0.26` (`blood-lint.json` enforces zero findings and zero dead definitions) |
-| Unit and property | `blood test` (`blood test --seeds 0:64` for multi-seed sweeps) | Blood `v0.0.26` |
+| Typecheck and lint | `blood check && blood lint --dead` | Blood `v0.0.28` (`blood-lint.json` enforces zero findings and zero dead definitions) |
+| Unit and property | `blood test` (`blood test --seeds 0:64` for multi-seed sweeps) | Blood `v0.0.28` |
 | Freestanding Wasm | `just wasm` | Clang 16+ (`wasm32-unknown-unknown`, zero host imports) |
 | Native targets | `just cabi && just cli` | Clang 16+ |
 | Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, `pyarrow`, `xpress9`, `pbixray`), Node.js, and `.NET` (SDK, or `.NET` runtime with Docker to cache `Dax.Vpax` under `.cache/vpax-oracle/`) |

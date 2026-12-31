@@ -9,10 +9,10 @@ priv fn encode_parquet(table: CatalogTable) -> Vec<u8> fails { Error } {
 
     let row_groups: Vec<RowGroupSpan> = []
     if table.row_count > 0 {
-        let scratch = std.compress.zstd.CompressScratch.new()
+        let compressor = new_page_compressor()
         let chunks: Vec<ColumnChunkMeta> = Vec.with_capacity(table.columns.len())
         for column in table.columns {
-            chunks.push(encode_catalog_column(mut file, 0, column.values, table.row_count, mut scratch)?)
+            chunks.push(encode_catalog_column(mut file, 0, column.values, table.row_count, mut compressor)?)
         }
         row_groups.push(RowGroupSpan { row_count: table.row_count, chunks })
         write_page_indexes(mut file, 0, mut row_groups)?
@@ -97,7 +97,7 @@ pub struct ParquetTableWriter {
     /// The byte offset in the output file after the last emitted row group.
     priv offset: u64
     priv row_groups: Vec<RowGroupSpan>
-    priv zstd_scratch: std.compress.zstd.CompressScratch
+    priv compressor: PageCompressor
 }
 
 /// The magic bytes that start a Parquet file.
@@ -115,7 +115,7 @@ pub fn ParquetTableWriter.new(schema: arrow.Schema) -> ParquetTableWriter fails 
         schema: schema.clone(),
         offset: PARQUET_MAGIC.len(),
         row_groups: [],
-        zstd_scratch: std.compress.zstd.CompressScratch.new(),
+        compressor: new_page_compressor(),
     }
 }
 
@@ -135,7 +135,7 @@ pub fn ParquetTableWriter.encode_row_group(
             writer.offset,
             batch.column(index),
             batch.num_rows(),
-            mut writer.zstd_scratch,
+            mut writer.compressor,
         )?)
     }
 

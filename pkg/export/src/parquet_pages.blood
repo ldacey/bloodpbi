@@ -1,6 +1,34 @@
 /// Parquet V2 data page, dictionary page, definition level and page-index serialization.
 namespace bloodpbi.export
 
+/// Reusable Zstd hash tables and compressed-frame output buffer shared across pages and row groups.
+priv struct PageCompressor {
+    scratch: std.compress.zstd.CompressScratch
+    compressed: Vec<u8>
+}
+
+priv fn new_page_compressor() -> PageCompressor {
+    PageCompressor {
+        scratch: std.compress.zstd.CompressScratch.new()
+        compressed: []
+    }
+}
+
+priv fn compress_page_bytes(input: [u8], mut compressor: PageCompressor) {
+    compressor.compressed.clear()
+    let options = std.compress.zstd.EncodeOptions {
+        window_log: std.compress.zstd.ONESHOT_WINDOW_LOG
+        checksum: false
+        content_size: .Some(input.len())
+    }
+    let _ = std.compress.zstd.compress_options_with_scratch_into(
+        input,
+        options,
+        mut compressor.scratch,
+        mut compressor.compressed,
+    )
+}
+
 /// Mutable accumulator tracking one column chunk as its pages are emitted.
 priv struct ChunkBuilder {
     stat_kind: StatKind
@@ -50,22 +78,23 @@ priv fn write_dictionary_page(
     base_offset: u64,
     plan: DictPlan,
     mut builder: ChunkBuilder,
-    mut scratch: std.compress.zstd.CompressScratch,
+    mut compressor: PageCompressor,
 ) fails { Error } {
     let raw_len = plan.raw_dict.len()
     if raw_len > std.i32.MAX.to_u64() { fail .SizeLimit }
-    let compressed = std.compress.zstd.compress_with_scratch(plan.raw_dict, mut scratch)
-    if compressed.len() > std.i32.MAX.to_u64() { fail .SizeLimit }
+    compress_page_bytes(plan.raw_dict, mut compressor)
+    let compressed_len = compressor.compressed.len()
+    if compressed_len > std.i32.MAX.to_u64() { fail .SizeLimit }
 
     let dict_offset = base_offset + out.len()
-    let header = encode_dictionary_page_header(plan.dict_len, raw_len, compressed.len())
+    let header = encode_dictionary_page_header(plan.dict_len, raw_len, compressed_len)
     out.push_bytes(header)
-    out.push_bytes(compressed)
+    out.push_bytes(compressor.compressed)
 
     builder.dictionary_page_offset = .Some(dict_offset)
     builder.data_page_offset = base_offset + out.len()
     builder.total_uncompressed_size += header.len() + raw_len
-    builder.total_compressed_size += header.len() + compressed.len()
+    builder.total_compressed_size += header.len() + compressed_len
 }
 
 /// Writes one DATA_PAGE_V2 with optional Zstd value compression and records page index metadata.
@@ -79,16 +108,17 @@ priv fn write_data_page_v2(
     uncompressed_values: [u8],
     page_tracker: StatTracker,
     mut builder: ChunkBuilder,
-    mut scratch: std.compress.zstd.CompressScratch,
+    mut compressor: PageCompressor,
 ) fails { Error } {
     let is_compressed = !uncompressed_values.is_empty()
-    let payload = if is_compressed {
-        std.compress.zstd.compress_with_scratch(uncompressed_values, mut scratch)
+    let payload_len = if is_compressed {
+        compress_page_bytes(uncompressed_values, mut compressor)
+        compressor.compressed.len()
     } else {
-        []
+        0
     }
     let uncomp_size = def_levels.len() + uncompressed_values.len()
-    let comp_size = def_levels.len() + payload.len()
+    let comp_size = def_levels.len() + payload_len
     if uncomp_size > std.i32.MAX.to_u64() || comp_size > std.i32.MAX.to_u64() { fail .SizeLimit }
 
     let page_offset = base_offset + out.len()
@@ -103,7 +133,7 @@ priv fn write_data_page_v2(
     )
     out.push_bytes(header)
     out.push_bytes(def_levels)
-    out.push_bytes(payload)
+    if is_compressed { out.push_bytes(compressor.compressed) }
 
     let total_page_comp = header.len() + comp_size
     builder.total_uncompressed_size += header.len() + uncomp_size
@@ -151,7 +181,7 @@ priv fn encode_catalog_column(
     base_offset: u64,
     values: ColumnValues,
     row_count: u64,
-    mut scratch: std.compress.zstd.CompressScratch,
+    mut compressor: PageCompressor,
 ) -> ColumnChunkMeta fails { Error } {
     let plan = build_catalog_dict(values, row_count)?
     let builder = ChunkBuilder {
@@ -161,7 +191,7 @@ priv fn encode_catalog_column(
         data_page_offset: base_offset + out.len(),
     }
     if plan.use_dict {
-        write_dictionary_page(mut out, base_offset, plan, mut builder, mut scratch)?
+        write_dictionary_page(mut out, base_offset, plan, mut builder, mut compressor)?
     }
 
     let start: u64 = 0
@@ -174,7 +204,7 @@ priv fn encode_catalog_column(
             let encoded = encode_rle_dictionary(plan.indices.view_of()[start..end], plan.bit_width)
             write_data_page_v2(
                 mut out, base_offset, start, end - start, ENCODING_RLE_DICTIONARY,
-                [], encoded, tracker, mut builder, mut scratch,
+                [], encoded, tracker, mut builder, mut compressor,
             )?
             start = end
         } else {
@@ -182,7 +212,7 @@ priv fn encode_catalog_column(
             let end = push_page_values(mut body, values, start, row_count, mut tracker)?
             write_data_page_v2(
                 mut out, base_offset, start, end - start, ENCODING_PLAIN,
-                [], body.view_of(), tracker, mut builder, mut scratch,
+                [], body.view_of(), tracker, mut builder, mut compressor,
             )?
             start = end
         }
@@ -259,7 +289,7 @@ priv fn encode_array_column(
     base_offset: u64,
     array: arrow.Array,
     row_count: u64,
-    mut scratch: std.compress.zstd.CompressScratch,
+    mut compressor: PageCompressor,
 ) -> ColumnChunkMeta fails { Error } {
     let plan = build_array_dict(array, row_count)?
     let builder = ChunkBuilder {
@@ -269,7 +299,7 @@ priv fn encode_array_column(
         data_page_offset: base_offset + out.len(),
     }
     if plan.use_dict {
-        write_dictionary_page(mut out, base_offset, plan, mut builder, mut scratch)?
+        write_dictionary_page(mut out, base_offset, plan, mut builder, mut compressor)?
     }
 
     let start: u64 = 0
@@ -285,7 +315,7 @@ priv fn encode_array_column(
             dict_pos += non_null
             write_data_page_v2(
                 mut out, base_offset, start, end - start, ENCODING_RLE_DICTIONARY,
-                def_levels.view_of(), encoded, tracker, mut builder, mut scratch,
+                def_levels.view_of(), encoded, tracker, mut builder, mut compressor,
             )?
             start = end
         } else {
@@ -294,7 +324,7 @@ priv fn encode_array_column(
             let def_levels = encode_definition_levels_v2(array, start, end)
             write_data_page_v2(
                 mut out, base_offset, start, end - start, ENCODING_PLAIN,
-                def_levels.view_of(), values.view_of(), tracker, mut builder, mut scratch,
+                def_levels.view_of(), values.view_of(), tracker, mut builder, mut compressor,
             )?
             start = end
         }

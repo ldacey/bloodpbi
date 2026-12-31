@@ -374,6 +374,15 @@ def test_parquet_v2_column_index_and_offset_index_structure(
         for location in locations:
             assert location[1] >= chunk_start
             assert location[1] + location[2] <= chunk_end
+            page_header, payload_start = decode_thrift_struct(file_bytes, location[1])
+            v2_header = page_header[8]
+            def_len = v2_header.get(5, 0)
+            is_compressed = v2_header.get(7, True)
+            if is_compressed and location[2] > (payload_start - location[1]) + def_len:
+                zstd_start = payload_start + def_len
+                assert struct.unpack_from("<I", file_bytes, zstd_start)[0] == 0xFD2FB528
+                frame_header_descriptor = file_bytes[zstd_start + 4]
+                assert (frame_header_descriptor & 0x04) == 0, column_name
 
         if column_name == "NanScore":
             assert 6 not in column_chunk

@@ -280,7 +280,7 @@ If a folder contains two distinct semantic models, two distinct report roots, tw
 
 ## Building from Source
 
-Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
+Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.28`), Clang 16 or newer, and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
