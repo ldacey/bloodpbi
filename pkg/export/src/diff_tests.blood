@@ -159,6 +159,7 @@ test "an absent part compares as empty" {
     assert diff.count(.Measure, .Added) == 1
     assert diff.count(.Relationship, .Added) == 1
     assert diff.count(.Role, .Added) == 2
+    assert diff.count(.Page, .Added) == 1
     assert diff.count(.Visual, .Added) == 2
     assert diff.delta_bytes == 562
 }
@@ -184,6 +185,7 @@ test "diff JSON holds the summary, changes and storage" {
     let text = to_diff_json(diff_artifacts(full_artifact(), after))
     let root = std.json.Cursor.new(text)
     assert root.field("summary")?.field("table")?.field("modified")?.as_u64()? == 1
+    assert root.field("summary")?.field("page")?.field("added")?.as_u64()? == 0
     assert root.field("summary")?.field("visual")?.field("added")?.as_u64()? == 0
     let change = root.field("changes")?.index(0)?
     assert change.field("kind")?.as_str()? == "modified"
@@ -308,4 +310,94 @@ test "diff detects visual layout metadata, visual calculations, and report exten
     ]
     assert diff.changes[0].path == "report/extensions/tables/Sales/measures/ThinMeasure"
     assert diff.changes[1].path == "report/extensions/tables/Sales/measures/AddedThin"
+}
+
+test "adding and removing an empty report page is reported" {
+    let with_empty_page = full_artifact()
+    let report = full_report()
+    report.pages.push(bloodpbi.model.ReportPage {
+        id: "p_empty"
+        display_name: "Blank"
+        ordinal: 1
+        width: 1280.0
+        height: 720.0
+    })
+    with_empty_page.report = .Some(report)
+
+    let added_diff = diff_artifacts(full_artifact(), with_empty_page)
+    assert change_labels(added_diff) == ["added page p_empty"]
+    assert added_diff.changes[0].path == "report/pages/p_empty"
+    assert added_diff.count(.Page, .Added) == 1
+    assert added_diff.count(.Visual, .Added) == 0
+
+    let removed_diff = diff_artifacts(with_empty_page, full_artifact())
+    assert change_labels(removed_diff) == ["removed page p_empty"]
+    assert removed_diff.changes[0].path == "report/pages/p_empty"
+    assert removed_diff.count(.Page, .Removed) == 1
+    assert removed_diff.count(.Visual, .Removed) == 0
+}
+
+test "reordering report pages with updated ordinals is not a difference" {
+    let first = bloodpbi.model.ReportPage {
+        id: "p1"
+        display_name: "Overview"
+        ordinal: 0
+        width: 1280.0
+        height: 720.0
+    }
+    let second = bloodpbi.model.ReportPage {
+        id: "p2"
+        display_name: "Details"
+        ordinal: 1
+        width: 1280.0
+        height: 720.0
+    }
+
+    let before = full_artifact()
+    let before_report = full_report()
+    before_report.pages = [first.clone(), second.clone()]
+    before.report = .Some(before_report)
+
+    let reordered_first = first.clone()
+    reordered_first.ordinal = 1
+    let reordered_second = second.clone()
+    reordered_second.ordinal = 0
+
+    let after = full_artifact()
+    let after_report = full_report()
+    after_report.pages = [reordered_second, reordered_first]
+    after.report = .Some(after_report)
+
+    assert diff_artifacts(before, after).changes.is_empty()
+}
+
+test "changed page properties are named" {
+    let all_changed = full_artifact()
+    let all_report = full_report()
+    all_report.pages[0].display_name = "Executive Summary"
+    all_report.pages[0].page_type = "tooltip"
+    all_report.pages[0].background_image = "StaticResources/RegisteredResources/bg.png"
+    all_report.pages[0].background_color = "#112233"
+    all_report.pages[0].width = 1920.0
+    all_report.pages[0].is_hidden = true
+    all_report.pages[0].is_navigation_target = true
+    all_report.pages[0].field_refs = [
+        bloodpbi.model.FieldRef { kind: .Column, origin: .PageFilter, table: "Date", name: "DateKey" },
+    ]
+    all_changed.report = .Some(all_report)
+
+    let diff_all = diff_artifacts(full_artifact(), all_changed)
+    assert change_labels(diff_all) == [
+        "modified page p1 display_name,page_type,background_image,background_color,size,is_hidden,is_navigation_target,field_refs",
+    ]
+    assert diff_all.changes[0].path == "report/pages/p1"
+
+    let height_changed = full_artifact()
+    let height_report = full_report()
+    height_report.pages[0].height = 1080.0
+    height_changed.report = .Some(height_report)
+
+    let diff_height = diff_artifacts(full_artifact(), height_changed)
+    assert change_labels(diff_height) == ["modified page p1 size"]
+    assert diff_height.changes[0].path == "report/pages/p1"
 }

@@ -26,16 +26,18 @@ pub enum DiffObject {
     Measure
     Relationship
     Role
+    Page
     Visual
 }
 
 /// Every DiffObject in the order a diff lists them.
-pub const DiffObject.ALL: [DiffObject; 6] = [
+pub const DiffObject.ALL: [DiffObject; 7] = [
     DiffObject.Table,
     DiffObject.Column,
     DiffObject.Measure,
     DiffObject.Relationship,
     DiffObject.Role,
+    DiffObject.Page,
     DiffObject.Visual,
 ]
 
@@ -47,6 +49,7 @@ pub fn DiffObject.as_str(object: DiffObject) -> str {
         .Measure => "measure",
         .Relationship => "relationship",
         .Role => "role",
+        .Page => "page",
         .Visual => "visual",
     }
 }
@@ -136,12 +139,14 @@ pub fn diff_artifacts(before: bloodpbi.model.Artifact, after: bloodpbi.model.Art
         changed_relationship_properties,
     )
     let roles = compare_objects(.Role, named_roles(before_model), named_roles(after_model), changed_role_properties)
+    let pages = compare_objects(.Page, named_pages(before), named_pages(after), changed_page_properties)
     let visuals = compare_objects(.Visual, named_visuals(before), named_visuals(after), changed_visual_properties)
     diff.changes.append_move(move tables)
     diff.changes.append_move(move columns)
     diff.changes.append_move(move measures)
     diff.changes.append_move(move relationships)
     diff.changes.append_move(move roles)
+    diff.changes.append_move(move pages)
     diff.changes.append_move(move visuals)
 
     let before_storage = before.storage ?? bloodpbi.model.StorageSummary {}
@@ -317,6 +322,21 @@ priv fn named_roles(model: bloodpbi.model.SemanticModel) -> Vec<Named<bloodpbi.m
             item: role.clone()
         } for role in model.roles
     ]
+}
+
+priv fn named_pages(artifact: bloodpbi.model.Artifact) -> Vec<Named<bloodpbi.model.ReportPage>> {
+    let pages: Vec<Named<bloodpbi.model.ReportPage>> = []
+    if artifact.report is .Some(report) {
+        for page in report.pages {
+            pages.push(Named {
+                key: page.id.clone()
+                label: page.id.clone()
+                path: bloodpbi.audit.page_path(page)
+                item: page.clone()
+            })
+        }
+    }
+    pages
 }
 
 priv fn named_visuals(artifact: bloodpbi.model.Artifact) -> Vec<Named<bloodpbi.model.Visual>> {
@@ -532,6 +552,20 @@ priv fn changed_role_properties(before: bloodpbi.model.Role, after: bloodpbi.mod
         ("table_permissions", same_permissions),
         ("column_permissions", same_column_permissions),
         ("members", same_members),
+    ])
+}
+
+/// Compares a page without its visuals, which are compared as objects of their own, or its ordinal.
+priv fn changed_page_properties(before: bloodpbi.model.ReportPage, after: bloodpbi.model.ReportPage) -> Vec<str> {
+    list_changed([
+        ("display_name", before.display_name == after.display_name),
+        ("page_type", before.page_type == after.page_type),
+        ("background_image", before.background_image == after.background_image),
+        ("background_color", before.background_color == after.background_color),
+        ("size", before.width == after.width && before.height == after.height),
+        ("is_hidden", before.is_hidden == after.is_hidden),
+        ("is_navigation_target", before.is_navigation_target == after.is_navigation_target),
+        ("field_refs", before.field_refs == after.field_refs),
     ])
 }
 

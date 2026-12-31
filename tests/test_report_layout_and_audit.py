@@ -771,3 +771,187 @@ def test_pages_catalog_captures_blank_pages_and_non_additive_page_bytes(
         ),
     ]
     assert duckdb_visual_exclusive_sum == 0
+
+
+def test_diff_detects_empty_pages_and_page_property_changes(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    tmp_path: Path,
+) -> None:
+    """CLI and C ABI diff report added or removed empty pages, ignore tab order, and detect page edits.
+
+    Args:
+        library: Open C11 shared library.
+        command_line_path: Compiled CLI binary path.
+        tmp_path: Pytest temporary directory.
+    """
+
+    def write_pbir_report(
+        root: Path,
+        page_order: list[str],
+        pages: dict[str, dict[str, Any]],
+        bookmarks: dict[str, dict[str, Any]] | None = None,
+    ) -> Path:
+        """Writes a minimal PBIR definition folder with pages and optional bookmarks.
+
+        Args:
+            root: Destination report folder.
+            page_order: Page identifiers listed in pages.json.
+            pages: Mapping from page identifier to page.json dictionary.
+            bookmarks: Optional mapping from bookmark file stem to bookmark JSON dictionary.
+        """
+        definition_dir = root / "definition"
+        pages_dir = definition_dir / "pages"
+        pages_dir.mkdir(parents=True)
+        (definition_dir / "report.json").write_text("{}", encoding="utf-8")
+        (pages_dir / "pages.json").write_text(json.dumps({"pageOrder": page_order}), encoding="utf-8")
+
+        for page_identifier, page_document in pages.items():
+            page_dir = pages_dir / page_identifier
+            page_dir.mkdir(parents=True)
+            (page_dir / "page.json").write_text(json.dumps(page_document), encoding="utf-8")
+
+        if bookmarks:
+            bookmarks_dir = definition_dir / "bookmarks"
+            bookmarks_dir.mkdir(parents=True)
+            for bookmark_name, bookmark_document in bookmarks.items():
+                (bookmarks_dir / f"{bookmark_name}.bookmark.json").write_text(
+                    json.dumps(bookmark_document),
+                    encoding="utf-8",
+                )
+
+        return root
+
+    overview_page: dict[str, Any] = {
+        "name": "p1",
+        "displayName": "Overview",
+        "width": 1280,
+        "height": 720,
+    }
+    blank_page: dict[str, Any] = {
+        "name": "p_blank",
+        "displayName": "Blank",
+        "width": 1280,
+        "height": 720,
+    }
+
+    single_page_dir = write_pbir_report(
+        tmp_path / "single",
+        page_order=["p1"],
+        pages={"p1": overview_page},
+    )
+    two_page_dir = write_pbir_report(
+        tmp_path / "two_pages",
+        page_order=["p1", "p_blank"],
+        pages={"p1": overview_page, "p_blank": blank_page},
+    )
+    reordered_dir = write_pbir_report(
+        tmp_path / "reordered",
+        page_order=["p_blank", "p1"],
+        pages={"p1": overview_page, "p_blank": blank_page},
+    )
+
+    added_cli = read_program_json(command_line_path, "diff", single_page_dir, two_page_dir)
+    assert added_cli == diff_artifacts(library, single_page_dir, two_page_dir)
+    assert added_cli["summary"]["page"] == {"added": 1, "removed": 0, "modified": 0}
+    assert added_cli["changes"] == [
+        {
+            "kind": "added",
+            "object_type": "page",
+            "object_name": "p_blank",
+            "path": "report/pages/p_blank",
+            "changed_properties": [],
+        }
+    ]
+
+    removed_cli = read_program_json(command_line_path, "diff", two_page_dir, single_page_dir)
+    assert removed_cli == diff_artifacts(library, two_page_dir, single_page_dir)
+    assert removed_cli["summary"]["page"] == {"added": 0, "removed": 1, "modified": 0}
+    assert removed_cli["changes"] == [
+        {
+            "kind": "removed",
+            "object_type": "page",
+            "object_name": "p_blank",
+            "path": "report/pages/p_blank",
+            "changed_properties": [],
+        }
+    ]
+
+    reordered_cli = read_program_json(command_line_path, "diff", two_page_dir, reordered_dir)
+    assert reordered_cli == diff_artifacts(library, two_page_dir, reordered_dir)
+    assert reordered_cli["changes"] == []
+
+    edited_overview: dict[str, Any] = {
+        "name": "p1",
+        "displayName": "Tooltip Detail",
+        "type": "Tooltip",
+        "width": 640,
+        "height": 360,
+        "visibility": "HiddenInViewMode",
+        "objects": {
+            "background": [
+                {
+                    "properties": {
+                        "color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#102030'"}}}}},
+                        "image": {
+                            "image": {
+                                "url": {
+                                    "expr": {
+                                        "ResourcePackageItem": {
+                                            "PackageName": "RegisteredResources",
+                                            "ItemName": "canvas_bg.png",
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            ]
+        },
+        "filterConfig": {
+            "filters": [
+                {
+                    "name": "f_region",
+                    "field": {
+                        "Column": {
+                            "Expression": {"SourceRef": {"Entity": "Store"}},
+                            "Property": "Region",
+                        }
+                    },
+                }
+            ]
+        },
+    }
+    navigation_bookmark = {
+        "name": "b1",
+        "explorationState": {"activeSection": "p1"},
+    }
+    edited_dir = write_pbir_report(
+        tmp_path / "edited",
+        page_order=["p1"],
+        pages={"p1": edited_overview},
+        bookmarks={"b1": navigation_bookmark},
+    )
+
+    modified_cli = read_program_json(command_line_path, "diff", single_page_dir, edited_dir)
+    assert modified_cli == diff_artifacts(library, single_page_dir, edited_dir)
+    assert modified_cli["summary"]["page"] == {"added": 0, "removed": 0, "modified": 1}
+    assert modified_cli["changes"] == [
+        {
+            "kind": "modified",
+            "object_type": "page",
+            "object_name": "p1",
+            "path": "report/pages/p1",
+            "changed_properties": [
+                "display_name",
+                "page_type",
+                "background_image",
+                "background_color",
+                "size",
+                "is_hidden",
+                "is_navigation_target",
+                "field_refs",
+            ],
+        }
+    ]

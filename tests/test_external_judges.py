@@ -349,7 +349,7 @@ def test_converted_tmdl_keeps_the_model(
     differences = diff_artifacts(library, artifact_paths[kind], project_path)
 
     assert describe_model(converted["semantic_model"]) == describe_definition()
-    assert {change["object_type"] for change in differences["changes"]} == {"visual"}
+    assert {change["object_type"] for change in differences["changes"]} == {"page", "visual"}
 
 
 def test_report_matches_across_formats(artifact_paths: dict[str, Path], library: BloodPbiLibrary) -> None:
@@ -1778,7 +1778,7 @@ def test_convert_bim_round_trips_pbix_tmdl_and_wasm(
     assert describe_model(inspected_bim["semantic_model"]) == describe_definition()
 
     pbix_diff = read_program_json(command_line_path, "diff", pbix_path, bim_path)
-    assert {change["object_type"] for change in pbix_diff["changes"]} == {"visual"}
+    assert {change["object_type"] for change in pbix_diff["changes"]} == {"page", "visual"}
 
     tmdl_dir = tmp_path / "tmdl"
     tmdl_result = run_program(command_line_path, "convert-tmdl", "--out-dir", tmdl_dir, pbix_path)

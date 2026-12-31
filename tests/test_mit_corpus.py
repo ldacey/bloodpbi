@@ -161,7 +161,7 @@ def test_sample_catalog_reads_alike_in_both_formats(file_name: str, library: Blo
 
 @pytest.mark.parametrize("file_name", FILE_NAMES_WITH_MODEL)
 def test_sample_model_survives_tmdl(file_name: str, library: BloodPbiLibrary, tmp_path: Path) -> None:
-    """A project written from converted TMDL differs from its sample only in visuals.
+    """A project written from converted TMDL differs from its sample only in report pages and visuals.
 
     Args:
         file_name: The file name of the sample.
@@ -176,7 +176,7 @@ def test_sample_model_survives_tmdl(file_name: str, library: BloodPbiLibrary, tm
     project_path = write_converted_project(tmp_path, texts)
     differences = diff_artifacts(library, sample_path, project_path)
 
-    model_changes = [change for change in differences["changes"] if change["object_type"] != "visual"]
+    model_changes = [change for change in differences["changes"] if change["object_type"] not in {"page", "visual"}]
     assert model_changes == []
 
 
@@ -205,7 +205,7 @@ def test_sample_model_survives_bim_without_spurious_policy_range_fields(
     bim_path = tmp_path / "model.bim"
     bim_path.write_text(bim_text, encoding="utf-8")
     differences = diff_artifacts(library, sample_path, bim_path)
-    model_changes = [change for change in differences["changes"] if change["object_type"] != "visual"]
+    model_changes = [change for change in differences["changes"] if change["object_type"] not in {"page", "visual"}]
     assert model_changes == []
 
 
