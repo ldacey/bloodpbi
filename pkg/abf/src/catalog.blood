@@ -1,14 +1,11 @@
 /// Lists the files of a backup and reads them one at a time, for backups larger than memory.
 namespace bloodpbi.abf
 
-/// The largest decompressed backup that is opened in parts by default: 64 GiB.
-pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 68_719_476_736
-
 /// How much of a backup is decoded and held.
 @derive(Copy, Eq, Show)
 pub struct Limits {
-    /// The size of the whole decompressed backup.
-    pub max_image_bytes: u64 = DEFAULT_MAX_IMAGE_BYTES
+    /// The size of the whole decompressed backup: 64 GiB.
+    pub max_image_bytes: u64 = 68_719_476_736
     /// The size of one loaded entry, stored and decompressed, and of each manifest: 512 MiB.
     pub max_entry_bytes: u64 = 536_870_912
     /// The stored size of all entries that open_selected loads: 4 GiB.
@@ -162,7 +159,7 @@ priv struct ImageReader {
 
 priv fn open_reader(catalog: Catalog) -> ImageReader {
     ImageReader {
-        is_plain: catalog.compression is .None
+        is_plain: catalog.compression is .Uncompressed
         stream: bloodpbi.xpress9.StreamCursor.new(catalog.index.clone())
     }
 }
@@ -216,7 +213,7 @@ priv fn open_image(
         max_entry_bytes: limits.max_entry_bytes
         index: bloodpbi.xpress9.StreamIndex { kind: .SingleThreaded, stream_bytes: 0 }
     }
-    if compression is .None {
+    if compression is .Uncompressed {
         if part_bytes > limits.max_image_bytes { fail Error { kind: .TooLarge, at: 0 } }
     } else {
         catalog.index = bloodpbi.xpress9.StreamIndex.open_at(part_bytes, limits.max_image_bytes, read_at)?

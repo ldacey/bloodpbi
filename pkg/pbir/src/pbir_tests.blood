@@ -137,8 +137,8 @@ test "reads visual groups with their layout position" {
 
 test "layout bytes decode from UTF-16 and UTF-8" {
     let expected = parse_layout(sample_layout())?
-    assert parse_layout_bytes(sample_layout())? == expected
-    assert parse_layout_bytes(bloodpbi.model.encode_utf16le(sample_layout()))? == expected
+    assert parse_layout(sample_layout())? == expected
+    assert parse_layout(bloodpbi.model.encode_utf16le(sample_layout()))? == expected
     assert parse_layout("\u{FEFF}${sample_layout()}")? == expected
 }
 
@@ -227,7 +227,7 @@ test "malformed layouts name the faulty property" {
         is .Some(Error { kind: .InvalidJson, path: "sections[0].visualContainers[1].config", .. })
     assert layout_failure("{\"sections\":[{\"visualContainers\":[{\"x\":\"left\"}]}]}")
         == .Some(Error { kind: .WrongType, path: "sections[0].visualContainers[0].x" })
-    assert (try parse_layout_bytes(b"\xFF\xFE{")).err() == .Some(Error { kind: .InvalidText, at: 3 })
+    assert (try parse_layout(b"\xFF\xFE{")).err() == .Some(Error { kind: .InvalidText, at: 3 })
 }
 
 test "null layout properties count as unset" {

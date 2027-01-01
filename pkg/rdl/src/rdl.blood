@@ -338,29 +338,20 @@ priv fn parse_fields(
             let buffer = reader.scanner.buffer()
             let field_name = attribute_value(token, buffer, "Name").trim()
             let type_name = attribute_value(token, buffer, "TypeName").trim()
-            let data_field = ""
-            let has_data_field = false
-            let calc_value = ""
-            let has_value = false
+            let data_field: Option<str> = .None
+            let calc_value: Option<str> = .None
             if token.kind is .StartTag {
-                parse_field_children(
-                    mut reader,
-                    mut data_field,
-                    mut has_data_field,
-                    mut calc_value,
-                    mut has_value,
-                    mut type_name,
-                )?
+                parse_field_children(mut reader, mut data_field, mut calc_value, mut type_name)?
             }
             let data_type = map_clr_type(type_name)
-            if has_data_field {
+            if data_field is .Some(source_column) {
                 columns.push(bloodpbi.model.Column {
                     name: field_name
                     kind: .Data
                     data_type
-                    source_column: data_field
+                    source_column
                 })
-            } else if has_value {
+            } else if calc_value is .Some(expression) {
                 columns.push(bloodpbi.model.Column {
                     name: field_name.clone()
                     kind: .Calculated
@@ -370,7 +361,7 @@ priv fn parse_fields(
                 state.calc_fields.push(RawCalcField {
                     dataset: dataset_name.clone()
                     field_name
-                    expression: calc_value
+                    expression
                 })
             } else {
                 columns.push(bloodpbi.model.Column {
@@ -387,10 +378,8 @@ priv fn parse_fields(
 
 priv fn parse_field_children(
     mut reader: XmlReader,
-    mut data_field: str,
-    mut has_data_field: bool,
-    mut calc_value: str,
-    mut has_value: bool,
+    mut data_field: Option<str>,
+    mut calc_value: Option<str>,
     mut type_name: str,
 ) fails { Error } {
     let parent_depth = reader.open_names.len() - 1
@@ -400,12 +389,10 @@ priv fn parse_field_children(
         let tag = local_name(token, reader.scanner.buffer())
         match tag {
             "DataField" => {
-                has_data_field = true
-                data_field = read_tag_text(mut reader, token)?.trim()
+                data_field = .Some(read_tag_text(mut reader, token)?.trim())
             }
             "Value" => {
-                has_value = true
-                calc_value = read_tag_text(mut reader, token)?
+                calc_value = .Some(read_tag_text(mut reader, token)?)
             }
             "TypeName" => {
                 let candidate = read_tag_text(mut reader, token)?.trim()

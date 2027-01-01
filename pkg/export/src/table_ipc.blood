@@ -7,7 +7,7 @@ priv const IPC_END_OF_STREAM: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
 /// Encodes the message that starts an Arrow IPC stream.
 pub fn encode_ipc_schema(schema: arrow.Schema) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
-    let _ = arrow.write_schema_message(mut out, schema, arrow.IpcWriteOptions {}) catch { cause => fail .Arrow { cause } }
+    let _ = arrow.write_schema_message(mut out, schema) catch { cause => fail .Arrow { cause } }
     out.into_vec()
 }
 
@@ -15,7 +15,7 @@ pub fn encode_ipc_schema(schema: arrow.Schema) -> Vec<u8> fails { Error } {
 pub fn encode_ipc_batch(batch: arrow.RecordBatch) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
     let scratch = arrow.IpcCompressScratch.new()
-    let _ = arrow.write_record_batch_message(mut out, batch, arrow.IpcWriteOptions {}, mut scratch) catch {
+    let _ = arrow.write_record_batch_message(mut out, batch, mut scratch) catch {
         cause => fail .Arrow { cause }
     }
     out.into_vec()

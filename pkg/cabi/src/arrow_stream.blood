@@ -351,7 +351,7 @@ priv fn open_model_arrow_stream(
         return failure_code(failure)
     }
 
-    let schema = session.tables.active_schema() ?? arrow.Schema.new([])
+    let schema = session.tables.schema() ?? arrow.Schema.new([])
     let generation = session.tables.generation()
     let (borrowed_addr, borrowed_size) = model_borrowed_span(session.model, input)
     let _ = std.hot.try_box_put<ModelSession>(handle, move session)

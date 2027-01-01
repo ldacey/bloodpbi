@@ -358,10 +358,10 @@ priv fn push_encoding_stats(mut footer: ThriftWriter, chunk: ColumnChunkMeta) {
 }
 
 /// Writes the encodings list on ColumnMetaData.
-priv fn push_chunk_encodings(mut footer: ThriftWriter, is_optional: bool, used_dictionary: bool) {
+priv fn push_chunk_encodings(mut footer: ThriftWriter, chunk: ColumnChunkMeta) {
     let encodings: Vec<i64> = [ENCODING_PLAIN]
-    if is_optional { encodings.push(ENCODING_RLE) }
-    if used_dictionary { encodings.push(ENCODING_RLE_DICTIONARY) }
+    if chunk.is_optional { encodings.push(ENCODING_RLE) }
+    if chunk.used_dictionary { encodings.push(ENCODING_RLE_DICTIONARY) }
     thrift_open_list(mut footer, 2, THRIFT_I32, encodings.len())
     for encoding in encodings {
         thrift_push_varint(mut footer, zigzag(encoding))
@@ -390,7 +390,7 @@ priv fn push_column_chunk(
     thrift_push_integer(mut footer, 2, THRIFT_I64, 0)
     thrift_open_struct(mut footer, 3)
     thrift_push_integer(mut footer, 1, THRIFT_I32, stored_as)
-    push_chunk_encodings(mut footer, chunk.is_optional, chunk.used_dictionary)
+    push_chunk_encodings(mut footer, chunk)
     thrift_open_list(mut footer, 3, THRIFT_BINARY, 1)
     thrift_push_varint(mut footer, name.len())
     footer.out.push_str(name)

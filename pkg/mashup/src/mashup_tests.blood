@@ -142,6 +142,13 @@ test "finds the section document without regard to case" {
     assert package.metadata_xml == ""
 }
 
+test "finds the section document under rooted and backslash paths" {
+    for path in ["/Formulas/Section1.m", "Formulas\\Section1.m", "\\Formulas\\Section1.m"] {
+        let package = decode(stream_of(package_parts(path, SECTION)?, "", ""))?
+        assert package.queries.len() == 2
+    }
+}
+
 test "an unknown group layout keeps the group GUID" {
     let parts = package_parts("Formulas/Section1.m", SECTION)?
     let package = decode(stream_of(parts, "", metadata_stream(metadata_xml("AAAA"))))?

@@ -297,7 +297,7 @@ priv fn add_partitions(
     for row in table.rows {
         let .Some(owner) = find_id(index.tables, id_at(row, table_id)) else { continue }
 
-        let partition_kind = bloodpbi.model.PartitionKind.from_tmschema_code(id_at(row, kind)) ?? .None
+        let partition_kind = bloodpbi.model.PartitionKind.from_tmschema_code(id_at(row, kind)) ?? .Unspecified
         let is_entity = partition_kind is .Entity
         let is_policy_range = partition_kind is .PolicyRange
         let mode_code = integer_at(row, mode) ?? 2

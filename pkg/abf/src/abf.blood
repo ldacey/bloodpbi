@@ -32,7 +32,7 @@ pub enum Error.Kind {
 /// How the DataModel part was stored.
 @derive(Copy, Eq, Show)
 pub enum Compression {
-    None
+    Uncompressed
     Xpress9
     Xpress9Multithreaded
 }
@@ -40,7 +40,7 @@ pub enum Compression {
 /// The stable name used in exported catalogs.
 pub fn Compression.as_str(compression: Compression) -> str {
     match compression {
-        .None => "none",
+        .Uncompressed => "none",
         .Xpress9 => "xpress9",
         .Xpress9Multithreaded => "xpress9-multithreaded",
     }
@@ -76,7 +76,7 @@ pub struct Backup {
 
 /// The compression named by the first bytes, or None when they start no DataModel part.
 pub fn detect_compression(bytes: [u8]) -> Option<Compression> {
-    if bytes.starts_with(stream_signature()) { return .Some(.None) }
+    if bytes.starts_with(stream_signature()) { return .Some(.Uncompressed) }
 
     match bloodpbi.xpress9.detect_stream(bytes) {
         .Some(.SingleThreaded) => .Some(.Xpress9),
@@ -90,7 +90,7 @@ pub fn open(bytes: [u8], max_output_bytes: u64) -> Backup fails { Error, bloodpb
     let .Some(compression) = detect_compression(bytes) else { fail Error { kind: .UnknownFormat, at: 0 } }
 
     let image: Vec<u8> = []
-    if compression is .None {
+    if compression is .Uncompressed {
         if bytes.len() > max_output_bytes { fail Error { kind: .TooLarge, at: 0 } }
         image.push_bytes(bytes)
     } else {
@@ -103,7 +103,7 @@ pub fn open(bytes: [u8], max_output_bytes: u64) -> Backup fails { Error, bloodpb
     let log = read_log(view_part(image, 0, log_part), log_part.offset)?
     Backup {
         compression
-        compressed_bytes: if compression is .None { 0 } else { bytes.len() }
+        compressed_bytes: if compression is .Uncompressed { 0 } else { bytes.len() }
         object_name: log.object_name.clone()
         has_compressed_entries: header.has_compressed_entries
         entries: match_entries(header, directory, log)?

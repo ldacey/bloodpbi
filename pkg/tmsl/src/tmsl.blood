@@ -216,7 +216,7 @@ priv fn read_partition(node: std.json.DocNode, path: str, _index: u64) -> bloodp
     let mode = text_of(node, "mode", path)?
     let partition = bloodpbi.model.Partition {
         name: required_text(node, "name", path)?
-        kind: .None
+        kind: .Unspecified
         mode: known(bloodpbi.model.StorageMode.from_name(mode), mode, .Default, "mode", path)?
         query_group: text_of(node, "queryGroup", path)?
         annotations: read_annotations(node, path)?

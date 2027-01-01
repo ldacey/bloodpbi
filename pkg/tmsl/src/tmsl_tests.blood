@@ -180,7 +180,7 @@ test "reads every partition source shape" {
             expression_source: "DatabaseQuery"
         },
         bloodpbi.model.Partition { name: "P3", kind: .Query, expression: "SELECT 1\nFROM t", data_source: "Sql" },
-        bloodpbi.model.Partition { name: "P4", kind: .None },
+        bloodpbi.model.Partition { name: "P4", kind: .Unspecified },
     ]
     assert model.tables[1].partitions[0].kind == .CalculationGroup
 }

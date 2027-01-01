@@ -44,14 +44,8 @@ pub struct Options {
     pub min_dictionary_bytes: u64 = 1_048_576
 }
 
-/// Audits an artifact with the default thresholds. Checks that need a part the artifact does not
-/// hold are skipped.
-pub fn run(artifact: bloodpbi.model.Artifact) -> Report {
-    run_with(artifact, Options {})
-}
-
-/// Audits an artifact with the given thresholds.
-pub fn run_with(artifact: bloodpbi.model.Artifact, options: Options) -> Report {
+/// Audits an artifact. Checks that need a part the artifact does not hold are skipped.
+pub fn run(artifact: bloodpbi.model.Artifact, options: Options = Options {}) -> Report {
     if artifact.storage is .Some(storage) { return audit_with_storage(artifact, storage, options) }
     audit_with_storage(artifact, bloodpbi.model.StorageSummary {}, options)
 }

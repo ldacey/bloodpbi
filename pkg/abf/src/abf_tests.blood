@@ -102,7 +102,7 @@ test "a built backup round trips" {
     assert bloodpbi.testfixtures.build_uncompressed_abf(files) == image
 
     let backup = open(image, CAP)?
-    assert backup.compression is .None
+    assert backup.compression is .Uncompressed
     assert backup.compression.as_str() == "none"
     assert backup.compressed_bytes == 0
     assert backup.image_bytes() == image.len()
@@ -142,7 +142,7 @@ test "compressed backups open to the same files" {
 }
 
 test "the three signatures are told apart" {
-    assert detect_compression(bloodpbi.testfixtures.build_uncompressed_abf([])) == .Some(.None)
+    assert detect_compression(bloodpbi.testfixtures.build_uncompressed_abf([])) == .Some(.Uncompressed)
     assert detect_compression(bloodpbi.model.encode_utf16le("This backup was created using XPress9 compression.\u{0}")) == .Some(.Xpress9)
     assert detect_compression(bloodpbi.model.encode_utf16le("This backup was created using multithreaded XPrs9.\u{0}")) == .Some(.Xpress9Multithreaded)
     assert detect_compression(b"SQLite format 3\x00") is .None

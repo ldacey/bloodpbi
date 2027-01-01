@@ -912,7 +912,7 @@ priv fn vpax_column_type_name(kind: bloodpbi.model.ColumnKind) -> str {
 
 priv fn vpax_cardinality_name(cardinality: bloodpbi.model.Cardinality) -> str {
     match cardinality {
-        .None => "None",
+        .Unspecified => "None",
         .One => "One",
         .Many => "Many",
     }

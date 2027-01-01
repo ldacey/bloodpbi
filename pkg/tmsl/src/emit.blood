@@ -206,7 +206,7 @@ priv fn write_partition_fields(mut writer: std.json.Writer, partition: bloodpbi.
     put_optional_str(mut writer, "queryGroup", partition.query_group)
 
     let is_policy_range = partition.kind is .PolicyRange
-    let has_source = partition.kind != .None
+    let has_source = partition.kind != .Unspecified
         || !partition.expression.is_empty()
         || !partition.data_source.is_empty()
         || !partition.entity_name.is_empty()

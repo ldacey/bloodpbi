@@ -76,7 +76,7 @@ priv fn build_rows(row_count: u64, is_null: (u64) -> bool) -> arrow.RecordBatch 
     }
     build_batch([
         integer_array(integers, .Int64)?,
-        arrow.Array.from_f64_options(reals),
+        arrow.Array.from_options<f64>(reals),
         flag_array(flags),
         decimal_array(integers)?,
         integer_array(integers, nanoseconds())?,
@@ -150,8 +150,10 @@ test "every type reads back with its NULL count" {
 
         let numbers = parquet.stats_column_slice(file, metadata, 4)?
         let first: u64 = if case == 2 { 1 } else if case == 3 { 50 } else { 0 }
-        assert numbers.min_int == first.to_i64() * 1_000 - 2_500
-        assert parquet.stats_column_slice(file, metadata, 1)?.min_float == first.to_f64() - 1.5
+        let .Some((min_number, _)) = numbers.int_bounds else { return assert false }
+        assert min_number == first.to_i64() * 1_000 - 2_500
+        let .Some((min_real, _)) = parquet.stats_column_slice(file, metadata, 1)?.float_bounds else { return assert false }
+        assert min_real == first.to_f64() - 1.5
     }
 }
 
@@ -283,7 +285,7 @@ test "a file without columns is refused" {
 }
 
 test "other types and other columns are refused" {
-    let narrow = build_batch([arrow.Array.from_i32s([1])])?
+    let narrow = build_batch([arrow.Array.from_slice<i32>([1])])?
     assert (try ParquetTableWriter.new(narrow.schema())).err() == .Some(.UnsupportedColumn { name: "c0" })
 
     let writer = ParquetTableWriter.new(build_rows(1, { _ => false })?.schema())?
@@ -320,7 +322,7 @@ test "a one-batch Arrow stream can be empty" {
 
     let (schema, none) = arrow.read_stream(encode_batch_ipc_stream(rows.schema(), .None)?)?
     assert schema == rows.schema() && none.is_empty()
-    let other = build_batch([arrow.Array.from_i32s([1])])?
+    let other = build_batch([arrow.Array.from_slice<i32>([1])])?
     assert (try encode_batch_ipc_stream(rows.schema(), .Some(other))).err() == .Some(.SchemaMismatch)
 }
 
@@ -351,9 +353,9 @@ test "dictionary encoding activates on low cardinality and falls back on high ca
     assert text_meta.dictionary_page_offset.is_some()
 
     let low_stats = parquet.stats_column_slice(file, metadata, 0)?
-    assert low_stats.min_int == -2 && low_stats.max_int == 2 && low_stats.nulls == 11
+    assert low_stats.int_bounds == .Some((-2, 2)) && low_stats.nulls == 11
     let text_stats = parquet.stats_column_slice(file, metadata, 2)?
-    assert text_stats.min_bytes == b"cat-0" && text_stats.max_bytes == b"cat-2"
+    assert text_stats.bytes_bounds == .Some((b"cat-0".to_vec(), b"cat-2".to_vec()))
     let .Some(chunk_stat) = low_meta.statistics else { return assert false }
     assert chunk_stat.null_count == .Some(11) && chunk_stat.distinct_count == .Some(5)
 }
@@ -369,7 +371,7 @@ test "dictionary RLE handles bit widths 0 through 15" {
         let file = encode_rows(rows)?
         let metadata = parquet.read_metadata_slice(file)?
         let stats = parquet.stats_column_slice(file, metadata, 0)?
-        assert stats.count == count && stats.min_int == 0 && stats.max_int == (distinct - 1).to_i64()
+        assert stats.count == count && stats.int_bounds == .Some((0, (distinct - 1).to_i64()))
     }
 }
 
@@ -391,13 +393,13 @@ test "utf8 statistic truncation preserves ordering and valid utf8 boundaries" {
 }
 
 test "float statistics omit bounds on NaN and normalize signed zero" {
-    let with_nan = build_batch([arrow.Array.from_f64_options([.Some(1.0), .Some(std.f64.NAN), .Some(2.0)])])?
+    let with_nan = build_batch([arrow.Array.from_options<f64>([.Some(1.0), .Some(std.f64.NAN), .Some(2.0)])])?
     let nan_meta = parquet.read_metadata_slice(encode_rows(with_nan)?)?
     let .Some(nan_chunk) = nan_meta.row_groups[0].columns[0].meta_data else { return assert false }
     let .Some(nan_stat) = nan_chunk.statistics else { return assert false }
     assert !nan_stat.has_min_value && !nan_stat.has_max_value
 
-    let zeroes = build_batch([arrow.Array.from_f64_options([.Some(0.0), .Some(std.f64.from_bits(NEG_ZERO_BITS))])])?
+    let zeroes = build_batch([arrow.Array.from_options<f64>([.Some(0.0), .Some(std.f64.from_bits(NEG_ZERO_BITS))])])?
     let zero_meta = parquet.read_metadata_slice(encode_rows(zeroes)?)?
     let .Some(zero_chunk) = zero_meta.row_groups[0].columns[0].meta_data else { return assert false }
     let .Some(zero_stat) = zero_chunk.statistics else { return assert false }

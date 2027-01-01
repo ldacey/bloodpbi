@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.29"
 
 jobs:
   build:

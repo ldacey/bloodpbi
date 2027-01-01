@@ -623,7 +623,7 @@ priv fn parse_vpax_cardinality(
     match bloodpbi.model.to_ascii_lower(found.as_str() ?? "") {
         "one" => .One,
         "many" => .Many,
-        "none" => .None,
+        "none" => .Unspecified,
         _ => fallback,
     }
 }

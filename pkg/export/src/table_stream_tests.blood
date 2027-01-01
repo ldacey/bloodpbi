@@ -141,7 +141,7 @@ test "a Parquet stream is one file with a row group for each batch" {
     assert [group.num_rows for group in metadata.row_groups] == [5, 5, 2]
     assert metadata.num_rows == 12
     let keys = parquet.stats_column_slice(file, metadata, 0)?
-    assert keys.count == 12 && keys.min_int == -5 && keys.max_int == 6
+    assert keys.count == 12 && keys.int_bounds == .Some((-5, 6))
     let blanks = parquet.stats_column_slice(file, metadata, 8)?
     assert blanks.count == 0 && blanks.nulls == 12
 

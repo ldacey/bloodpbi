@@ -2,7 +2,7 @@
 namespace bloodpbi.export
 
 /// The rows of a chunk when the caller names no number.
-pub const DEFAULT_BATCH_ROWS: u64 = 65_536
+priv const DEFAULT_BATCH_ROWS: u64 = 65_536
 
 priv const METADATA_PATH: str = "metadata.sqlitedb"
 
@@ -208,11 +208,6 @@ pub fn ModelTables.generation(model: ModelTables) -> u64 {
 /// The columns of the active table, or None when no table is currently open.
 pub fn ModelTables.schema(model: ModelTables) -> Option<arrow.Schema> {
     if model.active.is_empty() { .None } else { .Some(model.active[0].reader.schema()) }
-}
-
-/// The active table schema, or None when no table is currently open.
-pub fn ModelTables.active_schema(model: ModelTables) -> Option<arrow.Schema> {
-    model.schema()
 }
 
 /// The rows of the active table, or None when no table is currently open.

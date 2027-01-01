@@ -1,6 +1,6 @@
 # bloodpbi
 
-`bloodpbi` is an MIT-licensed pure-Blood (`v0.0.28`) Power BI decoder, VertiPaq and report auditor, expression extractor, Apache Arrow and Parquet V2 exporter, TMDL converter, C11 shared library, and freestanding WebAssembly module. Python in `tests/` is the external differential test harness only and must never become a shipped runtime package (see [docs/architecture.md](docs/architecture.md) for architecture decisions).
+`bloodpbi` is an MIT-licensed pure-Blood (`v0.0.29`) Power BI decoder, VertiPaq and report auditor, expression extractor, Apache Arrow and Parquet V2 exporter, TMDL converter, C11 shared library, and freestanding WebAssembly module. Python in `tests/` is the external differential test harness only and must never become a shipped runtime package (see [docs/architecture.md](docs/architecture.md) for architecture decisions).
 
 ## Rules
 
@@ -13,7 +13,7 @@
    - Only `pkg/cabi` declares `ffi: Ffi { symbols: ["bloodpbi_*", "bpbi_arrow_cb_*"], common: Link { c_sources: ["src/arrow_c_abi.c"] } }` while keeping `caps: []`, freestanding C11 (`<stddef.h>` and `<stdint.h>` only), and zero `std.Unsafe`.
    - Only `pkg/cli` declares host capabilities (`caps: [.Fs, .Stdio, .Env]`), and `just wasm` must always succeed with zero WebAssembly imports.
 
-3. **Blood `v0.0.28` Idioms, Safety, and Finish Gate:**
+3. **Blood `v0.0.29` Idioms, Safety, and Finish Gate:**
    - Mark cross-package items `pub` and module-local helpers `priv`, and keep `blood-lint.json` (`{"lexicon": true}`) clean with zero lint findings (including advice) and zero dead definitions (`blood lint` and `blood lint --dead`).
    - Use `@derive(Copy)` (not `copy struct`), `let x = 0` (not `let mut`), `loop (i: u64 = 0) { ... continue(i + 1) }` (not `recur`), `.len()` (not `.len`), `.Some(x)` / `.None` / `.Ok(x)` / `.Err(e)`, `to_u64()` / `to_i64()` / `to_u8()` (not `as`), `//` and `///` only (`/* */` is refused), and no `dbg(...)` in library packages.
    - Enforce bounded memory and forward loop progress on untrusted binary inputs, failing closed with typed errors on truncated, overlapping, or oversized data.

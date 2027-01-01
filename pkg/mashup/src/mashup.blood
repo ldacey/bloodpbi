@@ -68,13 +68,14 @@ priv fn unwrap_base64(bytes: [u8]) -> Vec<u8> fails { Error } {
 }
 
 priv fn read_section_document(package_parts: [u8]) -> str fails { Error } {
-    let archive = zip.Archive.from_bytes(package_parts) catch {
+    let options = zip.Options { validate_paths: false }
+    let archive = zip.Archive.from_bytes_with(package_parts, options) catch {
         _ => fail Error { kind: .InvalidArchive, part: .PackageParts }
     }
     let .Some(index) = find_section_entry(archive) else {
         fail Error { kind: .MissingSection, part: .PackageParts }
     }
-    let bytes = archive.bytes_at(index, zip.Options.default()) catch {
+    let bytes = archive.bytes_at(index, options) catch {
         _ => fail Error { kind: .InvalidArchive, part: .PackageParts }
     }
     decode_part_text(bytes, .Section)?

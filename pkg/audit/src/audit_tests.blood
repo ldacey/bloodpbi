@@ -236,7 +236,7 @@ test "dictionary bloat needs both many values and a large dictionary" {
     assert objects_of(report, .HighCardinalityColumn) == ["Sales[Guid]"]
     assert findings_of(report, .HighCardinalityColumn)[0].wasted_bytes == 20_000_000
 
-    let relaxed = run_with(artifact, Options { min_distinct_count: 1_000 })
+    let relaxed = run(artifact, Options { min_distinct_count: 1_000 })
     assert objects_of(relaxed, .HighCardinalityColumn) == ["Sales[Guid]", "Sales[Notes]"]
 }
 

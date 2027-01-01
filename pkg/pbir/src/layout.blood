@@ -1,18 +1,12 @@
 /// Reads the legacy Report/Layout document.
 namespace bloodpbi.pbir
 
-/// Parses the bytes of a Report/Layout part or of a legacy report.json file.
-pub fn parse_layout_bytes(bytes: [u8]) -> bloodpbi.model.Report fails { Error } {
+/// Parses the bytes of a Report/Layout part or of a legacy report.json file. The filters, config,
+/// query and dataTransforms properties may hold JSON strings or plain JSON.
+pub fn parse_layout(bytes: [u8]) -> bloodpbi.model.Report fails { Error } {
     let document = std.json.Doc.new()
     load_encoded_document(bytes, "", mut document)?
     read_layout(document.root())?
-}
-
-/// Parses the text of a Report/Layout part. The filters, config, query and dataTransforms
-/// properties may hold JSON strings or plain JSON.
-pub fn parse_layout(text: str) -> bloodpbi.model.Report fails { Error } {
-    let bytes: [u8] = text
-    parse_layout_bytes(bytes)?
 }
 
 priv fn read_layout(root: std.json.DocNode) -> bloodpbi.model.Report fails { Error } {

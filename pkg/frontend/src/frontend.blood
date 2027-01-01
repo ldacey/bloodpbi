@@ -95,7 +95,7 @@ priv fn decode_as(
             artifact.semantic_model = .Some(read_tmdl(files)?)
         }
         .ReportLayout => {
-            artifact.report = .Some(bloodpbi.pbir.parse_layout_bytes(bytes) catch { cause => fail .Report { cause } })
+            artifact.report = .Some(bloodpbi.pbir.parse_layout(bytes) catch { cause => fail .Report { cause } })
         }
         .DataMashup => artifact.mashup = .Some(read_mashup(bytes)?),
         .Dataflow => add_dataflow(mut artifact, bytes)?,
@@ -167,7 +167,7 @@ priv fn add_vpax(mut artifact: bloodpbi.model.Artifact, path: str, bytes: [u8]) 
 
 /// Adds the model and the storage of a DataModel part.
 priv fn add_data_model(mut artifact: bloodpbi.model.Artifact, bytes: [u8]) fails { Error } {
-    let decoded = bloodpbi.vertipaq.read_data_model(bytes, bloodpbi.abf.DEFAULT_MAX_IMAGE_BYTES) catch {
+    let decoded = bloodpbi.vertipaq.read_data_model(bytes, bloodpbi.abf.Limits {}.max_image_bytes) catch {
         bloodpbi.xpress9.Error { kind, at } => fail .Compression { cause: bloodpbi.xpress9.Error { kind, at } },
         bloodpbi.abf.Error { kind, at } => fail .Backup { cause: bloodpbi.abf.Error { kind, at } },
         bloodpbi.vertipaq.Error { kind, at } => fail .Metadata { cause: bloodpbi.vertipaq.Error { kind, at } },

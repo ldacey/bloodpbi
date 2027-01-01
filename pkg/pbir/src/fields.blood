@@ -34,7 +34,7 @@ priv struct RefList {
 /// What a matched expression node held.
 @derive(Copy, Eq, Show)
 priv enum ExpressionMatch {
-    None
+    Unmatched
     Field
     VisualCalculation
 }
@@ -166,7 +166,7 @@ priv fn collect_fields(
     let has_calculation = match collect_expression(node, fallback_name, mut names, mut fields) {
         .VisualCalculation => true,
         .Field => false,
-        .None => {
+        .Unmatched => {
             let found = false
             let members = node.fields()
             while members.next(node) is .Some(member) {
@@ -241,7 +241,7 @@ priv fn collect_expression(
         }
         return .Field
     }
-    .None
+    .Unmatched
 }
 
 priv fn nested_text(node: std.json.DocNode, key: str, child_key: str) -> str {

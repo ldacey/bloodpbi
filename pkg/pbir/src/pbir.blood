@@ -25,7 +25,7 @@ pub fn parse(files: [bloodpbi.model.VirtualFile]) -> bloodpbi.model.Report fails
     let layout = find_part(parts, "report/layout") ?? find_part(parts, "report.json") ?? parts.len()
     if layout == parts.len() { fail Error { kind: .MissingPart, path: "definition/report.json" } }
     let path = parts[layout].path.clone()
-    let report = parse_layout_bytes(files[parts[layout].index].bytes) catch {
+    let report = parse_layout(files[parts[layout].index].bytes) catch {
         Error { kind, path: property_path, at } => fail Error { kind, path: "$path#$property_path", at }
     }
     let root = path[..path.len() - bloodpbi.model.path_basename(path).len()].clone()

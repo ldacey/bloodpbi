@@ -129,7 +129,7 @@ priv fn full_model() -> bloodpbi.model.SemanticModel {
                     },
                     bloodpbi.model.Partition {
                         name: "P_None"
-                        kind: .None
+                        kind: .Unspecified
                         mode: .Default
                     },
                 ]

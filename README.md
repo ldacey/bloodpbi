@@ -137,17 +137,17 @@ Measured across the 11 model-bearing sample `.pbix` files (`91` tables, `891,795
 
 | Workload | `bloodpbi` | `pbixray` `0.15.6` |
 |---|---|---|
-| Read metadata across 11 `.pbix` files | `120.4 ms` (JSON) / `123.3 ms` (13-table catalog) / `138.9 ms` (CLI) | `181.6 ms` (9 metadata properties) |
-| Read all 91 tables (`891,795` rows) into Arrow / Polars | `148.5 ms` to PyArrow / `155.9 ms` to Polars | `1,266.0 ms` to PyArrow (`869.3 ms` to pandas) |
-| Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `38.2 ms` to Polars (`33.5 ms` reading 1 column) | `318.5 ms` to pandas |
-| Peak memory across all 91 sample tables | `95.1 MiB` to `115.5 MiB` | `301.9 MiB` |
-| Stream a 10 GiB `.pbix` archive under a 512 MiB memory limit | `22.5` to `22.8 MiB` CLI peak memory (`0.9` to `24.8 ms`) | `MemoryError` (unless `on_disk=True` writes a 10 GiB temp file) |
+| Read metadata across 11 `.pbix` files | `131.1 ms` (JSON) / `133.9 ms` (13-table catalog) / `141.5 ms` (CLI) | `179.5 ms` (9 metadata properties) |
+| Read all 91 tables (`891,795` rows) into Arrow / Polars | `142.1 ms` to PyArrow / `154.8 ms` to Polars | `1,317.8 ms` to PyArrow (`881.2 ms` to pandas) |
+| Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `39.4 ms` to Polars (`34.0 ms` reading 1 column) | `327.0 ms` to pandas |
+| Peak memory across all 91 sample tables | `99.2 MiB` to `110.6 MiB` | `300.3 MiB` |
+| Stream a 10 GiB `.pbix` archive under a 512 MiB memory limit | `22.6` to `22.7 MiB` CLI peak memory (`0.9` to `26.0 ms`) | `MemoryError` (unless `on_disk=True` writes a 10 GiB temp file) |
 
 Full methodology, column-projection timings, and trade-offs (including when `pip install pbixray` is simpler) are in [docs/benchmarks-and-pbixray.md](docs/benchmarks-and-pbixray.md).
 
 ## Build from Source
 
-Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.28`), Clang 16 or newer, and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
+Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.29`), Clang 16 or newer, and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh

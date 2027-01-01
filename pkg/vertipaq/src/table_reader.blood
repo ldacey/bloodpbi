@@ -140,7 +140,7 @@ pub fn TableReader.read_chunk(
         arrays.push(decode_values(column.values, ids)?)
     }
     reader.ids = move ids
-    arrow.RecordBatch.with_row_count(reader.schema.clone(), move arrays, count) catch { _ => fail Error { kind: .BadBatch, at: 0 } }
+    arrow.RecordBatch.new(reader.schema.clone(), move arrays, .Some(count)) catch { _ => fail Error { kind: .BadBatch, at: 0 } }
 }
 
 priv fn ColumnReader.row_count(column: ColumnReader) -> u64 {

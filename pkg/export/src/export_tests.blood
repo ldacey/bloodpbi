@@ -62,8 +62,7 @@ priv fn check_parquet_file(bytes: [u8], table: CatalogTable) fails { parquet.Err
                 let sorted = texts.clone()
                 sorted.sort()
                 if !sorted.is_empty() {
-                    assert stats.min_bytes == std.bytes.of_str(sorted[0])
-                    assert stats.max_bytes == std.bytes.of_str(sorted[sorted.len() - 1])
+                    assert stats.bytes_bounds == .Some((std.bytes.of_str(sorted[0]), std.bytes.of_str(sorted[sorted.len() - 1])))
                 }
             }
             .Integer(integers) => {
@@ -73,8 +72,7 @@ priv fn check_parquet_file(bytes: [u8], table: CatalogTable) fails { parquet.Err
                 let sorted = integers.clone()
                 sorted.sort()
                 if !sorted.is_empty() {
-                    assert stats.min_int == sorted[0]
-                    assert stats.max_int == sorted[sorted.len() - 1]
+                    assert stats.int_bounds == .Some((sorted[0], sorted[sorted.len() - 1]))
                 }
                 let sum: i64 = 0
                 for value in integers { sum += value }
@@ -85,9 +83,10 @@ priv fn check_parquet_file(bytes: [u8], table: CatalogTable) fails { parquet.Err
                 let stats = parquet.stats_column_slice(bytes, metadata, position)?
                 assert stats.count == reals.len()
                 if !reals.is_empty() {
-                    assert reals.contains(stats.min_float)
-                    assert reals.all({ value => value >= stats.min_float && value <= stats.max_float })
-                    assert reals.contains(stats.max_float)
+                    let .Some((min_real, max_real)) = stats.float_bounds else { return assert false }
+                    assert reals.contains(min_real)
+                    assert reals.all({ value => value >= min_real && value <= max_real })
+                    assert reals.contains(max_real)
                 }
             }
             .Flag(flags) => {
@@ -509,8 +508,7 @@ test "extreme numbers survive and oversized counts stop at the signed maximum" {
     let file = encode_parquet(table) catch { cause => fail RoundTripError.Export { cause } }
     let metadata = parquet.read_metadata_slice(file) catch { cause => fail RoundTripError.Parquet { cause } }
     let integers = parquet.stats_column_slice(file, metadata, 0) catch { cause => fail RoundTripError.Parquet { cause } }
-    assert integers.min_int == std.i64.MIN
-    assert integers.max_int == -1
+    assert integers.int_bounds == .Some((std.i64.MIN, -1))
     let stream = encode_arrow_stream(table) catch { cause => fail RoundTripError.Arrow { cause } }
     check_arrow_stream(stream, table) catch { cause => fail RoundTripError.Arrow { cause } }
 }

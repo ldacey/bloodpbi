@@ -92,8 +92,8 @@ priv fn build_arrow_batch(table: CatalogTable) -> arrow.RecordBatch fails { arro
     for column in table.columns {
         let array = match column.values {
             .Text(values) => arrow.Array.from_strs(values)?,
-            .Integer(values) => arrow.Array.from_i64s(values),
-            .Real(values) => arrow.Array.from_f64s(values),
+            .Integer(values) => arrow.Array.from_slice(values),
+            .Real(values) => arrow.Array.from_slice(values),
             .Flag(values) => arrow.Array.from_bools(values),
         }
         fields.push(arrow.Field.new(column.name, array.data_type(), false))
@@ -101,5 +101,5 @@ priv fn build_arrow_batch(table: CatalogTable) -> arrow.RecordBatch fails { arro
     }
 
     let schema = arrow.Schema.new(fields)
-    arrow.RecordBatch.with_row_count(move schema, move arrays, table.row_count)?
+    arrow.RecordBatch.new(move schema, move arrays, .Some(table.row_count))?
 }
