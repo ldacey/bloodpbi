@@ -94,12 +94,17 @@ def test_probe_estate_redacts_all_identifiers_and_errors(
     assert "<PATH>" in failed_entry["commands"]["inspect"]["error_kind"]
 
 
-def test_probe_estate_measures_pbix_parquet_and_pbixray_parity(command_line_path: Path, tmp_path: Path) -> None:
+def test_probe_estate_measures_pbix_parquet_and_pbixray_parity(
+    command_line_path: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Runs probe_estate on rls_sample_report.pbix and synthetic .pbix and verifies Parquet and pbixray telemetry.
 
     Args:
         command_line_path: Prebuilt bloodpbi CLI path from conftest.
         tmp_path: Temporary test directory.
+        capsys: Pytest standard output and error capture fixture.
     """
     pytest.importorskip("duckdb")
     has_pbixray = True
@@ -126,6 +131,11 @@ def test_probe_estate_measures_pbix_parquet_and_pbixray_parity(command_line_path
         arguments.insert(0, "--compare-pbixray")
 
     report = probe_estate.run_estate_probe(arguments)
+    captured = capsys.readouterr()
+    assert "exported 11/11 tables" in captured.err
+    assert "rls_sample_report" not in captured.err.lower()
+    assert "dynamic rls" not in captured.err.lower()
+
     serialized = json.dumps(report)
     assert "rls_sample_report" not in serialized.lower()
     assert "syntheticprobe" not in serialized.lower()

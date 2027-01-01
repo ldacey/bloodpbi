@@ -238,6 +238,18 @@ test "export-tables escapes special characters in table names" {
     assert stems.unique_stem("a/b") == "a%2Fb-2"
 }
 
+test "export-tables finishes writing all tables even when stdout pipe closes early" {
+    provide { std.sys.MemFs } {
+        put_model_part("/sales.abf")?
+        provide { std.sys.Stdio.BrokenPipe } {
+            assert run(["export-tables", "--out-dir", "/out", "--batch-rows", "5", "/sales.abf"]) == STATUS_OK
+        }
+        assert std.sys.Fs.read("/out/Readings.parquet")? == expected_named_table("Readings", .Parquet, 5)?
+        assert std.sys.Fs.read("/out/Pending.parquet")? == expected_named_table("Pending", .Parquet, 5)?
+        assert std.sys.Fs.list("/out")?.len() == 2
+    }
+}
+
 test "export-tables fails closed without creating output files on bad requests" {
     provide { std.sys.MemFs } {
         put_model_part("/sales.abf")?

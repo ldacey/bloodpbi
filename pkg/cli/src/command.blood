@@ -148,12 +148,7 @@ priv fn run_command(
         }
         .ExportTables { out_dir, table, batch_rows, format, path } => {
             if batch_rows == 0 { fail .NoBatchRows }
-            let written = write_tables(path, out_dir, table, batch_rows, format)?
-            let output = ""
-            for out in written {
-                output.push("$out\n")
-            }
-            print_text(output)?
+            write_tables(path, out_dir, table, batch_rows, format)?
         }
         .ExportVpax { out, path } => {
             let artifact = load_artifact(path)?

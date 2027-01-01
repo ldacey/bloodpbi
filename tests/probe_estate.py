@@ -288,38 +288,101 @@ def write_progress(message: str) -> None:
     sys.stderr.flush()
 
 
-def run_timed_command(command_arguments: list[str], stdout_path: Path, stderr_path: Path) -> dict[str, Any]:
+def run_timed_command(
+    command_arguments: list[str],
+    stdout_path: Path,
+    stderr_path: Path,
+    progress_prefix: str | None = None,
+    expected_lines: int = 0,
+) -> dict[str, Any]:
     """Executes one CLI command into temporary output files and records elapsed time and peak memory.
 
     Args:
         command_arguments: Executable path followed by CLI arguments.
         stdout_path: Temporary file receiving standard output.
         stderr_path: Temporary file receiving standard error.
+        progress_prefix: Optional redacted prefix for live per-line progress logs.
+        expected_lines: Optional expected output line count for progress display.
     """
     with stdout_path.open("wb") as stdout_handle, stderr_path.open("wb") as stderr_handle:
         start_ns = time.perf_counter_ns()
-        if sys.platform == "win32":
+        if progress_prefix is None:
+            if sys.platform == "win32":
+                process = subprocess.Popen(
+                    command_arguments,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_handle,
+                    stderr=stderr_handle,
+                )
+                with process:
+                    exit_code = process.wait()
+                    peak_memory_bytes = read_windows_process_peak_bytes(int(process._handle))
+            else:
+                file_actions = [
+                    (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+                    (os.POSIX_SPAWN_DUP2, stdout_handle.fileno(), 1),
+                    (os.POSIX_SPAWN_DUP2, stderr_handle.fileno(), 2),
+                ]
+                process_id = os.posix_spawn(
+                    command_arguments[0],
+                    command_arguments,
+                    os.environ,
+                    file_actions=file_actions,
+                )
+                _, wait_status, resource_usage = os.wait4(process_id, 0)
+                exit_code = os.waitstatus_to_exitcode(wait_status)
+                rss_multiplier = 1 if sys.platform == "darwin" else KIBIBYTE
+                peak_memory_bytes = int(resource_usage.ru_maxrss) * rss_multiplier
+        elif sys.platform == "win32":
             process = subprocess.Popen(
                 command_arguments,
                 stdin=subprocess.DEVNULL,
-                stdout=stdout_handle,
+                stdout=subprocess.PIPE,
                 stderr=stderr_handle,
             )
             with process:
+                completed_lines = 0
+                if process.stdout is not None:
+                    for raw_line in process.stdout:
+                        stdout_handle.write(raw_line)
+                        completed_lines += 1
+                        elapsed_seconds = (time.perf_counter_ns() - start_ns) / 1_000_000_000.0
+                        total_label = f"/{expected_lines}" if expected_lines > 0 else ""
+                        write_progress(
+                            f"{progress_prefix}: exported {completed_lines}{total_label} tables ({elapsed_seconds:.1f}s)"
+                        )
                 exit_code = process.wait()
                 peak_memory_bytes = read_windows_process_peak_bytes(int(process._handle))
         else:
+            read_fd, write_fd = os.pipe()
             file_actions = [
                 (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-                (os.POSIX_SPAWN_DUP2, stdout_handle.fileno(), 1),
+                (os.POSIX_SPAWN_CLOSE, read_fd),
+                (os.POSIX_SPAWN_DUP2, write_fd, 1),
                 (os.POSIX_SPAWN_DUP2, stderr_handle.fileno(), 2),
             ]
-            process_id = os.posix_spawn(
-                command_arguments[0],
-                command_arguments,
-                os.environ,
-                file_actions=file_actions,
-            )
+            try:
+                process_id = os.posix_spawn(
+                    command_arguments[0],
+                    command_arguments,
+                    os.environ,
+                    file_actions=file_actions,
+                )
+            except Exception:
+                os.close(read_fd)
+                os.close(write_fd)
+                raise
+            os.close(write_fd)
+            completed_lines = 0
+            with os.fdopen(read_fd, "rb") as pipe_reader:
+                for raw_line in pipe_reader:
+                    stdout_handle.write(raw_line)
+                    completed_lines += 1
+                    elapsed_seconds = (time.perf_counter_ns() - start_ns) / 1_000_000_000.0
+                    total_label = f"/{expected_lines}" if expected_lines > 0 else ""
+                    write_progress(
+                        f"{progress_prefix}: exported {completed_lines}{total_label} tables ({elapsed_seconds:.1f}s)"
+                    )
             _, wait_status, resource_usage = os.wait4(process_id, 0)
             exit_code = os.waitstatus_to_exitcode(wait_status)
             rss_multiplier = 1 if sys.platform == "darwin" else KIBIBYTE
@@ -394,6 +457,7 @@ def summarize_inspect_and_audit(inspect_payload: dict[str, Any], audit_payload: 
     auto_date_table_count = 0
     measure_only_table_count = 0
     refresh_policy_table_count = 0
+    row_number_keys: set[tuple[str, str]] = set()
 
     semantic_model = inspect_payload.get("semantic_model")
     if isinstance(semantic_model, dict):
@@ -409,9 +473,12 @@ def summarize_inspect_and_audit(inspect_payload: dict[str, Any], audit_payload: 
             for column in columns:
                 kind = str(column.get("kind") or "unknown")
                 data_type = str(column.get("data_type") or "unknown")
+                column_name = str(column.get("name") or "")
                 column_kinds[kind] += 1
                 column_data_types[data_type] += 1
-                if kind != "rowNumber":
+                if kind == "rowNumber":
+                    row_number_keys.add((table_name, column_name))
+                else:
                     non_row_number_columns += 1
             if non_row_number_columns == 0:
                 measure_only_table_count += 1
@@ -458,6 +525,7 @@ def summarize_inspect_and_audit(inspect_payload: dict[str, Any], audit_payload: 
         compressed_abf_bytes = int(storage.get("compressed_bytes") or 0)
         decompressed_abf_bytes = int(storage.get("decompressed_abf_bytes") or 0)
         for table_storage in storage.get("tables") or []:
+            storage_table_name = str(table_storage.get("table") or "")
             row_count = int(table_storage.get("row_count") or 0)
             partition_count = int(table_storage.get("partition_count") or 0)
             max_table_rows = max(max_table_rows, row_count)
@@ -467,6 +535,7 @@ def summarize_inspect_and_audit(inspect_payload: dict[str, Any], audit_payload: 
             user_hierarchy_bytes += int(table_storage.get("user_hierarchy_bytes") or 0)
 
             for column_storage in table_storage.get("columns") or []:
+                storage_column_name = str(column_storage.get("column") or "")
                 encoding_label = str(column_storage.get("physical_encoding") or "unstored")
                 physical_encodings[encoding_label] += 1
                 column_data_bytes = int(column_storage.get("data_bytes") or 0)
@@ -474,7 +543,8 @@ def summarize_inspect_and_audit(inspect_payload: dict[str, Any], audit_payload: 
                 data_bytes += column_data_bytes
                 dictionary_bytes += column_dict_bytes
                 hierarchy_bytes += int(column_storage.get("hierarchy_bytes") or 0)
-                max_distinct_count = max(max_distinct_count, int(column_storage.get("distinct_count") or 0))
+                if (storage_table_name, storage_column_name) not in row_number_keys:
+                    max_distinct_count = max(max_distinct_count, int(column_storage.get("distinct_count") or 0))
                 max_dictionary_bytes = max(max_dictionary_bytes, column_dict_bytes)
                 max_segment_count = max(max_segment_count, int(column_storage.get("segment_count") or 0))
                 max_partition_count = max(max_partition_count, int(column_storage.get("partition_count") or 0))
@@ -881,9 +951,13 @@ def probe_one_artifact(
         and model_summary["detected_kind"] in {"pbix", "abf"}
     )
     if can_export_rows:
+        expected_export_tables = max(
+            int(model_summary["counts"].get("tables", 0)) - int(model_summary["measure_only_table_count"]),
+            0,
+        )
         write_progress(
             f"{prefix}: running export-tables ({storage_summary['total_stored_rows']} rows across "
-            f"{model_summary['counts'].get('tables', 0)} tables)..."
+            f"{expected_export_tables} tables)..."
         )
         tables_metrics = run_timed_command(
             [
@@ -897,6 +971,8 @@ def probe_one_artifact(
             ],
             tables_stdout,
             tables_err,
+            progress_prefix=prefix,
+            expected_lines=expected_export_tables,
         )
         write_progress(
             f"{prefix}: export-tables exit={tables_metrics['exit_code']} "
