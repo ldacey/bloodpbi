@@ -6,6 +6,15 @@ priv const DEFAULT_BATCH_ROWS: u64 = 65_536
 
 priv const METADATA_PATH: str = "metadata.sqlitedb"
 
+/// Maximum total partition-0 .idf bytes co-loaded during open_active_table to avoid intra-table rewinds: 16 MiB.
+priv const TABLE_PRELOAD_BUDGET_BYTES: u64 = 16_777_216
+
+/// Maximum bytes staged across upcoming tables in ModelTables to avoid cross-table rewinds: 32 MiB.
+priv const MODEL_STAGE_BUDGET_BYTES: u64 = 33_554_432
+
+/// Maximum extra forward decode distance when draining remaining entries in a checkpoint span before jumping: 2 MiB.
+priv const MAX_DRAIN_AHEAD_BYTES: u64 = 2_097_152
+
 /// What the chunks of a table stream hold.
 @derive(Copy, Eq, Show)
 pub enum StreamFormat {
@@ -47,6 +56,7 @@ pub struct ModelTables {
     priv ordered_names: Vec<str>
     priv active: Vec<ActiveTable> = []
     priv generation: u64 = 0
+    priv stage: ModelStage = ModelStage {}
 }
 
 /// Which piece of a stream comes next.
@@ -57,12 +67,33 @@ priv enum StreamStage {
     Done
 }
 
+/// One uncached ABF entry referenced by at least one table in a multi-table export session.
+priv struct PlannedEntry {
+    entry_index: u64
+    session: u64
+    offset: u64
+    stored_bytes: u64
+    budget_bytes: u64
+    owners: Vec<u64>
+}
+
+/// Bounded opportunistic cache of upcoming table entries captured during forward XPress9 scans.
+priv struct ModelStage {
+    planned: Vec<PlannedEntry> = []
+    finished: Vec<bool> = []
+    active_table: Option<u64> = .None
+    staged: Map<u64, Vec<u8>> = Map.new()
+    staged_bytes: u64 = 0
+    max_bytes: u64 = 0
+}
+
 /// State of one open table stream, independent of the catalog and cursor that back it.
 priv struct ActiveTable {
     reader: bloodpbi.vertipaq.TableReader
     /// The .idf files of each column in partition order.
     data_files: Vec<Vec<str>>
     loaded: Vec<bloodpbi.model.VirtualFile> = []
+    partition0_preloaded: Vec<bool> = []
     format: StreamFormat
     batch_rows: u64
     next_row: u64 = 0
@@ -90,7 +121,8 @@ pub fn TableStream.open_at(
     ]
     let requested: Option<[str]> = if columns.is_empty() { .None } else { .Some(columns) }
     let plan = bloodpbi.vertipaq.plan_table(metadata, files, table_name, requested)?
-    let active = open_active_table(catalog, mut cursor, plan, format, batch_rows, read_at)?
+    let stage = ModelStage {}
+    let active = open_active_table(catalog, mut cursor, mut stage, plan, format, batch_rows, read_at)?
     TableStream { catalog, cursor, active }
 }
 
@@ -115,12 +147,18 @@ pub fn TableStream.row_count(stream: TableStream) -> u64 {
     stream.active.reader.row_count()
 }
 
+/// Total XPress9 output bytes decoded while opening and streaming this table.
+pub fn TableStream.decoded_bytes(stream: TableStream) -> u64 {
+    stream.catalog.open_decoded_bytes() + stream.cursor.decoded_bytes()
+}
+
 /// Decodes the next raw Arrow record batch, or None at the end of the table.
 pub fn TableStream.next_batch(
     mut stream: TableStream,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Option<arrow.RecordBatch> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
-    next_active_batch(mut stream.active, stream.catalog, mut stream.cursor, read_at)?
+    let stage = ModelStage {}
+    next_active_batch(mut stream.active, stream.catalog, mut stream.cursor, mut stage, read_at)?
 }
 
 /// Encodes the next chunk, or gives no bytes at the end. The bytes behind read_at have to be the ones
@@ -129,7 +167,8 @@ pub fn TableStream.next_chunk(
     mut stream: TableStream,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
-    next_active_chunk(mut stream.active, stream.catalog, mut stream.cursor, read_at)?
+    let stage = ModelStage {}
+    next_active_chunk(mut stream.active, stream.catalog, mut stream.cursor, mut stage, read_at)?
 }
 
 /// Opens a DataModel part once for streaming multiple tables in ascending ABF byte offset order.
@@ -154,7 +193,8 @@ priv fn open_model_tables_with_limits(
     let planner = bloodpbi.vertipaq.TablePlanner.open(metadata, files)?
     let visible = planner.table_names()
     let ordered_names = sort_table_names(catalog, planner, visible)?
-    ModelTables { catalog, cursor, planner, ordered_names }
+    let stage = build_model_stage(catalog, planner, ordered_names, MODEL_STAGE_BUDGET_BYTES)?
+    ModelTables { catalog, cursor, planner, ordered_names, stage }
 }
 
 /// Visible data-bearing table names in ascending minimum ABF byte offset order.
@@ -183,7 +223,9 @@ pub fn ModelTables.open_table_at(
     model.generation += 1
     let requested: Option<[str]> = if columns.is_empty() { .None } else { .Some(columns) }
     let plan = model.planner.plan(table_name, requested)?
-    let active = open_active_table(model.catalog, mut model.cursor, plan, format, batch_rows, read_at)?
+    let table_position = model.ordered_names.find_index { name => name == plan.table }
+    model.stage.activate_table(table_position)
+    let active = open_active_table(model.catalog, mut model.cursor, mut model.stage, plan, format, batch_rows, read_at)?
     let rows = active.reader.row_count()
     model.active.push(move active)
     rows
@@ -210,6 +252,11 @@ pub fn ModelTables.schema(model: ModelTables) -> Option<arrow.Schema> {
     if model.active.is_empty() { .None } else { .Some(model.active[0].reader.schema()) }
 }
 
+/// Total XPress9 output bytes decoded across catalog open and all table reads on this session.
+pub fn ModelTables.decoded_bytes(model: ModelTables) -> u64 {
+    model.catalog.open_decoded_bytes() + model.cursor.decoded_bytes()
+}
+
 /// The rows of the active table, or None when no table is currently open.
 pub fn ModelTables.row_count(model: ModelTables) -> Option<u64> {
     if model.active.is_empty() { .None } else { .Some(model.active[0].reader.row_count()) }
@@ -221,7 +268,7 @@ pub fn ModelTables.next_batch_at(
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Option<arrow.RecordBatch> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     if model.active.is_empty() { return .None }
-    next_active_batch(mut model.active[0], model.catalog, mut model.cursor, read_at)?
+    next_active_batch(mut model.active[0], model.catalog, mut model.cursor, mut model.stage, read_at)?
 }
 
 /// Encodes the next chunk of the active table, or gives no bytes at the end.
@@ -230,7 +277,7 @@ pub fn ModelTables.next_chunk_at(
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     if model.active.is_empty() { return [] }
-    next_active_chunk(mut model.active[0], model.catalog, mut model.cursor, read_at)?
+    next_active_chunk(mut model.active[0], model.catalog, mut model.cursor, mut model.stage, read_at)?
 }
 
 @derive(Copy)
@@ -283,18 +330,28 @@ priv fn min_plan_offset(catalog: bloodpbi.abf.Catalog, plan: bloodpbi.vertipaq.T
 priv fn open_active_table(
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     plan: bloodpbi.vertipaq.TablePlan,
     format: StreamFormat,
     batch_rows: u64,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> ActiveTable fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     let data_files = [[file.path.clone() for file in column.data_files] for column in plan.columns]
-    let loaded: Vec<bloodpbi.model.VirtualFile> = []
-    load_descriptions_into(catalog, mut cursor, mut loaded, plan, read_at)?
+    let descriptions: Vec<bloodpbi.model.VirtualFile> = []
+    let preloaded: Vec<bloodpbi.model.VirtualFile> = []
+    let partition0_preloaded = load_table_open_files(
+        catalog,
+        mut cursor,
+        mut stage,
+        mut descriptions,
+        mut preloaded,
+        plan,
+        read_at,
+    )?
     let reader = bloodpbi.vertipaq.open_table_reader(plan, { path =>
-        take_loaded_file(catalog, mut cursor, mut loaded, path, read_at)?
+        take_loaded_file(catalog, mut cursor, mut stage, mut descriptions, path, read_at)?
     })?
-    loaded.clear()
+    descriptions.clear()
 
     let is_parquet = format is .Parquet || format is .ParquetBatches
     if is_parquet && reader.schema().fields.is_empty() { fail .EmptySchema }
@@ -304,6 +361,8 @@ priv fn open_active_table(
     ActiveTable {
         reader
         data_files
+        loaded: move preloaded
+        partition0_preloaded
         format
         batch_rows: if batch_rows == 0 { DEFAULT_BATCH_ROWS } else { batch_rows }
         writer
@@ -314,6 +373,7 @@ priv fn next_active_batch(
     mut active: ActiveTable,
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Option<arrow.RecordBatch> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     if active.stage is .Done || active.next_row >= active.reader.row_count() {
@@ -325,8 +385,10 @@ priv fn next_active_batch(
         mut active.reader,
         catalog,
         mut cursor,
+        mut stage,
         active.data_files,
         mut active.loaded,
+        mut active.partition0_preloaded,
         active.next_row,
         active.batch_rows,
         read_at,
@@ -340,6 +402,7 @@ priv fn next_active_chunk(
     mut active: ActiveTable,
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { Error, bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     if active.stage is .Done { return [] }
@@ -368,8 +431,10 @@ priv fn next_active_chunk(
         mut active.reader,
         catalog,
         mut cursor,
+        mut stage,
         active.data_files,
         mut active.loaded,
+        mut active.partition0_preloaded,
         active.next_row,
         active.batch_rows,
         read_at,
@@ -402,63 +467,160 @@ priv fn read_active_batch(
     mut reader: bloodpbi.vertipaq.TableReader,
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     data_files: Vec<Vec<str>>,
     mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    mut partition0_preloaded: Vec<bool>,
     row: u64,
     max_rows: u64,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> arrow.RecordBatch fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     let batch = reader.read_chunk(row, max_rows, { path =>
-        read_partition_file(catalog, mut cursor, data_files, mut loaded, path, read_at)?
+        read_partition_file(catalog, mut cursor, mut stage, data_files, mut loaded, partition0_preloaded, path, read_at)?
     })?
     loaded.clear()
+    for index in 0..partition0_preloaded.len() {
+        partition0_preloaded[index] = false
+    }
     batch
 }
 
 @derive(Copy, Eq)
-priv struct DescriptionEntry {
-    index: u64
-    is_inline_metadata: bool
+priv enum OpenItemKind {
+    Description
+    InlineTrailer
+    Partition0Data
+    InlineFull
 }
 
-/// Reads the segment descriptions and dictionaries of the planned columns in ascending ABF offset
-/// order, reading only the inline metadata trailer of .idfx entries.
-priv fn load_descriptions_into(
+@derive(Copy, Eq)
+priv struct OpenReadItem {
+    index: u64
+    kind: OpenItemKind
+}
+
+/// Reads segment descriptions, dictionaries, and eligible early partition-0 .idf/.idfx files in one
+/// ascending ABF offset pass so opening and reading a table avoids intra-table XPress9 rewinds.
+priv fn load_table_open_files(
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
-    mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    mut stage: ModelStage,
+    mut descriptions: Vec<bloodpbi.model.VirtualFile>,
+    mut preloaded: Vec<bloodpbi.model.VirtualFile>,
     plan: bloodpbi.vertipaq.TablePlan,
     read_at: (u64, u64) -> Vec<u8> fails E,
-) fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
-    let entries: Vec<DescriptionEntry> = []
+) -> Vec<bool> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let is_compressed = !(catalog.compression is .Uncompressed)
+    let desc_entries: Vec<(u64, bool)> = []
+    let max_uncached_desc_offset: u64 = 0
     for column in plan.columns {
         for file in column.data_files {
             let .Some(index) = catalog.find_entry(file.metadata_path) else {
                 fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 }
             }
-            entries.push(DescriptionEntry { index, is_inline_metadata: file.has_inline_metadata })
+            desc_entries.push((index, file.has_inline_metadata))
+            if !catalog.is_entry_cached(index) {
+                max_uncached_desc_offset = std.num.max(max_uncached_desc_offset, catalog.entries[index].offset)
+            }
         }
         if column.dictionary_path is .Some(path) {
             let .Some(index) = catalog.find_entry(path) else {
                 fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 }
             }
-            entries.push(DescriptionEntry { index, is_inline_metadata: false })
+            desc_entries.push((index, false))
+            if !catalog.is_entry_cached(index) {
+                max_uncached_desc_offset = std.num.max(max_uncached_desc_offset, catalog.entries[index].offset)
+            }
         }
     }
-    entries.sort_by { left, right => catalog.entries[left.index].offset.cmp(catalog.entries[right.index].offset) }
 
-    for position in 0..entries.len() {
-        let item = entries[position]
-        let is_repeated = position > 0 && entries[position - 1] == item
-        let bytes = if is_repeated {
-            loaded[loaded.len() - 1].bytes.clone()
-        } else if item.is_inline_metadata {
-            bloodpbi.vertipaq.read_idfx_trailer_at(catalog, mut cursor, item.index, read_at)?
-        } else {
-            cursor.read_entry_at(catalog, item.index, read_at)?
+    let partition0_preloaded: Vec<bool> = Vec.filled(plan.columns.len(), false)
+    let preloaded_indexes: Vec<u64> = []
+    let preload_bytes: u64 = 0
+    if is_compressed {
+        for col_index in 0..plan.columns.len() {
+            if plan.columns[col_index].data_files.is_empty() { continue }
+            let file = plan.columns[col_index].data_files[0]
+            let .Some(index) = catalog.find_entry(file.path) else {
+                fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 }
+            }
+            let entry = catalog.entries[index]
+            if catalog.is_entry_cached(index) { continue }
+            let needs_co_read = entry.offset < max_uncached_desc_offset || file.has_inline_metadata
+            if !needs_co_read { continue }
+
+            let already_counted = preloaded_indexes.contains(index)
+            let cost = if already_counted { 0 } else { std.num.max(entry.stored_bytes, entry.size) }
+            if preload_bytes + cost > TABLE_PRELOAD_BUDGET_BYTES { continue }
+
+            preload_bytes += cost
+            partition0_preloaded[col_index] = true
+            preloaded_indexes.push(index)
         }
-        loaded.push(bloodpbi.model.VirtualFile { path: catalog.entries[item.index].path.clone(), bytes })
     }
+
+    let items: Vec<OpenReadItem> = []
+    for desc in desc_entries {
+        let kind = if desc.1 {
+            if preloaded_indexes.contains(desc.0) { OpenItemKind.InlineFull } else { OpenItemKind.InlineTrailer }
+        } else {
+            OpenItemKind.Description
+        }
+        items.push(OpenReadItem { index: desc.0, kind })
+    }
+    for index in preloaded_indexes {
+        let is_inline = items.any({ item => item.index == index && item.kind is .InlineFull })
+        if !is_inline {
+            items.push(OpenReadItem { index, kind: .Partition0Data })
+        }
+    }
+    items.sort_by { left, right => catalog.entries[left.index].offset.cmp(catalog.entries[right.index].offset) }
+
+    let last_index = std.u64.MAX
+    let last_bytes: Vec<u8> = []
+    let last_was_full = false
+    for item in items {
+        let path = catalog.entries[item.index].path.clone()
+        let reuse = item.index == last_index && (last_was_full || item.kind is .InlineTrailer)
+        let bytes = if reuse {
+            last_bytes.clone()
+        } else if item.kind is .InlineTrailer {
+            read_inline_trailer(catalog, mut cursor, mut stage, item.index, read_at)?
+        } else {
+            stage.read_entry(catalog, mut cursor, item.index, read_at)?
+        }
+
+        if !reuse {
+            last_index = item.index
+            last_was_full = !(item.kind is .InlineTrailer)
+            last_bytes = bytes.clone()
+        }
+        match item.kind {
+            .Description | .InlineTrailer => {
+                descriptions.push(bloodpbi.model.VirtualFile { path, bytes })
+            }
+            .Partition0Data => {
+                preloaded.push(bloodpbi.model.VirtualFile { path, bytes })
+            }
+            .InlineFull => {
+                descriptions.push(bloodpbi.model.VirtualFile { path: path.clone(), bytes: bytes.clone() })
+                preloaded.push(bloodpbi.model.VirtualFile { path, bytes })
+            }
+        }
+    }
+    partition0_preloaded
+}
+
+/// Reads an .idfx inline metadata trailer, reusing a staged full copy when available.
+priv fn read_inline_trailer(
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
+    index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { bloodpbi.vertipaq.Error, bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if stage.staged.lookup(index) is .Some(cached) { return cached }
+    bloodpbi.vertipaq.read_idfx_trailer_at(catalog, mut cursor, index, read_at)?
 }
 
 /// Reads files in the order of their offsets, so that a compressed backup is decoded in one pass. A
@@ -466,6 +628,7 @@ priv fn load_descriptions_into(
 priv fn load_ahead_into(
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     mut loaded: Vec<bloodpbi.model.VirtualFile>,
     paths: [str],
     read_at: (u64, u64) -> Vec<u8> fails E,
@@ -483,7 +646,7 @@ priv fn load_ahead_into(
         let bytes = if is_repeated {
             loaded[loaded.len() - 1].bytes.clone()
         } else {
-            cursor.read_entry_at(catalog, index, read_at)?
+            stage.read_entry(catalog, mut cursor, index, read_at)?
         }
         loaded.push(bloodpbi.model.VirtualFile { path: catalog.entries[index].path.clone(), bytes })
     }
@@ -493,13 +656,15 @@ priv fn load_ahead_into(
 priv fn take_loaded_file(
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     mut loaded: Vec<bloodpbi.model.VirtualFile>,
     path: str,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     let position = loaded.find_index({ file => file.path == path }) ?? loaded.len()
     if loaded.try_remove(position) is .Some(file) { return file.bytes }
-    cursor.read_path_at(catalog, path, read_at)?
+    let .Some(index) = catalog.find_entry(path) else { fail bloodpbi.abf.Error { kind: .MissingEntry, at: 0 } }
+    stage.read_entry(catalog, mut cursor, index, read_at)?
 }
 
 /// Reads an .idf file. The first file of a partition brings those of the other columns with it,
@@ -507,22 +672,228 @@ priv fn take_loaded_file(
 priv fn read_partition_file(
     catalog: bloodpbi.abf.Catalog,
     mut cursor: bloodpbi.abf.CatalogCursor,
+    mut stage: ModelStage,
     data_files: Vec<Vec<str>>,
     mut loaded: Vec<bloodpbi.model.VirtualFile>,
+    partition0_preloaded: [bool],
     path: str,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
     if !loaded.any({ file => file.path == path }) {
-        load_ahead_into(catalog, mut cursor, mut loaded, partition_paths(data_files, path), read_at)?
+        let paths = remaining_partition_paths(data_files, partition0_preloaded, path)
+        load_ahead_into(catalog, mut cursor, mut stage, mut loaded, paths, read_at)?
     }
-    take_loaded_file(catalog, mut cursor, mut loaded, path, read_at)?
+    take_loaded_file(catalog, mut cursor, mut stage, mut loaded, path, read_at)?
 }
 
-/// The files of every column in the partition that holds a file.
-priv fn partition_paths(data_files: Vec<Vec<str>>, path: str) -> Vec<str> {
+/// The files of every column in the partition that holds a file, skipping partition-0 columns
+/// that were already preloaded during open_active_table.
+priv fn remaining_partition_paths(
+    data_files: Vec<Vec<str>>,
+    partition0_preloaded: [bool],
+    path: str,
+) -> Vec<str> {
     for files in data_files {
         let .Some(partition) = files.find_index({ file => file == path }) else { continue }
-        return [column[partition].clone() for column in data_files if partition < column.len()]
+        let paths: Vec<str> = []
+        for column_index in 0..data_files.len() {
+            if partition >= data_files[column_index].len() { continue }
+            if partition == 0 && column_index < partition0_preloaded.len() && partition0_preloaded[column_index] {
+                continue
+            }
+            paths.push(data_files[column_index][partition].clone())
+        }
+        if paths.is_empty() { paths.push(path.clone()) }
+        return paths
     }
     [path.clone()]
+}
+
+/// Indexes all uncached ABF entries referenced by tables in ordered_names for opportunistic sweep staging.
+priv fn build_model_stage(
+    catalog: bloodpbi.abf.Catalog,
+    planner: bloodpbi.vertipaq.TablePlanner,
+    ordered_names: [str],
+    max_bytes: u64,
+) -> ModelStage fails { bloodpbi.vertipaq.Error } {
+    if catalog.compression is .Uncompressed || max_bytes == 0 || ordered_names.is_empty() {
+        return ModelStage {}
+    }
+
+    let by_index: Map<u64, u64> = Map.new()
+    let planned: Vec<PlannedEntry> = []
+    for table_position in 0..ordered_names.len() {
+        let plan = planner.plan(ordered_names[table_position], .None)?
+        for column in plan.columns {
+            if column.dictionary_path is .Some(path) {
+                record_planned_path(catalog, path, table_position, mut by_index, mut planned)
+            }
+            for file in column.data_files {
+                record_planned_path(catalog, file.metadata_path, table_position, mut by_index, mut planned)
+                if file.path != file.metadata_path {
+                    record_planned_path(catalog, file.path, table_position, mut by_index, mut planned)
+                }
+            }
+        }
+    }
+    planned.sort_by { left, right =>
+        left.session.cmp(right.session).then(left.offset.cmp(right.offset)).then(left.entry_index.cmp(right.entry_index))
+    }
+
+    ModelStage {
+        planned
+        finished: Vec.filled(ordered_names.len(), false)
+        max_bytes
+    }
+}
+
+priv fn record_planned_path(
+    catalog: bloodpbi.abf.Catalog,
+    path: str,
+    table_position: u64,
+    mut by_index: Map<u64, u64>,
+    mut planned: Vec<PlannedEntry>,
+) {
+    let .Some(entry_index) = catalog.find_entry(path) else { return }
+    if catalog.is_entry_cached(entry_index) { return }
+    let .Some(session) = catalog.entry_session(entry_index) else { return }
+
+    if by_index.lookup(entry_index) is .Some(slot) {
+        if !planned[slot].owners.contains(table_position) { planned[slot].owners.push(table_position) }
+        return
+    }
+    let entry = catalog.entries[entry_index]
+    let slot = planned.len()
+    by_index.insert(entry_index, slot)
+    planned.push(PlannedEntry {
+        entry_index
+        session
+        offset: entry.offset
+        stored_bytes: entry.stored_bytes
+        budget_bytes: std.num.max(entry.stored_bytes, entry.size)
+        owners: [table_position]
+    })
+}
+
+priv fn ModelStage.activate_table(mut stage: ModelStage, table_position: Option<u64>) {
+    if stage.max_bytes == 0 { return }
+
+    if stage.active_table is .Some(previous) {
+        if stage.active_table != table_position && previous < stage.finished.len() {
+            stage.finished[previous] = true
+            stage.evict_finished()
+        }
+    }
+    stage.active_table = table_position
+    if table_position is .Some(position) {
+        if position < stage.finished.len() { stage.finished[position] = false }
+    }
+}
+
+priv fn ModelStage.evict_finished(mut stage: ModelStage) {
+    for planned in stage.planned {
+        if !stage.staged.contains(planned.entry_index) { continue }
+        if stage.has_unfinished_owner(planned) { continue }
+        if stage.staged.remove(planned.entry_index) is .Some(removed) {
+            stage.staged_bytes = stage.staged_bytes.saturating_sub(removed.len())
+        }
+    }
+}
+
+priv fn ModelStage.has_unfinished_owner(stage: ModelStage, planned: PlannedEntry) -> bool {
+    for owner in planned.owners {
+        if owner < stage.finished.len() && !stage.finished[owner] { return true }
+    }
+    false
+}
+
+priv fn ModelStage.can_stage(stage: ModelStage, bytes: u64) -> bool {
+    if stage.max_bytes == 0 { return false }
+    bytes <= stage.max_bytes / 2 && stage.staged_bytes + bytes <= stage.max_bytes
+}
+
+priv fn ModelStage.insert_staged(mut stage: ModelStage, entry_index: u64, move bytes: Vec<u8>) {
+    if stage.staged.contains(entry_index) { return }
+    let size = bytes.len()
+    if !stage.can_stage(size) { return }
+    stage.staged_bytes += size
+    stage.staged.insert(entry_index, move bytes)
+}
+
+priv fn ModelStage.read_entry(
+    mut stage: ModelStage,
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    entry_index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    if catalog.is_entry_cached(entry_index) {
+        return cursor.read_entry_at(catalog, entry_index, read_at)?
+    }
+    if stage.staged.lookup(entry_index) is .Some(cached) {
+        return cached
+    }
+
+    if stage.max_bytes > 0 && entry_index < catalog.entries.len() {
+        let target_offset = catalog.entries[entry_index].offset
+        if cursor.plan_seek(catalog, target_offset) is .Some(.Jump { .. }) {
+            stage.drain_current_span(catalog, mut cursor, entry_index, read_at)?
+        }
+        if catalog.entry_session(entry_index) is .Some(target_session) {
+            let decode_from: Option<u64> = match cursor.plan_seek(catalog, target_offset) {
+                .Some(.ContinueForward { from, .. }) => .Some(from),
+                .Some(.Jump { from, decodes: true, .. }) => .Some(from),
+                _ => .None,
+            }
+            if decode_from is .Some(from) && from < target_offset {
+                stage.capture_span(catalog, mut cursor, target_session, from, target_offset, entry_index, read_at)?
+            }
+        }
+    }
+
+    cursor.read_entry_at(catalog, entry_index, read_at)?
+}
+
+priv fn ModelStage.drain_current_span(
+    mut stage: ModelStage,
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    exclude_index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let .Some((current_session, current_end)) = cursor.current_position() else { return }
+    let drain_end = cursor.checkpoint_drain_end(catalog, current_session, current_end)
+    let limit = std.num.min(drain_end, current_end.saturating_add(MAX_DRAIN_AHEAD_BYTES))
+    if limit <= current_end { return }
+    stage.capture_span(catalog, mut cursor, current_session, current_end, limit, exclude_index, read_at)?
+}
+
+priv fn ModelStage.capture_span(
+    mut stage: ModelStage,
+    catalog: bloodpbi.abf.Catalog,
+    mut cursor: bloodpbi.abf.CatalogCursor,
+    session: u64,
+    from: u64,
+    stop: u64,
+    exclude_index: u64,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) fails { bloodpbi.abf.Error, bloodpbi.xpress9.Error, E } {
+    let candidates: Vec<u64> = []
+    let planned_bytes = stage.staged_bytes
+    for planned in stage.planned {
+        if planned.session < session { continue }
+        if planned.session > session || planned.offset >= stop { break }
+        if planned.offset < from || planned.entry_index == exclude_index { continue }
+        if planned.offset.saturating_add(planned.stored_bytes) > stop { continue }
+        if stage.staged.contains(planned.entry_index) || !stage.has_unfinished_owner(planned) { continue }
+        if planned.budget_bytes > stage.max_bytes / 2 || planned_bytes + planned.budget_bytes > stage.max_bytes { continue }
+
+        planned_bytes += planned.budget_bytes
+        candidates.push(planned.entry_index)
+    }
+
+    for index in candidates {
+        let bytes = cursor.read_entry_at(catalog, index, read_at)?
+        stage.insert_staged(index, move bytes)
+    }
 }

@@ -13,6 +13,8 @@ pub struct Limits {
     /// The bytes before the virtual directory that are read with it: 32 MiB. The backup log
     /// usually lies there, which saves another pass.
     pub tail_bytes: u64 = 33_554_432
+    /// Maximum memory held in XPress9 seek checkpoints for offsets before the retained tail: 16 MiB.
+    pub checkpoint_bytes: u64 = 16_777_216
 }
 
 /// The files of a backup and where their bytes lie, without the bytes. The entries keep the order
@@ -28,10 +30,12 @@ pub struct Catalog {
     priv max_entry_bytes: u64
     priv index: bloodpbi.xpress9.StreamIndex
     priv tail: LoadedPart = LoadedPart { offset: 0, bytes: [] }
+    priv checkpoints: bloodpbi.xpress9.StreamCheckpoints = bloodpbi.xpress9.StreamCheckpoints.new(0)
+    priv open_decoded_bytes: u64 = 0
 }
 
 /// Reads the entries of one backup. Entries in the order of their offsets decode each session of
-/// the stream once, and any other order starts a session again. The cursor holds no entry.
+/// the stream once, and any other order restores the nearest checkpoint or starts its session again.
 pub struct CatalogCursor {
     priv image: ImageReader
 }
@@ -45,6 +49,8 @@ pub fn Catalog.open(bytes: [u8], limits: Limits) -> Catalog fails { Error, blood
 pub fn Catalog.open_checked(bytes: [u8], limits: Limits) -> Catalog fails { Error, bloodpbi.xpress9.Error } {
     let opened = open_image(bytes.len(), limits, true, { at, count => bytes[at..at + count].to_vec() })?
     opened.catalog.tail = move opened.tail
+    opened.catalog.open_decoded_bytes = opened.image.stream.decoded_bytes()
+    opened.catalog.checkpoints = opened.image.stream.take_checkpoints()
     opened.catalog
 }
 
@@ -57,12 +63,69 @@ pub fn Catalog.open_at(
 ) -> Catalog fails { Error, bloodpbi.xpress9.Error, E } {
     let opened = open_image(part_bytes, limits, false, read_at)?
     opened.catalog.tail = move opened.tail
+    opened.catalog.open_decoded_bytes = opened.image.stream.decoded_bytes()
+    opened.catalog.checkpoints = opened.image.stream.take_checkpoints()
     opened.catalog
+}
+
+/// Total XPress9 output bytes decoded while opening this catalog.
+pub fn Catalog.open_decoded_bytes(catalog: Catalog) -> u64 {
+    catalog.open_decoded_bytes
+}
+
+/// Total bytes held in saved XPress9 seek checkpoints for this catalog.
+pub fn Catalog.checkpoint_bytes(catalog: Catalog) -> u64 {
+    catalog.checkpoints.stored_bytes()
+}
+
+/// Whether reading the entry at index is served directly from memory without invoking the stream cursor.
+pub fn Catalog.is_entry_cached(catalog: Catalog, index: u64) -> bool {
+    if index >= catalog.entries.len() { return false }
+    let entry = catalog.entries[index]
+    entry.stored_bytes == 0 || holds_range(catalog.tail, stored_range(entry))
+}
+
+/// The XPress9 session holding the start of the entry at index, or None for uncompressed backups.
+pub fn Catalog.entry_session(catalog: Catalog, index: u64) -> Option<u64> {
+    if catalog.compression is .Uncompressed || index >= catalog.entries.len() { return .None }
+    catalog.index.find_session(catalog.entries[index].offset)
 }
 
 /// A cursor in front of the first entry.
 pub fn Catalog.cursor(catalog: Catalog) -> CatalogCursor {
     CatalogCursor { image: open_reader(catalog) }
+}
+
+/// Total XPress9 output bytes decoded by this cursor.
+pub fn CatalogCursor.decoded_bytes(cursor: CatalogCursor) -> u64 {
+    cursor.image.stream.decoded_bytes()
+}
+
+/// Current active XPress9 session and decoded output end of the cursor, or None when uncompressed or idle.
+pub fn CatalogCursor.current_position(cursor: CatalogCursor) -> Option<(u64, u64)> {
+    if cursor.image.is_plain { return .None }
+    cursor.image.stream.current_position()
+}
+
+/// Describes how the cursor would seek to offset within catalog, or None for uncompressed backups.
+pub fn CatalogCursor.plan_seek(
+    cursor: CatalogCursor,
+    catalog: Catalog,
+    offset: u64,
+) -> Option<bloodpbi.xpress9.SeekPlan> {
+    if cursor.image.is_plain { return .None }
+    cursor.image.stream.plan_seek(offset, catalog.checkpoints)
+}
+
+/// End of the uncheckpointed decode span starting at offset within session.
+pub fn CatalogCursor.checkpoint_drain_end(
+    cursor: CatalogCursor,
+    catalog: Catalog,
+    session: u64,
+    offset: u64,
+) -> u64 {
+    if cursor.image.is_plain { return offset }
+    cursor.image.stream.checkpoint_drain_end(session, offset, catalog.checkpoints)
 }
 
 /// The index of the entry with this path, ignoring ASCII case. A name without a slash also matches
@@ -99,7 +162,7 @@ pub fn CatalogCursor.read_entry_at(
         stored = if holds_range(catalog.tail, range) {
             view_part(catalog.tail.bytes, catalog.tail.offset, range).to_vec()
         } else {
-            read_image(mut cursor.image, range, read_at)?
+            read_image_with(mut cursor.image, range, catalog.checkpoints, read_at)?
         }
     }
     if !catalog.has_compressed_entries { return stored }
@@ -127,7 +190,7 @@ pub fn CatalogCursor.read_entry_tail_at(
     if holds_range(catalog.tail, range) {
         return view_part(catalog.tail.bytes, catalog.tail.offset, range).to_vec()
     }
-    read_image(mut cursor.image, range, read_at)?
+    read_image_with(mut cursor.image, range, catalog.checkpoints, read_at)?
 }
 
 /// Reads the content of the entry that find_entry finds, from a part in memory.
@@ -158,9 +221,18 @@ priv struct ImageReader {
 }
 
 priv fn open_reader(catalog: Catalog) -> ImageReader {
+    let budget = if catalog.compression is .Xpress9 && catalog.checkpoints.len() > 0 {
+        0
+    } else {
+        Limits {}.checkpoint_bytes.saturating_sub(catalog.checkpoints.stored_bytes())
+    }
+    open_reader_with_checkpoints(catalog, budget)
+}
+
+priv fn open_reader_with_checkpoints(catalog: Catalog, checkpoint_bytes: u64) -> ImageReader {
     ImageReader {
         is_plain: catalog.compression is .Uncompressed
-        stream: bloodpbi.xpress9.StreamCursor.new(catalog.index.clone())
+        stream: bloodpbi.xpress9.StreamCursor.with_checkpoint_bytes(catalog.index.clone(), checkpoint_bytes)
     }
 }
 
@@ -171,6 +243,17 @@ priv fn read_image(
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error, E } {
     if !image.is_plain { return image.stream.read_at(range, read_at)? }
+    read_exactly(range.offset, range.size, read_at)?
+}
+
+/// Reads one range that lies inside the backup while reusing saved checkpoints.
+priv fn read_image_with(
+    mut image: ImageReader,
+    range: bloodpbi.xpress9.ByteRange,
+    checkpoints: bloodpbi.xpress9.StreamCheckpoints,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, bloodpbi.xpress9.Error, E } {
+    if !image.is_plain { return image.stream.read_at_with_checkpoints(range, checkpoints, read_at)? }
     read_exactly(range.offset, range.size, read_at)?
 }
 
@@ -221,12 +304,17 @@ priv fn open_image(
         catalog.image_bytes = catalog.index.output_bytes
     }
 
-    let image = open_reader(catalog)
+    let image = open_reader_with_checkpoints(catalog, limits.checkpoint_bytes)
     let page = read_image(mut image, bloodpbi.xpress9.ByteRange { offset: 0, size: std.num.min(HEADER_END, catalog.image_bytes) }, read_at)?
     let header = read_header(page, catalog.image_bytes)?
     require_size(header.directory, limits.max_entry_bytes)?
 
     let tail_range = tail_range(catalog, header.directory, limits.tail_bytes)
+    if !image.is_plain {
+        if catalog.index.find_session(tail_range.offset) is .Some(tail_session) {
+            image.stream.set_checkpoint_stop(tail_session, tail_range.offset)
+        }
+    }
     let is_read_whole = is_checked && !image.is_plain
     let tail_part = LoadedPart {
         offset: tail_range.offset

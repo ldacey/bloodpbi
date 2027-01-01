@@ -14,9 +14,63 @@ const SLICE_INPUT_BYTES: u64 = SLICE_BYTES * 13 + 8
 /// More input than the header and the tables of a valid block take.
 const BLOCK_HEAD_BYTES: u64 = 8_192
 
+/// Memory budget for saved seek checkpoints across a stream: 16 MiB.
+priv const CHECKPOINT_BYTES: u64 = 16_777_216
+
+/// Minimum output distance between consecutive saved checkpoints in one session: 2 MiB.
+priv const INITIAL_CHECKPOINT_SPACING: u64 = 2_097_152
+
+/// How a cursor plans to reach a requested output offset.
+@derive(Copy, Eq, Show)
+pub enum SeekPlan {
+    InActiveWindow
+    ContinueForward { from: u64, span_end: u64 }
+    Jump { from: u64, span_end: u64, decodes: bool }
+}
+
+/// Saved decoder state at a completed block boundary within one session.
+priv struct StreamCheckpoint {
+    session: u64
+    output_offset: u64
+    next_chunk: u64
+    chunk: ActiveChunk
+    at: u64
+    links: Session
+    window: Vec<u8>
+}
+
+/// Bounded-memory index of saved block-boundary checkpoints for fast seeks inside large sessions.
+pub struct StreamCheckpoints {
+    priv max_bytes: u64
+    priv min_spacing: u64
+    priv total_bytes: u64 = 0
+    priv items: Vec<StreamCheckpoint> = []
+}
+
+/// Creates an empty checkpoint index capped at max_bytes of saved window data.
+pub fn StreamCheckpoints.new(max_bytes: u64) -> StreamCheckpoints {
+    StreamCheckpoints { max_bytes, min_spacing: INITIAL_CHECKPOINT_SPACING }
+}
+
+/// Creates an empty checkpoint index with an explicit byte budget and initial spacing.
+pub fn StreamCheckpoints.with_spacing(max_bytes: u64, min_spacing: u64) -> StreamCheckpoints {
+    let spacing = if min_spacing == 0 { 1 } else { min_spacing }
+    StreamCheckpoints { max_bytes, min_spacing: spacing }
+}
+
+/// Number of saved checkpoints.
+pub fn StreamCheckpoints.len(checkpoints: StreamCheckpoints) -> u64 {
+    checkpoints.items.len()
+}
+
+/// Total window bytes held across all saved checkpoints.
+pub fn StreamCheckpoints.stored_bytes(checkpoints: StreamCheckpoints) -> u64 {
+    checkpoints.total_bytes
+}
+
 /// A reader that moves forward through the output of one stream. Ranges in ascending order decode
-/// each session once. A range in another session starts there, and a range before the window starts
-/// its own session again. The window holds at most 16 MiB.
+/// each session once. A range in another session starts there, and a range before the window
+/// restores the nearest saved checkpoint or starts its session again.
 pub struct StreamCursor {
     pub index: StreamIndex
     /// The session the window belongs to, or None when the next read has to start one.
@@ -29,6 +83,9 @@ pub struct StreamCursor {
     priv input: InputWindow = InputWindow {}
     priv window: Vec<u8> = []
     priv output_end: u64 = 0
+    priv decoded_bytes: u64 = 0
+    priv checkpoints: StreamCheckpoints = StreamCheckpoints.new(CHECKPOINT_BYTES)
+    priv checkpoint_stop: Option<(u64, u64)> = .None
 }
 
 /// The chunk the cursor is in. The bytes left are the output its next blocks still have to give.
@@ -59,6 +116,86 @@ pub fn StreamCursor.new(move index: StreamIndex) -> StreamCursor {
     StreamCursor { index }
 }
 
+/// A cursor with an explicit memory budget for saved seek checkpoints.
+pub fn StreamCursor.with_checkpoint_bytes(move index: StreamIndex, max_checkpoint_bytes: u64) -> StreamCursor {
+    StreamCursor { index, checkpoints: StreamCheckpoints.new(max_checkpoint_bytes) }
+}
+
+/// Stops recording checkpoints at or past output_offset within session.
+pub fn StreamCursor.set_checkpoint_stop(mut cursor: StreamCursor, session: u64, output_offset: u64) {
+    cursor.checkpoint_stop = .Some((session, output_offset))
+}
+
+/// Moves the checkpoints recorded by this cursor out for reuse by other cursors.
+pub fn StreamCursor.take_checkpoints(mut cursor: StreamCursor) -> StreamCheckpoints {
+    let max_bytes = cursor.checkpoints.max_bytes
+    std.mem.replace(mut cursor.checkpoints, StreamCheckpoints.new(max_bytes))
+}
+
+/// Total output bytes decoded by this cursor across all reads and checks.
+pub fn StreamCursor.decoded_bytes(cursor: StreamCursor) -> u64 {
+    cursor.decoded_bytes
+}
+
+/// The active session and current decoded output end of the cursor, if positioned.
+pub fn StreamCursor.current_position(cursor: StreamCursor) -> Option<(u64, u64)> {
+    if cursor.session is .Some(session) { .Some((session, cursor.output_end)) } else { .None }
+}
+
+/// Describes how the cursor would seek to output_offset given external checkpoints.
+pub fn StreamCursor.plan_seek(
+    cursor: StreamCursor,
+    output_offset: u64,
+    external: StreamCheckpoints,
+) -> Option<SeekPlan> {
+    let .Some(session) = cursor.index.find_session(output_offset) else { return .None }
+
+    let session_span = cursor.index.sessions[session]
+    let session_start = session_span.output.offset
+    let session_end = session_start + session_span.output.size
+    let is_active = cursor.session == .Some(session)
+    let window_start = cursor.output_end - cursor.window.len()
+    if is_active && output_offset >= window_start && output_offset < cursor.output_end {
+        return .Some(.InActiveWindow)
+    }
+
+    let best = choose_checkpoint(external, cursor.checkpoints, session, output_offset)
+    let can_continue = is_active && output_offset >= cursor.output_end
+    let continue_cost = if can_continue { output_offset - cursor.output_end } else { std.u64.MAX }
+    if best is .Some(candidate) {
+        let candidate_cost = output_offset.saturating_sub(candidate.output_offset)
+        let session_cost = output_offset - session_start
+        let beats_continue = !can_continue || candidate_cost < continue_cost
+        let beats_start = candidate_cost == 0 || candidate_cost < session_cost
+        if beats_continue && beats_start {
+            let span_end = next_checkpoint_window_start(external, cursor.checkpoints, session, candidate.output_offset, session_end)
+            return .Some(.Jump { from: candidate.output_offset, span_end, decodes: candidate_cost > 0 })
+        }
+    }
+
+    if can_continue {
+        let span_end = next_checkpoint_window_start(external, cursor.checkpoints, session, cursor.output_end, session_end)
+        return .Some(.ContinueForward { from: cursor.output_end, span_end })
+    }
+
+    let span_end = next_checkpoint_window_start(external, cursor.checkpoints, session, session_start, session_end)
+    .Some(.Jump { from: session_start, span_end, decodes: true })
+}
+
+/// Returns the end offset of the uncheckpointed span starting at output_offset within session.
+pub fn StreamCursor.checkpoint_drain_end(
+    cursor: StreamCursor,
+    session: u64,
+    output_offset: u64,
+    external: StreamCheckpoints,
+) -> u64 {
+    if session >= cursor.index.sessions.len() { return output_offset }
+
+    let span = cursor.index.sessions[session]
+    let session_end = span.output.offset + span.output.size
+    next_checkpoint_window_start(external, cursor.checkpoints, session, output_offset, session_end)
+}
+
 /// Reads a range of the output from a stream in memory, the one the index was made from.
 pub fn StreamCursor.read(mut cursor: StreamCursor, bytes: [u8], range: ByteRange) -> Vec<u8> fails { Error } {
     cursor.read_at(range, { at, count => bytes[at..at + count].to_vec() })?
@@ -71,11 +208,22 @@ pub fn StreamCursor.read_at(
     range: ByteRange,
     read_at: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<u8> fails { Error, E } {
+    let empty = StreamCheckpoints.new(0)
+    cursor.read_at_with_checkpoints(range, empty, read_at)?
+}
+
+/// Reads a range of the output through read_at, reusing external checkpoints without copying them.
+pub fn StreamCursor.read_at_with_checkpoints(
+    mut cursor: StreamCursor,
+    range: ByteRange,
+    external: StreamCheckpoints,
+    read_at: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
     let end = range_end(cursor.index, range)?
     let output: Vec<u8> = []
     let next = range.offset
     while next < end {
-        cursor.seek(next)?
+        cursor.seek_with(next, external)?
         while cursor.output_end <= next {
             cursor.step(read_at)?
         }
@@ -115,13 +263,136 @@ priv fn range_end(index: StreamIndex, range: ByteRange) -> u64 fails { Error } {
     range.offset + range.size
 }
 
-/// Goes to the session of an output offset, unless the window or the output after it holds the offset.
-priv fn StreamCursor.seek(mut cursor: StreamCursor, output_offset: u64) fails { Error } {
+@derive(Copy)
+priv struct CheckpointPick {
+    from_external: bool
+    index: u64
+    output_offset: u64
+}
+
+/// Chooses the best usable checkpoint across external and cursor-owned tables.
+priv fn choose_checkpoint(
+    external: StreamCheckpoints,
+    local: StreamCheckpoints,
+    session: u64,
+    output_offset: u64,
+) -> Option<CheckpointPick> {
+    let picked: Option<CheckpointPick> = .None
+    if find_best_checkpoint(external, session, output_offset) is .Some(index) {
+        picked = .Some(CheckpointPick { from_external: true, index, output_offset: external.items[index].output_offset })
+    }
+    if find_best_checkpoint(local, session, output_offset) is .Some(index) {
+        let local_offset = local.items[index].output_offset
+        if is_better_pick(picked, local_offset, output_offset) {
+            picked = .Some(CheckpointPick { from_external: false, index, output_offset: local_offset })
+        }
+    }
+    picked
+}
+
+priv fn is_better_pick(current: Option<CheckpointPick>, candidate_offset: u64, target_offset: u64) -> bool {
+    let .Some(existing) = current else { return true }
+    let existing_cost = target_offset.saturating_sub(existing.output_offset)
+    let candidate_cost = target_offset.saturating_sub(candidate_offset)
+    if candidate_cost != existing_cost { return candidate_cost < existing_cost }
+    candidate_offset > existing.output_offset
+}
+
+priv fn find_best_checkpoint(checkpoints: StreamCheckpoints, session: u64, output_offset: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_cost = std.u64.MAX
+    let best_offset: u64 = 0
+    for index in 0..checkpoints.items.len() {
+        let item = checkpoints.items[index]
+        if item.session != session { continue }
+        let window_start = item.output_offset - item.window.len()
+        if window_start > output_offset { continue }
+
+        let cost = output_offset.saturating_sub(item.output_offset)
+        if best.is_none() || cost < best_cost || (cost == best_cost && item.output_offset > best_offset) {
+            best = .Some(index)
+            best_cost = cost
+            best_offset = item.output_offset
+        }
+    }
+    best
+}
+
+priv fn next_checkpoint_window_start(
+    external: StreamCheckpoints,
+    local: StreamCheckpoints,
+    session: u64,
+    output_offset: u64,
+    session_end: u64,
+) -> u64 {
+    let boundary = session_end
+    boundary = std.num.min(boundary, next_window_start_in(external, session, output_offset, session_end))
+    std.num.min(boundary, next_window_start_in(local, session, output_offset, session_end))
+}
+
+priv fn next_window_start_in(
+    checkpoints: StreamCheckpoints,
+    session: u64,
+    output_offset: u64,
+    session_end: u64,
+) -> u64 {
+    let boundary = session_end
+    for item in checkpoints.items {
+        if item.session != session || item.output_offset <= output_offset { continue }
+        let window_start = item.output_offset - item.window.len()
+        let effective = if window_start <= output_offset { output_offset } else { window_start }
+        boundary = std.num.min(boundary, effective)
+    }
+    boundary
+}
+
+/// Goes to the session of an output offset, restoring the closest checkpoint when cheaper than
+/// continuing or restarting from session offset 0.
+priv fn StreamCursor.seek_with(
+    mut cursor: StreamCursor,
+    output_offset: u64,
+    external: StreamCheckpoints,
+) fails { Error } {
     let .Some(session) = cursor.index.find_session(output_offset) else {
         fail Error { kind: .BadRange, at: output_offset }
     }
+
     let is_active = cursor.session == .Some(session)
-    if !is_active || output_offset < cursor.output_end - cursor.window.len() { cursor.start_session(session) }
+    let window_start = cursor.output_end - cursor.window.len()
+    if is_active && output_offset >= window_start && output_offset < cursor.output_end { return }
+
+    let session_start = cursor.index.sessions[session].output.offset
+    let can_continue = is_active && output_offset >= cursor.output_end
+    let continue_cost = if can_continue { output_offset - cursor.output_end } else { std.u64.MAX }
+
+    if choose_checkpoint(external, cursor.checkpoints, session, output_offset) is .Some(picked) {
+        let pick_cost = output_offset.saturating_sub(picked.output_offset)
+        let session_cost = output_offset - session_start
+        let beats_continue = !can_continue || pick_cost < continue_cost
+        let beats_start = pick_cost == 0 || pick_cost < session_cost
+        if beats_continue && beats_start {
+            if picked.from_external {
+                cursor.restore_checkpoint(external.items[picked.index])
+            } else {
+                let saved = cursor.checkpoints.items[picked.index]
+                cursor.restore_checkpoint(saved)
+            }
+            return
+        }
+    }
+
+    if !can_continue { cursor.start_session(session) }
+}
+
+priv fn StreamCursor.restore_checkpoint(mut cursor: StreamCursor, saved: StreamCheckpoint) {
+    cursor.session = .Some(saved.session)
+    cursor.links = saved.links
+    cursor.chunk = saved.chunk
+    cursor.next_chunk = saved.next_chunk
+    cursor.at = saved.at
+    cursor.block = .None
+    cursor.window = saved.window.clone()
+    cursor.output_end = saved.output_offset
 }
 
 priv fn StreamCursor.start_session(mut cursor: StreamCursor, session: u64) {
@@ -151,8 +422,10 @@ priv fn StreamCursor.push_decoded(cursor: StreamCursor, output_offset: u64, coun
 /// the cursor without a session, so that a later read starts one.
 priv fn StreamCursor.step(mut cursor: StreamCursor, read_at: (u64, u64) -> Vec<u8> fails E) fails { Error, E } {
     let session = cursor.session.take()
+    let finished_block = false
     if cursor.block.take() is .Some(block) {
         cursor.decode_slice(move block, read_at)?
+        finished_block = cursor.block.is_none()
     } else if cursor.at == cursor.chunk.end {
         let span = cursor.index.chunks[cursor.next_chunk]
         cursor.at = span.at + CHUNK_HEADER_BYTES
@@ -165,6 +438,130 @@ priv fn StreamCursor.step(mut cursor: StreamCursor, read_at: (u64, u64) -> Vec<u
     let is_chunk_done = cursor.block.is_none() && cursor.at == cursor.chunk.end
     if is_chunk_done && cursor.chunk.bytes_left > 0 { fail Error { kind: .SizeMismatch, at: cursor.chunk.at } }
     cursor.session = session
+    if finished_block && session is .Some(session_index) { cursor.maybe_record_checkpoint(session_index) }
+}
+
+priv fn StreamCursor.maybe_record_checkpoint(mut cursor: StreamCursor, session: u64) {
+    if cursor.checkpoints.max_bytes == 0 { return }
+    if cursor.checkpoint_stop is .Some((stop_session, stop_offset)) {
+        if stop_session == session && cursor.output_end >= stop_offset { return }
+    }
+    let .Some(profile) = cursor.links.profile else { return }
+
+    let session_start = cursor.index.sessions[session].output.offset
+    let window_len = std.num.min(cursor.window.len(), profile.window_bytes)
+    if window_len == 0 || window_len > cursor.checkpoints.max_bytes { return }
+    if !cursor.checkpoints.should_record(session, session_start, cursor.output_end) { return }
+
+    if !cursor.checkpoints.ensure_room(session, session_start, cursor.output_end, window_len) { return }
+
+    let saved_window = cursor.window[cursor.window.len() - window_len..].to_vec()
+    let checkpoint = StreamCheckpoint {
+        session
+        output_offset: cursor.output_end
+        next_chunk: cursor.next_chunk
+        chunk: cursor.chunk
+        at: cursor.at
+        links: cursor.links
+        window: move saved_window
+    }
+    cursor.checkpoints.insert(move checkpoint)
+}
+
+priv fn StreamCheckpoints.should_record(
+    checkpoints: StreamCheckpoints,
+    session: u64,
+    session_start: u64,
+    output_offset: u64,
+) -> bool {
+    if output_offset < session_start + checkpoints.min_spacing { return false }
+
+    let previous_offset: Option<u64> = .None
+    for item in checkpoints.items {
+        if item.session != session { continue }
+        if item.output_offset == output_offset { return false }
+        if item.output_offset < output_offset {
+            previous_offset = .Some(item.output_offset)
+        } else if item.output_offset - output_offset < checkpoints.min_spacing {
+            return false
+        }
+    }
+    if previous_offset is .Some(prev) {
+        if output_offset - prev < checkpoints.min_spacing { return false }
+    }
+    true
+}
+
+priv fn StreamCheckpoints.ensure_room(
+    mut checkpoints: StreamCheckpoints,
+    session: u64,
+    session_start: u64,
+    output_offset: u64,
+    needed_bytes: u64,
+) -> bool {
+    while checkpoints.total_bytes + needed_bytes > checkpoints.max_bytes {
+        if checkpoints.items.len() < 2 { return false }
+        checkpoints.compact()
+        if !checkpoints.should_record(session, session_start, output_offset) { return false }
+    }
+    true
+}
+
+priv fn StreamCheckpoints.compact(mut checkpoints: StreamCheckpoints) {
+    let old = std.mem.replace(mut checkpoints.items, [])
+    let old_count = old.len()
+    old.reverse()
+
+    let kept: Vec<StreamCheckpoint> = Vec.with_capacity(old_count / 2 + 1)
+    let new_total: u64 = 0
+    let per_session_seen: u64 = 0
+    let last_session = std.u64.MAX
+    while (try old.pop()).ok() is .Some(item) {
+        if item.session != last_session {
+            last_session = item.session
+            per_session_seen = 0
+        }
+        let keep = per_session_seen % 2 == 1
+        per_session_seen += 1
+        if keep {
+            new_total += item.window.len()
+            kept.push(move item)
+        }
+    }
+
+    if kept.len() == old_count {
+        let fallback = std.mem.replace(mut kept, [])
+        fallback.reverse()
+        new_total = 0
+        let position: u64 = 0
+        while (try fallback.pop()).ok() is .Some(item) {
+            if position % 2 == 1 {
+                new_total += item.window.len()
+                kept.push(move item)
+            }
+            position += 1
+        }
+    }
+
+    checkpoints.items = move kept
+    checkpoints.total_bytes = new_total
+    checkpoints.min_spacing = checkpoints.min_spacing.saturating_mul(2)
+}
+
+priv fn StreamCheckpoints.insert(mut checkpoints: StreamCheckpoints, move item: StreamCheckpoint) {
+    let added = item.window.len()
+    checkpoints.items.push(move item)
+    let index = checkpoints.items.len() - 1
+    while index > 0 {
+        let left = checkpoints.items[index - 1]
+        let right = checkpoints.items[index]
+        let is_ordered = left.session < right.session
+            || (left.session == right.session && left.output_offset <= right.output_offset)
+        if is_ordered { break }
+        checkpoints.items.swap(index - 1, index)
+        index -= 1
+    }
+    checkpoints.total_bytes += added
 }
 
 /// Reads the header and the tables of the block at the offset of the cursor.
@@ -210,6 +607,7 @@ priv fn StreamCursor.decode_slice(
         mut cursor.window,
     )?
     cursor.output_end += count
+    cursor.decoded_bytes += count
     if block.bytes_left == 0 {
         require_block_end(header, block.cursor, block.at)?
         cursor.at = end

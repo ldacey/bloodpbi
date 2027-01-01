@@ -307,3 +307,72 @@ test "ModelTables serves tail-covered tables with zero reads and sweeps cleanly 
     assert read_model_table_bytes(mut streamed, packed, "Readings", [], .Ipc, 5)? == expected_readings
     assert read_model_table_bytes(mut streamed, packed, "Pending", [], .Ipc, 5)? == expected_pending
 }
+
+test "interleaved >40 MiB SingleThreaded XPress9 multi-table export avoids multi-pass rewinds" {
+    let raw = bloodpbi.testfixtures.build_interleaved_large_abf() catch { _ => return assert false }
+    let stream = bloodpbi.testfixtures.build_compact_stream(raw, 2_097_152, .SingleThreaded)
+    let image_bytes = raw.len()
+    assert image_bytes > 40 * 1_048_576
+
+    let session_default = ModelTables.open_at(stream.len(), { at, count => stream[at..at + count].to_vec() }) catch {
+        _ => return assert false
+    }
+    let names = session_default.table_names().to_vec()
+    assert names.len() == 6
+    let expected_tables: Vec<Vec<u8>> = []
+    for table in names {
+        let expected = join_chunks(read_chunks(open_rows(raw, table, [], .Ipc, 0)?, raw)?)
+        let got = read_model_table_bytes(mut session_default, stream, table, [], .Ipc, 0)?
+        assert got == expected
+        expected_tables.push(expected)
+    }
+    assert session_default.decoded_bytes() < image_bytes + 8_000_000
+    assert session_default.catalog.checkpoint_bytes() <= bloodpbi.abf.Limits {}.checkpoint_bytes
+    assert session_default.stage.staged_bytes <= MODEL_STAGE_BUDGET_BYTES
+
+    let session_zero_tail = open_model_tables_with_limits(stream.len(), bloodpbi.abf.Limits { tail_bytes: 0 }, { at, count =>
+        stream[at..at + count].to_vec()
+    }) catch { _ => return assert false }
+    for index in 0..names.len() {
+        let got = read_model_table_bytes(mut session_zero_tail, stream, names[index], [], .Ipc, 0)?
+        assert got == expected_tables[index]
+    }
+    assert session_zero_tail.decoded_bytes() < image_bytes + 15_000_000
+    assert session_zero_tail.catalog.checkpoint_bytes() <= bloodpbi.abf.Limits {}.checkpoint_bytes
+    assert session_zero_tail.stage.staged_bytes <= MODEL_STAGE_BUDGET_BYTES
+
+    let single = TableStream.open_at(stream.len(), names[0], [], .Ipc, 0, { at, count =>
+        stream[at..at + count].to_vec()
+    }) catch { _ => return assert false }
+    let single_out: Vec<u8> = []
+    while true {
+        let chunk = single.next_chunk({ at, count => stream[at..at + count].to_vec() }) catch { _ => return assert false }
+        if chunk.is_empty() { break }
+        single_out.push_bytes(chunk)
+    }
+    assert single_out == expected_tables[0]
+    assert single.decoded_bytes() < image_bytes + 5_000_000
+
+    let repeated_cols = TableStream.open_at(
+        stream.len(),
+        names[0],
+        ["LateAmount", "EarlyId", "MidLabel", "EarlyId"],
+        .Ipc,
+        5,
+        { at, count => stream[at..at + count].to_vec() },
+    ) catch { _ => return assert false }
+    let repeated_got = join_chunks(read_chunks(move repeated_cols, stream)?)
+    let repeated_expected = join_chunks(read_chunks(
+        open_rows(raw, names[0], ["LateAmount", "EarlyId", "MidLabel", "EarlyId"], .Ipc, 5)?,
+        raw,
+    )?)
+    assert repeated_got == repeated_expected
+
+    let decoded_model = bloodpbi.vertipaq.read_data_model_at(
+        stream.len(),
+        bloodpbi.abf.Limits {},
+        { at, count => stream[at..at + count].to_vec() },
+    ) catch { _ => return assert false }
+    assert decoded_model.model.tables.len() == 6
+    assert decoded_model.storage.tables.len() == 6
+}

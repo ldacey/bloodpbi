@@ -115,3 +115,150 @@ pub fn build_rows_model() -> Vec<u8> fails { std.Malformed, std.compress.deflate
     }
     std.compress.deflate.inflate_raw(packed, ROWS_MODEL_BYTES)?
 }
+
+priv const INTERLEAVED_BUNDLE: str = """
+    ed5c7d6c1bc7959f47dba23e76f5653b8ca5b66664d93c7d9812979272611459b224c78c654b1595a0691d342b722dafc30f67b9b4c5e210
+    94720a0445da3ffa47cef7478bc2071c0e8d8bfa82f61f17b82b0ab7f5e1aebaab53ab6d60a26e10e1ee9cea7009cc83d3a2b89b99fd9a25
+    29caa1951aa6392077e6bd79336f77debcdf7cec90024288c35f1f201412a352d21b99f72ec6a2c3530931e2c68978f2a98e93aa7a3ad0d7
+    970c9f946262d21b93c34a229938a17ac389589f1817a3e9a49c4c4aca19392c25fb84fe7e7f9f145f90e35287564320128962eec7afc8d7
+    af57442aed18199e9e3f2585d509e9841c975539111f199e1055715e4c4a23c3c18911fa00c37d38357c4c8c49064dd3c3da3d04c613b1d3
+    a22acfcb51594d4f4967a4e8886f70e8f1e1bef5f387fb2c2d7d85b7d0479a6aa40537a21b7fe77cfd5e753eda37deef9de9f7ca9113b861
+    69f83f1c484b1b74b33077e6fc658476e2f4f78b158c49aa38ec0b8ccf98450815a2e6424c459fbf5c8f02f85b32e0a2a19059640bfe36a2
+    bb0ca150c03782c0aedc0ce33457bfce906b414bf8366889f7de7b8fc6052de12ba325fef2e3b744cd27d512e481fec5fe4011394c7a8da8
+    a41d25146dcd67c08692d97ffde1778cf4a37adcafc72a4e7d11c5286da47d4c5a60d27e9cfef99b3f7fd3a8b8f62edaa5c0e242b916172a
+    c0e287ed0f64591ceec2e25673df3ca0c577f478eba81673a35673fbca851a5fa5418daf5ca8f1551ad4f8ee33d4f818a8f13150e363a0c6
+    b70950e32b176a7c950635be7b859abd3ab478f4b84b8f7b18a811ca851aa1d2a04628176a844a831ae13e438dc0408dc0408dc0408db009
+    5023940b3542a5418d708f50f3e5010d5abe3ca8c7437afc380335fe72a1c65f6950e32f176afc950635fefb0c357e066afc0cd4f819a8f1
+    6f02d4f8cb851a7fa5418dff5ea166448796035a3c3aaac53f1a65a066a05ca819a834a81928176a062a0d6a06ee33d40c305033c040cd00
+    0335039b003503e542cd40a541cdc03d42cde8840e2d7a3c3aa9d3930cd40c960b358395063583e542cd60a541cde07d869a41066a0619a8
+    1964a0667013a066b05ca819ac34a819bc57a809ead0a2c7a3cfe8f433146a8816d248115115bdc997a3b22a45e6439f9dc2b1fb44428989
+    aadb8f1c08008dbadd7a959d8cbe9d79bd0ceeb645b6e16f3d2c93e467e08ff0bff001fc1efe03de852cfc1aded632aa6193427b33f16682
+    d43b49e76b251dbd8974119ef4e006628b3a62c56da4536f059e1812fe13e14f355470780438e422097a399a88485129beffd910b17f0dfc
+    15825bf04bf847f87bf80626aae1cf12763435a2ba5d1688cf89f3516970476311eec00ebe08d7bf832bc215763414e1fa76d417e1f653ff
+    47ef22fc79a7325b79a91d9c2e970b5edda99227a65d9f5e1ce3b393637393eeb9b1835393ee2f50de0beebf084eb883c7e6269f9e9c75cf
+    cc068f8ecd3eef3e32f97caf9b9c1471cf4d7e6eaed73d2125c38a7c9a8cd13a27a4261471419a4a84458b5befc661423a21a6a22aa9dda8
+    b7d76092a323cfc9d2592b631c73538aa1673c118d32f5b97125f209598accc931a6b2e7242549640c06ab76267156520e0689a25022a584
+    a53ce12e627f070a21f426be1cd994067ff5e816a76bd72e782d451b1c3f442a16d7ae35f626d79825da9cf6519289ab752ecd3aa821bfb2
+    85d63b675eb6d86ba5bc129552435b998c65dde3d35353a4a663d3e363a1496c27dc6ee3a22a2d2494b4cda6f9f60f260fcb9188641941bb
+    75bd5bb0ca8adb30a42aa930b17cd16caa34944eaa52ec50545c4832e54e26ce8e259f131599f693e4743c9ab67283c919453e83efdf624d
+    c97109dfd19cb840efbc6b1b1dffff40ecd6a145d5f0d084c756674964f48dc9c5d351392cab0cd205e32724459122168bf6454392f8c75c
+    fa34d3bf8c02853985be74377ea4757dd5d68783c967e3f2cb291be78864ebf7c7521839b1035abcb1a8bc108f497195719e542c863de74b
+    d2c1b45d9f864b459cd7fe441aa26ac2fafde38651a464d27aa043746185dd5b8e2f300d184a28eac1b456945530a662c9f9942a1d962545
+    54c227d36c6e5108989093a7a362fa50221a9114d646f130c692f8c261997de67cff27f88f1c555778588336fffb2dc29f5f55e2e4ef335b
+    9daef6767875bb36f993c4241964b5a8366f02a871ef663a52307328866505106840e74608516436918780ebf93c5b97750c99bde362fe5f
+    03af21588377e067f0167c1313d5f0670fad99473804749b0e301c37cdf46f456fb4663896d94898afb7661c2c9327cca596459307087198
+    b7d81267590d98156f89b0ac7acc8a68feff21c29f5b0f474b2f356c73ba76ef8673128584195151a99798897a3b2c98fccd02066d0961ae
+    c8d8629f4d494ada725c737169737efb24c4bcbdc2e90a5594b7f0cc5b7156c7ffeaf88ffdff25843fe14f58d5b9d61aa76bef5ef8ca0275
+    bc5949dbdb489e944fb369ceee7e6c56598b7a329c8e8555f9cc7a2ea44df995443279488eaa12193b0f4a27c5337242b14a3c9390e3d371
+    ec3e52611ebec5f4747c56c22b1fbcbe90c568308e97398aace62d2b0e29895801521066e13a80724505cfdfc5285b8f7b2e5150c35ca2a0
+    3c5587f9c56ab0a149d5ffabfe8fcdff168214be7ce741b8e3cc68add3d5d3034b8f5bdb8033921293e9a43a8f6c2eb23568e596c093d944
+    9e9315f82dc58afcd97cb1ed8a4945492847b1141e9db54977a6d6e974eddc0999a4868409eddb98877c8932b7318b2d46a8b4f5e455ffaf
+    06d3ffabf67fd8f1ff24825df8f2e22788dade7afaf266e9490a79f4c7d3f4b2dd0e7a945702f58aee8b4e6bd39c8fb1fc2a9c71e56f8c64
+    2275da32d1456fd8d46b265aec376ef2376dffe8aef6c24db54576ab8bec1255f77faba18affd59087ffdd08047ce928b96fb68d73ba3c1e
+    3817645eebeba863231e29f6925fcf2b018e8590cca0a35e7c2691d436c6ec671dcce39245403024a92a5ed127ed0b6039a9cae1e4172748
+    1c0fab14548b8bcc26ce8e2752d62bb4aecc9106a7ebb1c76049a4ed60ad00acd40e7b0b58199b369d3f22c7231bbc57a07b894f2b89d4e9
+    8df6ff5bd13b08fe076ec2bfc13fc1f7e05bf075780562f0021c8561e8854f4103fa237aff413b1fd498ebad23c75909b8052e3a0217f95c
+    0761d451c685c0053ef728a16b297d3e70be716dc22c3074c53174855f0b9805862e0f5de6d7facd024397862e35ae1e370b08371cc20d7e
+    75d62c205c13aef1ab87cd02c255e16a6356350b786f3bbcb7f9ec29b380f796f7169f7dd12ce0bde9bdd9b8c299057a38470fc7af38cc02
+    3d8e1e077f7dd12cd07da7fb4ee372a759c0d3e9f074f2cb6d66014f9ba78d5f6e360b789a3dcd9afdff0bc107f02ebc0d57e007f077f0d7
+    f01aa44186e721084f4017ec823af411167aa0812eb7df891cf8b1714f406f04becbe7f618f4054cff2d9fdb65d0e731fd37fcdaa44e0f5d
+    41af0ffd845f7bd2a02f63fa87fc9acfa02f61fa1ff8d517745ab88196842cbf1a32e86b987e9b5f0d1af4554cff33974d611a30edbdbde8
+    cd71d9970cf2d6a2f77d2e2b1ae4cd45efefb8155e277bb8780fcfad6c314847bc670b773dad93dd77e2dd1f71cb7b75d2d319f1ece596db
+    0db22de269e7965b0cb239e269d1f07f2f82567c796abdc9fba946a7abaf0fce6927af0af0b680b1cb0e8005f91b0e031b9ebd28fe72552f
+    7648b64fb343f29798a207c5a4148c3027b2c485b8aca622921bdff45457e625dee97ae209587a9919e7f2dfb214e7ba8a8d7cf942e53cfb
+    462f79e86b9dbc6380f92b85a26da3e3ffbbc4ff7f07bf801fc35b7001be014ba0c03cccc24110a0035a319e7c480e893e988e4fc701027a
+    b5818be630a0d1d630806a91a32e701e3ee0b56180e60f5d3147018db646012a3f7409bec66ba300cd176e988380465b83009517ae4217af
+    0d0234df7bdb1c0334da1a03a8bcf726fa09af8d0134bf873387008dc600c06943009687baee3b22af8d0034dbd3690e001a8d07004e1b00
+    a8b8a7f94fd5f97f75feef404f23388c2f07cadfde79a5d9e93a7000ce3550d02c3cc6a6a3cfba199fb243e7ba7225d07383b37309459d56
+    c84648deda415b01d0d389ec3cdf386d57b067531c4733834d4e97cf074b3bd76980424edb468ffcb1164b76b4a7cfb66e23e6e17fd5ff1f
+    6eff6fc5837b91f9ff29f8024cc153e085ddd00cf4905025042ed74b0ebdb7ebbfb7e4721d76f2511bb936a193031a19b093fd3672f5b84e
+    fa3572d64e1eb691595527058d3c65275fb4912b9c4efa34d26123af2fdac8e54e9decd7c8363bd9cc92c4fe5bd071040ab6eff14ddef3df
+    bedde9dabf1f32cfdb4f5a199b3979b47b9d73571b23bf295a04a7f3b78cba5e6975baf6ec81ccb8cafc4283a03993dc6dbf1526a7c45d18
+    5274bb3def55b164eee674651a5ae83e5ae659db0dd05236e2d3c56f82e695b88de9b371bb7acac83f34a69e2cf8fd4767f5f71f0f59d8b3
+    f6a476fef7df117c041fc2fb780cf80d26aae1810d359947b622472d7aa326c3d1c4eb3519074d2c6d5bdc8aa076715b9c44f16d1112d1f3
+    bf0da81fc1afe0bb9081cfe1d1de817e83be87cea1cf9b7f06c104cfea6c3b824f9b3ffeafc3b3c73a6b3671548e4c89f352d4215cdbb77a
+    184bb6af2739292ad1743052235cedcaaa58eab17504b9293caf1d8b91a9395e2e7bb2a74aa8e74cf5de5bfbb22f9650cf19eabd37bb56b8
+    12ea1b18f53d9c67c551427d83a9bec7b1effa6209f50d86faee3b5dcb9d25d4d733eaf16a7eb9ad84fa7a53bda76ddf727309f5f5867a6d
+    ffd7895610fc12dec4f67f167ab1fd571e742fe8caf59668d426a65103173db98e128dda64366ae0c2bedca3251ab5c968d4c0f9aeb58912
+    ea1b19f543573c6b8112ea1b4df54397f7adf59750df68a81fbad4b57abc847a9e512fdc20f677a11104ff0dbf869fc225f816bc0e672002
+    c76018ba6107ee0dbf47efa0abe82df46df455b4884ea0192c6e3cf3da93185b760f5d36ff7767fb5a00733c9463fd8d49d39a8fca5d32ff
+    a9a869f505c2116e98ffdfb27df5382949394cc9d51095bb6669589da572d7ec1a568354eeaaa5219b221cef6d4b43562525298729997d89
+    caddb234644f51b95b760d5991caddb434acf084d3c3591a5608e87a288729b9b285ca392c0d2b0e2ae7b06bb89e2672dd772c0dcb7b09c7
+    d3696958ee2425298729b9dc4ee5da2c0dcb6d54aecdae61b985ca359b1aa8ffc319f2ff0f86fd5fc364357ca2a129b79fd82170d1b26bae
+    97d88b72187be5f650b90b965d731d54ee82ddaeb95d54eebcd573d626a9c75db134ac4d50cfbc62d3f0ff
+    """
+priv const INTERLEAVED_BUNDLE_BYTES: u64 = 25_572
+
+/// Builds a >40 MiB uncompressed ABF with 6 data-bearing tables whose columns are interleaved
+/// across early, mid (both before the 32 MiB tail), and late regions.
+pub fn build_interleaved_large_abf() -> Vec<u8> fails { std.Malformed, std.compress.deflate.Error } {
+    let files = unpack_interleaved_bundle()?
+    let ordered: Vec<bloodpbi.model.VirtualFile> = []
+    let filler_1m: Vec<u8> = Vec.filled(1_048_576, 0x3A)
+
+    push_bundle_file(mut ordered, files, "Sales.db.xml")
+    ordered.push(bloodpbi.model.VirtualFile { path: "pad_before_meta.hidx", bytes: filler_1m.clone() })
+    push_bundle_file(mut ordered, files, "metadata.sqlitedb")
+
+    for table_index in 0..6 {
+        let folder = "T${10 + table_index}.tbl"
+        push_bundle_file(mut ordered, files, "$folder/C0.P0.idf")
+        push_bundle_file(mut ordered, files, "$folder/C0.P0.idfmeta")
+        ordered.push(bloodpbi.model.VirtualFile { path: "pad_early_${table_index}.hidx", bytes: filler_1m.clone() })
+    }
+
+    ordered.push(bloodpbi.model.VirtualFile { path: "pad_gap_early_mid.hidx", bytes: Vec.filled(2_097_152, 0x4B) })
+    for table_index in 0..6 {
+        let folder = "T${10 + table_index}.tbl"
+        push_bundle_file(mut ordered, files, "$folder/C1.P0.idf")
+        push_bundle_file(mut ordered, files, "$folder/C1.P0.idfmeta")
+        push_bundle_file(mut ordered, files, "$folder/C1.dictionary")
+        ordered.push(bloodpbi.model.VirtualFile { path: "pad_mid_${table_index}.hidx", bytes: filler_1m.clone() })
+    }
+
+    ordered.push(bloodpbi.model.VirtualFile { path: "pad_middle_large.hidx", bytes: Vec.filled(24_117_248, 0x5C) })
+    for table_index in 0..6 {
+        let folder = "T${10 + table_index}.tbl"
+        push_bundle_file(mut ordered, files, "$folder/C2.P0.idf")
+        push_bundle_file(mut ordered, files, "$folder/C2.P0.idfmeta")
+        push_bundle_file(mut ordered, files, "$folder/C2.dictionary")
+        ordered.push(bloodpbi.model.VirtualFile { path: "pad_late_${table_index}.hidx", bytes: filler_1m.clone() })
+    }
+
+    build_uncompressed_abf(ordered)
+}
+
+priv fn unpack_interleaved_bundle() -> Vec<bloodpbi.model.VirtualFile> fails { std.Malformed, std.compress.deflate.Error } {
+    let packed: Vec<u8> = []
+    for line in INTERLEAVED_BUNDLE.lines() {
+        packed.push_hex_decoded(line.trim())?
+    }
+    let raw = std.compress.deflate.inflate_raw(packed, INTERLEAVED_BUNDLE_BYTES)?
+    let count = std.bytes.load_u32_le(raw, 0).to_u64()
+    let at: u64 = 4
+    let files: Vec<bloodpbi.model.VirtualFile> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let path_len = std.bytes.load_u32_le(raw, at).to_u64()
+        let data_len = std.bytes.load_u32_le(raw, at + 4).to_u64()
+        at += 8
+        let path = std.text.from_utf8_slice(raw[at..at + path_len])?
+        at += path_len
+        let bytes = raw[at..at + data_len].to_vec()
+        at += data_len
+        files.push(bloodpbi.model.VirtualFile { path, bytes })
+    }
+    files
+}
+
+priv fn push_bundle_file(
+    mut ordered: Vec<bloodpbi.model.VirtualFile>,
+    files: [bloodpbi.model.VirtualFile],
+    path: str,
+) {
+    for file in files {
+        if file.path == path {
+            ordered.push(bloodpbi.model.VirtualFile { path: file.path.clone(), bytes: file.bytes.clone() })
+            return
+        }
+    }
+}

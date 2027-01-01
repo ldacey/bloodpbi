@@ -1196,6 +1196,159 @@ def build_rows_model(
     return {f"{DATABASE_NAME}.db.xml": build_database_xml(COMPATIBILITY_LEVEL), "metadata.sqlitedb": metadata, **files}
 
 
+def build_interleaved_multitable_files(table_count: int = 6, row_count: int = 32) -> dict[str, bytes]:
+    """Builds >40 MiB of ABF files with interleaved early, mid, and late table column offsets.
+
+    Args:
+        table_count: Number of data-bearing tables to include.
+        row_count: Number of rows per table.
+    """
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA page_size = 4096")
+    connection.executescript(METADATA_SCHEMA + ROWS_SCHEMA)
+    connection.execute("INSERT INTO [Model] (ID, Name, Culture) VALUES (1, 'Model', 'en-US')")
+
+    raw_files: dict[str, bytes] = {}
+    early_paths: list[str] = []
+    mid_paths: list[str] = []
+    late_paths: list[str] = []
+
+    for table_index in range(table_count):
+        table_identifier = 10 + table_index
+        connection.execute(
+            "INSERT INTO [Table] (ID, ModelID, Name, SystemFlags) VALUES (?, 1, ?, 0)",
+            (table_identifier, f"Table{table_index}"),
+        )
+        partition_identifier = table_identifier * 10
+        connection.execute(
+            "INSERT INTO [Partition] (ID, TableID, Name, Type, PartitionStorageID) VALUES (?, ?, 'P0', 4, ?)",
+            (partition_identifier, table_identifier, partition_identifier),
+        )
+        connection.execute("INSERT INTO [PartitionStorage] VALUES (?, ?, 0)", (partition_identifier, partition_identifier))
+
+        columns = (
+            RowColumn(
+                "EarlyId",
+                "int64",
+                range(1000 * table_index, 1000 * table_index + row_count),
+                tuple(range(row_count)),
+            ),
+            RowColumn(
+                "MidLabel",
+                "string",
+                tuple(f"t{table_index}_m{index}" for index in range(8)),
+                tuple(index % 8 for index in range(row_count)),
+            ),
+            RowColumn(
+                "LateAmount",
+                "double",
+                tuple(float(table_index * 100 + index) + 0.25 for index in range(8)),
+                tuple(index % 8 for index in range(row_count)),
+            ),
+        )
+        folder = f"T{table_identifier}.tbl"
+        for column_index, column in enumerate(columns):
+            column_identifier = table_identifier * 1000 + column_index * 10
+            connection.execute(
+                "INSERT INTO [Column] (ID, TableID, ExplicitName, ExplicitDataType, IsNullable, Type, ColumnStorageID)"
+                " VALUES (?, ?, ?, ?, 1, 1, ?)",
+                (
+                    column_identifier,
+                    table_identifier,
+                    column.name,
+                    DATA_TYPE_CODES[column.data_type],
+                    column_identifier,
+                ),
+            )
+            is_value_encoded = isinstance(column.stored_values, range)
+            connection.execute(
+                "INSERT INTO [ColumnStorage] (ID, ColumnID, StoragePosition, DictionaryStorageID) VALUES (?, ?, ?, ?)",
+                (column_identifier, column_identifier, column_index, column_identifier),
+            )
+            connection.execute("INSERT INTO [StorageFolder] (ID, Path) VALUES (?, ?)", (column_identifier, folder))
+
+            dictionary_path: str | None = None
+            if is_value_encoded:
+                base_identifier = column.stored_values[0] - NULL_DATA_IDENTIFIER - 1
+                connection.execute(
+                    "INSERT INTO [DictionaryStorage] (ID, ColumnStorageID, StorageFileID, BaseId, Magnitude)"
+                    " VALUES (?, ?, 0, ?, 1.0)",
+                    (column_identifier, column_identifier, base_identifier),
+                )
+            else:
+                dictionary_name = f"C{column_index}.dictionary"
+                connection.execute(
+                    "INSERT INTO [DictionaryStorage] (ID, ColumnStorageID, StorageFileID, BaseId, Magnitude)"
+                    " VALUES (?, ?, ?, 0, 0.0)",
+                    (column_identifier, column_identifier, column_identifier),
+                )
+                connection.execute(
+                    "INSERT INTO [StorageFile] VALUES (?, ?, ?)",
+                    (column_identifier, column_identifier, dictionary_name),
+                )
+                dictionary_path = f"{folder}/{dictionary_name}"
+                raw_files[dictionary_path] = build_dictionary(column)
+
+            data_identifiers = [position + NULL_DATA_IDENTIFIER + 1 for position in column.positions]
+            segment_data, segment_metadata = build_row_segment(data_identifiers)
+            metadata_bytes = b"<1:CP\0" + struct.pack("<Q", 1) + segment_metadata + b"CP:1>\0"
+            data_name = f"C{column_index}.P0.idf"
+            data_path = f"{folder}/{data_name}"
+            metadata_path = f"{folder}/{data_name}meta"
+            raw_files[data_path] = segment_data
+            raw_files[metadata_path] = metadata_bytes
+
+            file_identifier = column_identifier + 1
+            connection.execute(
+                "INSERT INTO [StorageFile] VALUES (?, ?, ?)",
+                (file_identifier, column_identifier, data_name),
+            )
+            connection.execute(
+                "INSERT INTO [ColumnPartitionStorage] (ID, ColumnStorageID, PartitionStorageID, StorageFileID)"
+                " VALUES (?, ?, ?, ?)",
+                (file_identifier, column_identifier, partition_identifier, file_identifier),
+            )
+
+            group = early_paths if column_index == 0 else (mid_paths if column_index == 1 else late_paths)
+            group.append(data_path)
+            group.append(metadata_path)
+            if dictionary_path is not None:
+                group.append(dictionary_path)
+
+    connection.commit()
+    metadata = connection.serialize()
+    connection.close()
+
+    mebibyte_pad = bytes((index * 29) & 0xFF for index in range(64)) * (1024 * 1024 // 64)
+    ordered: dict[str, bytes] = {
+        f"{DATABASE_NAME}.db.xml": build_database_xml(COMPATIBILITY_LEVEL),
+        "pad_before_meta.hidx": mebibyte_pad,
+        "metadata.sqlitedb": metadata,
+    }
+    slot = 0
+    for path in early_paths:
+        ordered[path] = raw_files[path]
+        if path.endswith(".idfmeta"):
+            ordered[f"pad_early_{slot}.hidx"] = mebibyte_pad
+            slot += 1
+
+    ordered["pad_between_early_mid.hidx"] = mebibyte_pad * 2
+    for path in mid_paths:
+        ordered[path] = raw_files[path]
+        if path.endswith(".dictionary"):
+            ordered[f"pad_mid_{slot}.hidx"] = mebibyte_pad
+            slot += 1
+
+    ordered["pad_middle_gap.hidx"] = mebibyte_pad * 23
+    for path in late_paths:
+        ordered[path] = raw_files[path]
+        if path.endswith(".dictionary"):
+            ordered[f"pad_late_{slot}.hidx"] = mebibyte_pad
+            slot += 1
+
+    return ordered
+
+
 def add_row_column(
     connection: sqlite3.Connection,
     files: dict[str, bytes],

@@ -46,6 +46,47 @@ pub fn build_literal_stream(output: [u8], chunk_bytes: u64, kind: StreamKind) ->
     build_stream([[block.clone()].to_vec() for block in blocks], kind)
 }
 
+/// Builds a DataModel stream that encodes runs of repeated bytes as distance-1 matches.
+pub fn build_compact_stream(output: [u8], chunk_bytes: u64, kind: StreamKind) -> Vec<u8> {
+    let blocks: Vec<BlockBuilder> = []
+    let start: u64 = 0
+    while start < output.len() {
+        let end = std.num.min(start + chunk_bytes, output.len())
+        blocks.push(encode_compact_block(output[start..end]))
+        start = end
+    }
+
+    if kind is .SingleThreaded { return build_stream([blocks], kind) }
+    build_stream([[block.clone()].to_vec() for block in blocks], kind)
+}
+
+priv fn encode_compact_block(bytes: [u8]) -> BlockBuilder {
+    let block = new_block()
+    if bytes.is_empty() { return block }
+
+    push_literal(mut block, bytes[0])
+    let position: u64 = 1
+    while position < bytes.len() {
+        let previous = bytes[position - 1]
+        if bytes[position] == previous {
+            let run_end = position + 1
+            let limit = std.num.min(bytes.len(), position + 8_388_608)
+            while run_end < limit && bytes[run_end] == previous {
+                run_end += 1
+            }
+            let run_length = run_end - position
+            if run_length >= BUILD_MIN_MATCH {
+                push_match(mut block, 1, run_length)
+                position = run_end
+                continue
+            }
+        }
+        push_literal(mut block, bytes[position])
+        position += 1
+    }
+    block
+}
+
 /// Builds a stream from the blocks of its sessions, with one block in each chunk. The sessions of a
 /// multithreaded stream have to hold the same number of blocks, and the first one is the prefix.
 pub fn build_stream(sessions: [Vec<BlockBuilder>], kind: StreamKind) -> Vec<u8> {

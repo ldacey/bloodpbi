@@ -398,3 +398,69 @@ test "an index holds a bounded number of chunks" {
     assert StreamIndex.open(stream[..stream.len() - CHUNK_HEADER_BYTES], 0)?.chunks.len() == MAX_INDEXED_CHUNKS
     assert (try StreamIndex.open(stream, 0)).err() == .Some(Error { kind: .TooManyChunks, at: stream.len() - CHUNK_HEADER_BYTES })
 }
+
+test "checkpoints stay bounded under compaction and match whole output" (seed: u64) {
+    let state = seed + 131
+    let blocks: Vec<bloodpbi.testfixtures.BlockBuilder> = []
+    let session_bytes: u64 = 0
+    for _ in 0..10 {
+        let block = bloodpbi.testfixtures.new_block()
+        push_random_tokens(mut block, session_bytes, 90_000, mut state)
+        session_bytes += block.original_bytes
+        blocks.push(block)
+    }
+    let stream = bloodpbi.testfixtures.build_stream([blocks], .SingleThreaded)
+    let output = decompress_stream(stream, 2_000_000)?
+    let index = StreamIndex.open(stream, 2_000_000)?
+
+    let cap: u64 = 3 * WINDOW_BYTES
+    let writer = StreamCursor.new(index.clone())
+    writer.checkpoints = StreamCheckpoints.with_spacing(cap, WINDOW_BYTES)
+    let tail_slice = writer.read(stream, ByteRange { offset: output.len() - 64, size: 64 })?
+    assert tail_slice == output[output.len() - 64..]
+    let saved = writer.take_checkpoints()
+    assert saved.len() > 0 && saved.stored_bytes() <= cap
+
+    let reader = StreamCursor.with_checkpoint_bytes(move index, 0)
+    for _ in 0..24 {
+        let range = random_range(output.len(), mut state)
+        let got = reader.read_at_with_checkpoints(range, saved, { at, count => stream[at..at + count].to_vec() })?
+        assert got == output[range.offset..range.offset + range.size]
+    }
+}
+
+test "checkpoints accelerate backward and forward seeks inside a large session" {
+    let blocks: Vec<bloodpbi.testfixtures.BlockBuilder> = []
+    for block_index in 0..8 {
+        let block = bloodpbi.testfixtures.new_block()
+        bloodpbi.testfixtures.push_literal(mut block, (block_index + 1).to_u8())
+        bloodpbi.testfixtures.push_match(mut block, 1, 2_097_151)
+        blocks.push(block)
+    }
+    let stream = bloodpbi.testfixtures.build_stream([blocks], .SingleThreaded)
+    let index = StreamIndex.open(stream, 20_000_000)?
+
+    let scanner = StreamCursor.new(index.clone())
+    scanner.set_checkpoint_stop(0, 12_582_912)
+    let last = scanner.read(stream, ByteRange { offset: 16_777_200, size: 16 })?
+    assert last == Vec.filled(16, 8)
+    let checkpoints = scanner.take_checkpoints()
+    assert checkpoints.len() == 5
+    assert checkpoints.stored_bytes() == 5 * WINDOW_BYTES
+
+    let cursor = StreamCursor.with_checkpoint_bytes(move index, 0)
+    assert cursor.read_at_with_checkpoints(
+        ByteRange { offset: 10_485_760 + 100, size: 16 },
+        checkpoints,
+        { at, count => stream[at..at + count].to_vec() },
+    )? == Vec.filled(16, 6)
+    let after_first = cursor.decoded_bytes()
+    assert after_first <= 65_536
+
+    assert cursor.read_at_with_checkpoints(
+        ByteRange { offset: 4_194_304 + 100, size: 16 },
+        checkpoints,
+        { at, count => stream[at..at + count].to_vec() },
+    )? == Vec.filled(16, 3)
+    assert cursor.decoded_bytes() - after_first <= 65_536
+}

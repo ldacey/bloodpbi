@@ -266,3 +266,32 @@ test "read_entry_tail_at reads only the requested trailer without loading the en
     assert checked_cursor.read_entry_tail_at(checked, 0, 32, { at, count => single[at..at + count].to_vec() })?
         == payload[80_000 - 32..]
 }
+
+test "a >40 MiB SingleThreaded catalog checkpoints the uncached prefix for fast seeks" {
+    let files: Vec<bloodpbi.model.VirtualFile> = [
+        bloodpbi.model.VirtualFile { path: "pad0.hidx", bytes: Vec.filled(10_485_760, 0x11) },
+        bloodpbi.model.VirtualFile { path: "early.idfmeta", bytes: b"early-meta-payload".to_vec() },
+        bloodpbi.model.VirtualFile { path: "pad1.hidx", bytes: Vec.filled(33_554_432, 0x22) },
+        bloodpbi.model.VirtualFile { path: "late.idfmeta", bytes: b"late-meta-payload".to_vec() },
+    ].to_vec()
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let stream = bloodpbi.testfixtures.build_compact_stream(image, 2_097_152, .SingleThreaded)
+
+    let catalog = Catalog.open_at(stream.len(), Limits {}, { at, count => stream[at..at + count].to_vec() })?
+    assert catalog.checkpoint_bytes() > 0 && catalog.checkpoint_bytes() <= Limits {}.checkpoint_bytes
+    assert !catalog.is_entry_cached(1)
+    assert catalog.is_entry_cached(3)
+
+    let cursor = catalog.cursor()
+    assert cursor.read_entry_at(catalog, 1, { at, count => stream[at..at + count].to_vec() })? == b"early-meta-payload"
+    assert cursor.decoded_bytes() <= 2_200_000
+
+    let before_late = cursor.decoded_bytes()
+    assert cursor.read_entry_at(catalog, 3, { at, count => stream[at..at + count].to_vec() })? == b"late-meta-payload"
+    assert cursor.decoded_bytes() == before_late
+
+    let small_image = bloodpbi.testfixtures.build_uncompressed_abf(sample_files())
+    let small_stream = bloodpbi.testfixtures.build_literal_stream(small_image, 4_096, .SingleThreaded)
+    let small_catalog = Catalog.open_at(small_stream.len(), Limits {}, { at, count => small_stream[at..at + count].to_vec() })?
+    assert small_catalog.checkpoint_bytes() == 0
+}

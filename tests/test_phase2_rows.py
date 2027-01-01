@@ -776,3 +776,55 @@ def test_sparse_idfx_archive_stays_under_memory_limit(
     plain_path.write_bytes(fixture_builders.build_abf(idfx_model))
     expected = b"".join(read_chunks(library, plain_path, ROWS_TABLE_NAME, stream_format="parquet"))
     assert output_path.read_bytes() == expected
+
+
+def test_interleaved_large_single_threaded_xpress9_export(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    tmp_path: Path,
+    record_property: pytest.RecordProperty,
+) -> None:
+    """A >40 MiB SingleThreaded XPress9 multi-table model exports identically under bounded memory.
+
+    Args:
+        library: The open library.
+        command_line_path: The command line program.
+        tmp_path: The folder of this test.
+        record_property: The pytest recorder for the report.
+    """
+    pytest.importorskip("xpress9")
+    files = fixture_builders.build_interleaved_multitable_files(table_count=6, row_count=32)
+    plain_image = fixture_builders.build_abf(files)
+    assert len(plain_image) > 40 * 1024 * 1024
+
+    plain_path = tmp_path / "InterleavedPlain.abf"
+    plain_path.write_bytes(plain_image)
+    compressed_path = tmp_path / "InterleavedSingleThreaded.abf"
+    compressed_path.write_bytes(fixture_builders.compress_abf(plain_image, is_multithreaded=False))
+
+    inspect_measurement = run_memory_probe("program", command_line_path, "inspect", compressed_path)
+    assert inspect_measurement["status"] == 0
+    assert inspect_measurement["peak_bytes"] < MEMORY_LIMIT_BYTES
+
+    output_directory = tmp_path / "exported_tables"
+    export_measurement = run_memory_probe(
+        "program",
+        command_line_path,
+        "export-tables",
+        "--out-dir",
+        output_directory,
+        "--format",
+        "ipc",
+        compressed_path,
+    )
+    record_property("peak_bytes", export_measurement["peak_bytes"])
+    assert export_measurement["status"] == 0
+    assert export_measurement["peak_bytes"] < MEMORY_LIMIT_BYTES
+
+    with ModelSession(library, compressed_path) as session:
+        table_names = session.tables()
+        assert len(table_names) == 6
+        for table_name in table_names:
+            expected = b"".join(read_chunks(library, plain_path, table_name, stream_format="ipc"))
+            assert b"".join(session.iter_table(table_name, stream_format="ipc")) == expected
+            assert (output_directory / f"{table_name}.ipc").read_bytes() == expected
