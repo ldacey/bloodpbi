@@ -50,6 +50,7 @@ ABANDON_BATCH_ROWS = 500
 ABANDON_CYCLES = 12
 SENTINEL_ADDRESS = 0xDEADBEEF
 SPARSE_PROBE_CODE = """
+import ctypes
 import hashlib
 import json
 import sys
@@ -63,7 +64,25 @@ source_path = sys.argv[3]
 table_name = sys.argv[4]
 
 
+class ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("page_fault_count", ctypes.c_uint32),
+        ("peak_working_set_bytes", ctypes.c_size_t),
+        ("other_counters", ctypes.c_size_t * 7),
+    ]
+
+
 def read_peak_bytes() -> int:
+    if sys.platform == "win32":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        counters = ProcessMemoryCounters(size=ctypes.sizeof(ProcessMemoryCounters))
+        if not kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters.peak_working_set_bytes
+
     status = Path("/proc/self/status").read_text(encoding="ascii")
     peak_line = next(line for line in status.splitlines() if line.startswith("VmHWM:"))
     return int(peak_line.split()[1]) * 1024

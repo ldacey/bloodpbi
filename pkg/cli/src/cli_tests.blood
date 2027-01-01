@@ -453,7 +453,9 @@ test "damaged project files are refused by name" {
         assert load_failure("/work/b.pbip")? == .Some(.BadProjectFile { path: "/work/b.pbip" })
         put("/work/c.pbip", "{}")?
         put("/work/c.Report/definition.pbir", "{")?
-        let definition = std.path.join_in(std.path.host_flavor(), "/work/c.Report", "definition.pbir")
+        let flavor = std.path.host_flavor()
+        let report = std.path.join_in(flavor, host_parent_or(flavor, "/work/c.pbip", "."), "c.Report")
+        let definition = std.path.join_in(flavor, report, "definition.pbir")
         assert load_failure("/work/c.pbip")? == .Some(.BadProjectFile { path: definition })
     }
 }

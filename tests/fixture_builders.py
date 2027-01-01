@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import codecs
+import ctypes
 import io
 import itertools
 import json
 import random
 import sqlite3
 import struct
+import sys
 import textwrap
 import zipfile
 from collections.abc import Callable
@@ -36,6 +38,7 @@ HIERARCHY_TABLE_PREFIX = "H$"
 XPRESS9_BANNER = "This backup was created using XPress9 compression.\0"
 XPRESS9_MULTITHREADED_BANNER = "This backup was created using multithreaded XPrs9.\0"
 XPRESS9_CHUNK_BYTES = 0x200000
+FSCTL_SET_SPARSE = 0x900C4
 
 DATA_TYPE_CODES = {"string": 2, "int64": 6, "double": 8, "dateTime": 9, "decimal": 10, "boolean": 11}
 COLUMN_KIND_CODES = {"data": 1, "calculated": 2, "rowNumber": 3, "calculatedTableColumn": 4}
@@ -681,8 +684,46 @@ def build_pbix(compression: str = "none", has_broken_visual: bool = True) -> byt
     return build_archive(parts, stored_names=("DataModel",))
 
 
+def mark_file_sparse(descriptor: int) -> None:
+    """Turns on sparse storage for an open file on Windows, where it is off by default.
+
+    Args:
+        descriptor: The descriptor of a file that is open for writing.
+    """
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.DeviceIoControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    returned_bytes = ctypes.c_uint32()
+    handle = msvcrt.get_osfhandle(descriptor)
+    if not kernel.DeviceIoControl(
+        handle, FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(returned_bytes), None
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 class SparseFile(io.FileIO):
     """A file that leaves out blocks of zeros, so that they take no space on the disk."""
+
+    def __init__(self, path: Path, mode: str) -> None:
+        """Opens the file with sparse storage.
+
+        Args:
+            path: The file to open.
+            mode: The mode of io.FileIO.
+        """
+        super().__init__(path, mode)
+        if sys.platform == "win32":
+            mark_file_sparse(self.fileno())
 
     def write(self, content: bytes) -> int:
         """Writes a block, or moves past it when it is ZERO_BLOCK.

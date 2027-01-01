@@ -716,7 +716,7 @@ def write_project(root: Path) -> Path:
     for relative_path, text in files.items():
         file_path = root / relative_path
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(text, encoding="utf-8")
+        file_path.write_text(text, encoding="utf-8", newline="\n")
     return root / "Sales.pbip"
 
 
