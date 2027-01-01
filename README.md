@@ -191,7 +191,7 @@ Full methodology, column-projection timings, and trade-offs (including when `pip
 
 ## Build from Source
 
-Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.29`), Clang 16 or newer, and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
+Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.30`), Clang 16 or newer (Clang 18+ or Apple Clang 17+ on Linux arm64 and macOS arm64), and `just` (plus optional `uv` and Node.js to run the external Python and WebAssembly test suites):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh

@@ -12,10 +12,10 @@ just check
 
 | Tier | Command | Requirements |
 | --- | --- | --- |
-| Typecheck and lint | `blood check && blood lint --dead` | Blood `v0.0.29` (`blood-lint.json` enforces zero findings and zero dead definitions) |
-| Unit and property | `blood test` (`blood test --seeds 0:64` for multi-seed sweeps) | Blood `v0.0.29` |
+| Typecheck and lint | `blood check && blood lint --dead` | Blood `v0.0.30` (`blood-lint.json` enforces zero findings and zero dead definitions) |
+| Unit and property | `blood test` (`blood test --seeds 0:64` for multi-seed sweeps) | Blood `v0.0.30` |
 | Freestanding Wasm | `just wasm` | Clang 16+ (`wasm32-unknown-unknown`, zero host imports) |
-| Native targets | `just cabi && just cli` | Clang 16+ |
+| Native targets | `just cabi && just cli` | Clang 16+ (Clang 18+ or Apple Clang 17+ on Linux arm64 and macOS arm64) |
 | Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, `pyarrow`, `xpress9`, `pbixray`), Node.js, and `.NET` (SDK, or `.NET` runtime with Docker to cache `Dax.Vpax` under `.cache/vpax-oracle/`) |
 
 When changing hot decoders or exporters (`pkg/xpress9`, `pkg/abf`, `pkg/vertipaq`, `pkg/export`, or `pkg/cabi`), run `just bench` to check release throughput and resident memory.

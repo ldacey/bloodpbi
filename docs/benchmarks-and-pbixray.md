@@ -159,7 +159,7 @@ The test fixture places a 10.00 GiB sparse zero hole inside the uncompressed `Da
 | Capability | `bloodpbi` | `pbixray` |
 | --- | --- | --- |
 | License | MIT (`docs/license_audit.json`) | MIT |
-| Implementation | Blood (`v0.0.29`) | Python with Cython and C extensions (`xpress9`, `xmhuffman`, `kaitaistruct`) |
+| Implementation | Blood (`v0.0.30`) | Python with Cython and C extensions (`xpress9`, `xmhuffman`, `kaitaistruct`) |
 | `.pbix` and ZIP64 (> 4 GiB) | Positioned `pread` or `mmap` streaming | In-memory buffer, or `on_disk=True` temporary disk copy |
 | `.pbit` Templates | Yes (`DataModelSchema`, `Report/Layout`, `DataMashup`) | No |
 | `.pbip` Projects (`definition/*.tmdl`, PBIR) | Yes | No |

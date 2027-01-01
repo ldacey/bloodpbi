@@ -1,6 +1,6 @@
 # Architecture
 
-`bloodpbi` is a Blood (`v0.0.29`) workspace with no Python runtime dependency. Python files under `tests/` are used only as an external test and benchmark harness against `build/bloodpbi`, `build/libbloodpbi.so`, and `build/bloodpbi.wasm`.
+`bloodpbi` is a Blood (`v0.0.30`) workspace with no Python runtime dependency. Python files under `tests/` are used only as an external test and benchmark harness against `build/bloodpbi`, `build/libbloodpbi.so`, and `build/bloodpbi.wasm`.
 
 ## Workspace Packages
 
