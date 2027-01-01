@@ -13,11 +13,24 @@ Download a prebuilt archive from [GitHub Releases](https://github.com/ldacey/blo
 | macOS Apple Silicon | `bloodpbi-macos-arm64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-macos-arm64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
 | Windows x86_64 | `bloodpbi-windows-x86_64.zip` | `Invoke-WebRequest https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-windows-x86_64.zip -OutFile $env:TEMP\bloodpbi.zip; Expand-Archive $env:TEMP\bloodpbi.zip "$env:LOCALAPPDATA\Programs\bloodpbi" -Force` |
 
-On Linux and macOS, make sure `~/.local/bin` exists and is on `PATH` (`mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"`). On Windows, add `$env:LOCALAPPDATA\Programs\bloodpbi` to user `PATH`. You can also [build from source](#build-from-source) with `just install`.
+On Linux and macOS, create `~/.local/bin` and ensure it is on `PATH`:
+
+```bash
+mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"
+```
+
+On Windows (PowerShell), add `%LOCALAPPDATA%\Programs\bloodpbi` to `PATH` for the current session and your user profile:
+
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\bloodpbi"; $env:PATH = "$dir;$env:PATH"
+[Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+```
+
+You can also [build from source](#build-from-source) with `just install`.
 
 ## CLI Usage
 
-The repository includes twelve MIT-licensed `.pbix` sample files under `fixtures/mit-samples/` that work with every command below.
+Twelve MIT-licensed `.pbix` sample files live under `fixtures/mit-samples/`.
 
 ```bash
 bloodpbi inspect Sales.pbix
@@ -35,12 +48,40 @@ bloodpbi rewrite-report --map remap.json --out-dir Refactored.Report/ Sales.Repo
 bloodpbi diff Before.pbix After.pbip
 ```
 
-- `inspect` prints the semantic model, report pages and visuals, Power Query definitions, and table storage sizes as JSON.
-- `audit` checks 14 model, DAX formula, visual, relationship, row-level security, and storage rules (`--fail-on-error` exits with status `1` when any broken reference or error-level finding is found).
-- `export-table` and `export-tables` write embedded table rows to Parquet or Arrow IPC files, or stream Arrow IPC to standard output when `--out -` is passed.
-- `export-catalog` writes 13 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) as Parquet or Arrow IPC files.
-- `expressions` extracts every Power Query M, DAX, native SQL, and MDX formula as JSON Lines ready to pipe into `bloodglot batch`.
-- `convert-tmdl` and `convert-bim` convert semantic models bidirectionally between `.pbix`, `.pbit`, `.pbip`, `definition/*.tmdl`, Tabular Editor `database.json` folders, and `model.bim`, `export-vpax` writes row-free `.vpax` archives (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`) offline, `rewrite-report` applies a JSON table, field, and `dataset_reference` remap to PBIR report folders (`--out-dir` or `--in-place`) for verification with `bloodpbi audit --fail-on-error`, and `diff` compares models, report pages and visuals, and storage sizes across any two supported formats.
+Audit a report as JSON Lines (`--fail-on-error` exits with status `1` when any `error` finding is present):
+
+```bash
+$ bloodpbi audit --jsonl fixtures/mit-samples/rls_sample_report.pbix | head -n 3
+{"artifact_name":"rls_sample_report.pbix","rule_id":"broken-visual-ref","severity":"error","category":"reference","object_type":"measure","object_name":"_Measures[Product Code Above Average Sales Conditional Format]","path":"report/pages/485a09413c81a8a6d26e/visuals/54afa2b00acc5a91a970","wasted_bytes":0,"message":"Visual '54afa2b00acc5a91a970' reads _Measures[Product Code Above Average Sales Conditional Format], but the model has no such measure."}
+{"artifact_name":"rls_sample_report.pbix","rule_id":"inactive-relationship","severity":"info","category":"relationship","object_type":"relationship","object_name":"Reviews[ProductID] -> Products[ProductID]","path":"relationships/AutoDetected_35c5e69a-e007-4995-a9a4-2fd66ffa4b11","wasted_bytes":0,"message":"The relationship Reviews[ProductID] -> Products[ProductID] is inactive and applies only where DAX calls USERELATIONSHIP."}
+{"artifact_name":"rls_sample_report.pbix","rule_id":"rls-empty-role","severity":"warning","category":"security","object_type":"role","object_name":"Management","path":"roles/Management","wasted_bytes":0,"message":"Role 'Management' filters no table and hides no object, so its members read every row."}
+```
+
+Export all 13 metadata and audit catalog tables to Parquet:
+
+```bash
+$ bloodpbi export-catalog --out-dir catalog/ fixtures/mit-samples/rls_sample_report.pbix
+catalog/tables.parquet
+catalog/columns.parquet
+catalog/measures.parquet
+catalog/relationships.parquet
+catalog/partitions.parquet
+catalog/roles.parquet
+catalog/mashup_queries.parquet
+catalog/pages.parquet
+catalog/visuals.parquet
+catalog/field_refs.parquet
+catalog/storage_footprints.parquet
+catalog/audit_findings.parquet
+catalog/expressions.parquet
+```
+
+Extract M, DAX, SQL, and MDX formulas as JSON Lines:
+
+```bash
+$ bloodpbi expressions fixtures/mit-samples/rls_sample_report.pbix | grep '"kind":"measure"' | head -n 1
+{"id":"measure-e1ebf6508755db506d45e7b945d91991","source_lang":"dax","mode":"expr","is_mode_decided":true,"kind":"measure","table":"_Measures","name":"Total Sales","path":"tables/_Measures/measures/Total Sales","expression":"SUM(Sales[Amount])","text":"SUM(Sales[Amount])"}
+```
 
 ## DuckDB and Polars
 
@@ -101,9 +142,9 @@ bloodpbi convert-bim --out deploy/model.bim Sales.SemanticModel/
 bloodpbi diff fixtures/mit-samples/Adventure_Works_DW_2020.pbix deploy/model.bim
 ```
 
-`convert-bim`, `convert-tmdl`, and `SaveToFolder` assembly preserve TOM authoring metadata across round-trips, including calculation group precedence and selection expressions, Field Parameter `groupByColumns` and `ParameterMetadata` extended properties, legacy and structured `dataSources`, incremental refresh `refreshPolicy` and `policyRange` partitions, perspectives, culture translations, annotations, and DAX user-defined functions.
+Round-trips across `model.bim`, Tabular Editor `Save to Folder`, and `definition/*.tmdl` preserve calculation groups, field parameters, incremental refresh policies, data sources, perspectives, culture translations, annotations, and DAX user-defined functions.
 
-To share VertiPaq storage sizes and physical compression metrics without exposing confidential table rows, export a row-free `.vpax` archive (`DaxModel.json`, `DaxVpaView.json`, and `Model.bim`, roughly 27 KB on `Adventure_Works_DW_2020.pbix`):
+To share VertiPaq storage sizes and column compression metrics without exposing confidential table rows, export a row-free `.vpax` archive (roughly 27 KB on `Adventure_Works_DW_2020.pbix`):
 
 ```bash
 bloodpbi export-vpax --out AdventureWorks.vpax fixtures/mit-samples/Adventure_Works_DW_2020.pbix
@@ -118,7 +159,7 @@ ORDER BY total_bytes DESC LIMIT 8;
 "
 ```
 
-The archive follows the `Dax.Vpax` layout that DAX Studio (`Advanced -> Import Metrics`) and Bravo (`Analyze Model`) import. The differential test suite imports exported `.vpax` archives directly with upstream `Dax.Vpax` (`VpaxTools.ImportVpax`, `Dax.Metadata`, `Dax.ViewVpaExport`, and `Microsoft.AnalysisServices.Tabular.JsonSerializer`) and compares every model object and byte footprint against `bloodpbi inspect`. Pass `.vpax` archives back into `bloodpbi inspect`, `bloodpbi export-catalog`, and `bloodpbi diff` to compare storage snapshots over time.
+Open `AdventureWorks.vpax` in DAX Studio (`Advanced -> Import Metrics`) or Bravo (`Analyze Model`), or pass `.vpax` snapshots back into `bloodpbi inspect`, `bloodpbi export-catalog`, and `bloodpbi diff` to compare storage growth over time.
 
 ## Supported Formats
 
@@ -127,7 +168,7 @@ The archive follows the `Dax.Vpax` layout that DAX Studio (`Advanced -> Import M
 - **Power BI Desktop reports (`.pbix`)**: embedded data tables, semantic model, report visuals (legacy `Report/Layout` and PBIR), and Power Query M definitions, including multi-gigabyte ZIP64 files up to 64 GiB.
 - **Power BI templates (`.pbit`)**: `DataModelSchema` JSON, report visuals, and Power Query M queries.
 - **Power BI Projects (`.pbip`)**: Git-tracked `definition/*.tmdl`, `model.bim`, or Tabular Editor `database.json` semantic models paired with PBIR `visual.json` or `report.json` report folders.
-- **Power BI Paginated Reports (`.rdl`)**: `[MS-RDL]` XML datasources, datasets, T-SQL / `EVALUATE` DAX / MDX query extraction, report parameters, 96-DPI visual layout, and `Fields!` audit and lineage.
+- **Power BI Paginated Reports (`.rdl`)**: datasources, datasets, SQL / DAX / MDX queries, report parameters, page and visual layout, and broken field reference checks.
 - **Power BI and Fabric Dataflows**: Gen1 `model.json` schemas and queries, Gen2 `*.Dataflow` folders (`mashup.pq` and `queryMetadata.json`), and standalone `.pq` files.
 - **Standalone tabular files**: `model.bim`, Tabular Editor `SaveToFolder` (`database.json`) directories, `definition/*.tmdl` folders, VertiPaq Analyzer `.vpax` archives, `DataMashup` packages, Analysis Services `.abf` backups, and `metadata.sqlitedb` catalogs.
 

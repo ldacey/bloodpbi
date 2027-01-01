@@ -437,7 +437,7 @@ def inspect_row_level_security(catalog_directory: Path) -> polars.DataFrame:
 
 ### 4. Inspect Physical VertiPaq Encoding (`VALUE` vs `HASH`) and Segment Compression
 
-Query `storage_footprints.parquet` (`WHERE column_name <> ''`) to compare each column's metadata `encoding_hint` against its actual VertiPaq `physical_encoding` (`VALUE` or `HASH`) and inspect `.idfmeta` bit-packing and run-length encoding metrics (`segment_count`, `partition_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, and `has_nulls`) without opening Power BI Desktop.
+Query `storage_footprints.parquet` (`WHERE column_name <> ''`) to compare each column's metadata `encoding_hint` against its actual VertiPaq `physical_encoding` (`VALUE` or `HASH`), segment count, maximum bit width, and bit-packed versus run-length-encoded row counts without opening Power BI Desktop.
 
 DuckDB SQL:
 

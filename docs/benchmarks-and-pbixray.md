@@ -93,17 +93,19 @@ The test fixture places a 10.00 GiB sparse zero hole inside the uncompressed `Da
 | `.pbix` and ZIP64 (> 4 GiB) | Positioned `pread` or `mmap` streaming | In-memory buffer, or `on_disk=True` temporary disk copy |
 | `.pbit` Templates | Yes (`DataModelSchema`, `Report/Layout`, `DataMashup`) | No |
 | `.pbip` Projects (`definition/*.tmdl`, PBIR) | Yes | No |
-| Standalone `model.bim`, `definition/*.tmdl`, `DataMashup`, `.abf`, `metadata.sqlitedb` | Yes | No (expects `.pbix`) |
+| Standalone `model.bim`, `database.json`, `definition/*.tmdl`, `.vpax`, `DataMashup`, `.abf`, `metadata.sqlitedb` | Yes | No (expects `.pbix`) |
+| Power BI Paginated Reports (`.rdl`) | Yes (datasources, datasets, SQL / DAX / MDX queries, parameters, layout, and field audit) | No |
 | Power BI Dataflows (`model.json`, Fabric Gen2 `*.Dataflow`, `.pq`) | Yes | No |
 | Report Visuals and PBIR Decoding | Yes (`Report/Layout` and PBIR `visual.json` / `page.json`) | No |
-| Model and Report Auditing | 14 rules (broken visuals and DAX refs, unused columns and measures, hidden-only columns, auto date/time, RLS checks, storage size) | VertiPaq size statistics |
-| M / DAX / Native SQL Expression Extraction | `expressions` JSONL stream and `expressions` catalog table | Python properties for Power Query M, M parameters, DAX measures, and calculated columns |
-| TMDL Conversion | `convert-tmdl` writes `definition/*.tmdl` | No |
-| Cross-Format Semantic Diffing | `diff` across `.pbix`, `.pbit`, `.pbip`, `model.bim`, and TMDL | No |
+| PBIR Report Rewriting | `rewrite-report` (`--out-dir` or `--in-place`, plus C11 and WebAssembly) | No |
+| Model and Report Auditing | 14 rules (broken visuals and DAX refs, unused columns and measures, hidden-only columns, auto date/time, RLS and OLS checks, storage size) | VertiPaq size statistics |
+| M / DAX / Native SQL / MDX Expression Extraction | `expressions` JSONL stream and `expressions` catalog table | Python properties for Power Query M, M parameters, DAX measures, and calculated columns |
+| TMDL, TMSL, and VPAX Conversion | `convert-tmdl`, `convert-bim`, and row-free `export-vpax` | No |
+| Cross-Format Model and Report Diffing | `diff` across `.pbix`, `.pbit`, `.pbip`, `.vpax`, `.rdl`, `model.bim`, and TMDL | No |
 | Table Row Output Formats | `ArrowArrayStream`, Arrow IPC (`ipc`, `ipc_batches`, `--out -`), and Parquet V2 | pandas DataFrames (`get_table`) |
 | Column Projection Before Decode | `--column` CLI flag and `columns` C ABI parameter | No (decodes full table first) |
 | Metadata Output Formats | JSON, JSONL, `ArrowArrayStream`, and 13-table Arrow IPC / Parquet catalog | pandas DataFrames and numpy arrays |
-| Targets | Native CLI (`bloodpbi`), C11 shared library (`libbloodpbi.so`), WebAssembly (`bloodpbi.wasm`) | Prebuilt Python wheel (`pip` / `uv`) |
+| Targets | Native CLI (`bloodpbi` / `bloodpbi.exe`), C11 shared library (`libbloodpbi.so` / `.dylib` / `bloodpbi.dll`), WebAssembly (`bloodpbi.wasm`) | Prebuilt Python wheel (`pip` / `uv`) |
 
 ### Trade-offs
 
