@@ -28,6 +28,12 @@ priv fn bool_or(object: std.json.DocNode, key: str, fallback: bool, path: str) -
     value
 }
 
+priv fn i64_or(object: std.json.DocNode, key: str, fallback: i64, path: str) -> i64 fails { Error } {
+    let .Some(node) = property(object, key) else { return fallback }
+    let .Some(value) = node.as_i64() else { fail property_error(.WrongType, key, path) }
+    value
+}
+
 /// The object a property holds, or None when it is absent or null.
 priv fn object_of(
     object: std.json.DocNode,

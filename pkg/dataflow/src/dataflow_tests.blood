@@ -250,6 +250,54 @@ test "reads entities, attributes, partitions, relationships and mashup from mode
     ]
 }
 
+test "reads incremental refresh policies and partition date ranges" {
+    let decoded = parse_bytes("""
+        {
+          "name": "Schedules",
+          "entities": [
+            {
+              "name": "schedules",
+              "pbi:refreshPolicy": {
+                "$$type": "IncrementalRefreshPolicy",
+                "locationPattern": "schedules/part.csv",
+                "rollingWindowGranularity": "year",
+                "rollingWindowPeriods": 5,
+                "incrementalGranularity": "month",
+                "incrementalPeriods": 2
+              },
+              "partitions": [
+                {
+                  "name": "Partition-2021",
+                  "pbi:source": {
+                    "$$type": "RangePolicyPartitionSource",
+                    "start": "2021-01-01T00:00:00",
+                    "end": "2022-01-01T00:00:00"
+                  }
+                }
+              ]
+            },
+            { "name": "regions", "pbi:refreshPolicy": { "$$type": "FullRefreshPolicy" } }
+          ]
+        }
+        """)?
+    let .Some(model) = decoded.semantic_model else { return assert false }
+
+    assert model.tables[0].refresh_policy == .Some(bloodpbi.model.RefreshPolicy {
+        rolling_window_granularity: "year"
+        rolling_window_periods: 5
+        incremental_granularity: "month"
+        incremental_periods: 2
+    })
+    assert model.tables[0].partitions[0].policy_start == "2021-01-01T00:00:00"
+    assert model.tables[0].partitions[0].policy_end == "2022-01-01T00:00:00"
+    assert model.tables[1].refresh_policy is .None
+}
+
+test "rejects a refresh policy with the wrong shape" {
+    assert failure_of("{\"entities\":[{\"name\":\"E\",\"pbi:refreshPolicy\":{\"$$type\":\"IncrementalRefreshPolicy\",\"incrementalPeriods\":\"2\"}}]}")
+        == .Some(Error { kind: .WrongType, path: "entities[0].pbi:refreshPolicy.incrementalPeriods" })
+}
+
 test "UTF-8 and UTF-16LE encodings with or without byte order marks read alike" {
     let expected = parse_bytes(MODEL_JSON)?
     assert parse_bytes("\u{FEFF}$MODEL_JSON")? == expected

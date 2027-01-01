@@ -367,13 +367,33 @@ priv fn read_entity(
     let default_hidden = hidden_queries.contains(bloodpbi.model.to_ascii_lower(name))
     let columns = read_list(node, "attributes", path, read_attribute)?
     let partitions = read_entity_partitions(node, path, name, is_reference)?
+    let refresh_policy = read_refresh_policy(node, path)?
     bloodpbi.model.Table {
         name
         columns
         partitions
+        refresh_policy
         description: text_of(node, "description", path)?
         is_hidden: bool_or(node, "isHidden", default_hidden, path)?
     }
+}
+
+/// The incremental refresh policy of an entity, or None when the entity reloads in full.
+priv fn read_refresh_policy(
+    node: std.json.DocNode,
+    path: str,
+) -> Option<bloodpbi.model.RefreshPolicy> fails { Error } {
+    let .Some(policy) = object_of(node, "pbi:refreshPolicy", path)? else { return .None }
+    let policy_path = join_path(path, "pbi:refreshPolicy")
+    let policy_kind = text_of(policy, "$$type", policy_path)?
+    if !bloodpbi.model.eq_ignore_ascii_case(policy_kind, "IncrementalRefreshPolicy") { return .None }
+
+    .Some(bloodpbi.model.RefreshPolicy {
+        rolling_window_granularity: text_of(policy, "rollingWindowGranularity", policy_path)?
+        rolling_window_periods: i64_or(policy, "rollingWindowPeriods", 0, policy_path)?
+        incremental_granularity: text_of(policy, "incrementalGranularity", policy_path)?
+        incremental_periods: i64_or(policy, "incrementalPeriods", 0, policy_path)?
+    })
 }
 
 priv fn is_reference_entity(entity_kind: str, path: str) -> bool fails { Error } {
@@ -431,12 +451,21 @@ priv fn read_cdm_partition(
     entity_name: str,
 ) -> bloodpbi.model.Partition fails { Error } {
     let partition_name = text_of(node, "name", path)?
+    let policy_start = ""
+    let policy_end = ""
+    if object_of(node, "pbi:source", path)? is .Some(range) {
+        let range_path = join_path(path, "pbi:source")
+        policy_start = text_of(range, "start", range_path)?
+        policy_end = text_of(range, "end", range_path)?
+    }
     bloodpbi.model.Partition {
         name: if partition_name.is_empty() { "${entity_name}_$index" } else { partition_name }
         kind: .Entity
         mode: .Import
         data_source: text_of(node, "location", path)?
         entity_name: entity_name.clone()
+        policy_start
+        policy_end
     }
 }
 
