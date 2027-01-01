@@ -115,6 +115,7 @@ pytest: cabi cli wasm vpax-oracle
         tests/test_rdl_paginated.py
         tests/test_pbir_rewrite.py
         tests/test_benchmark_pbixray.py
+        tests/test_benchmark_large_corpus.py
         tests/test_probe_estate.py
     )
     if command -v uv >/dev/null 2>&1; then
@@ -130,4 +131,13 @@ bench: release
         uv run --with duckdb --with polars --with pyarrow --with pbixray python3 tests/benchmark_pbixray.py
     else
         python3 tests/benchmark_pbixray.py
+    fi
+
+bench-large *args="": release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v uv >/dev/null 2>&1; then
+        uv run --with duckdb --with polars --with pyarrow --with pbixray python3 tests/benchmark_large_corpus.py {{args}}
+    else
+        python3 tests/benchmark_large_corpus.py {{args}}
     fi

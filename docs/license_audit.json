@@ -186,6 +186,18 @@
       "url": "https://arrow.apache.org/docs/format/CDataInterface.html",
       "spdx": "Apache-2.0",
       "scope": "Standard ABI struct layouts and release-callback contracts for ArrowSchema, ArrowArray, and ArrowArrayStream"
+    },
+    {
+      "name": "Google COVID-19 Open Data / NOAA GHCN-D Daily Weather Observations",
+      "url": "https://github.com/GoogleCloudPlatform/covid-19-open-data",
+      "spdx": "CC-BY-4.0",
+      "scope": "Local-only 21,680,590-row weather CSV used solely outside the repository to generate large-corpus Power BI benchmark artifacts for timing and reconciliation (never committed or vendored into bloodpbi)"
+    },
+    {
+      "name": "NYC Taxi and Limousine Commission (TLC) Trip Record Data (2023 Yellow Taxi and Taxi Zone Lookup)",
+      "url": "https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page",
+      "spdx": "NYC-OPEN-DATA",
+      "scope": "Local-only 38,310,226-row 2023 Yellow Taxi Parquet and taxi zone lookup CSV used solely outside the repository to generate large-corpus Power BI benchmark artifacts for timing and reconciliation (never committed or vendored into bloodpbi)"
     }
   ],
   "rejected_sources": [

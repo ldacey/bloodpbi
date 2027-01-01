@@ -174,15 +174,18 @@ Open `AdventureWorks.vpax` in DAX Studio (`Advanced -> Import Metrics`) or Bravo
 
 ## Benchmarks vs `pbixray`
 
-Measured across the 11 model-bearing sample `.pbix` files (`91` tables, `891,795` rows, `26.61` MB on disk) and a 10 GiB `.pbix` archive on an AMD Ryzen 7 9800X3D Linux machine (`just bench`):
+Measured across two real XPress9 VertiPaq star-schema `.pbix` archives (`NYCTaxi_38M.pbix` with `38,311,615` rows across `7` tables, and `Weather_22M.pbix` with `21,704,290` rows across `6` tables), the 11 committed MIT sample `.pbix` files (`891,795` rows across `91` tables), and a `10 GiB` ZIP64 `.pbix` archive on an AMD Ryzen 7 9800X3D Linux machine (`just bench-large` and `just bench`):
 
 | Workload | `bloodpbi` | `pbixray` `0.15.6` |
 |---|---|---|
-| Read metadata across 11 `.pbix` files | `131.1 ms` (JSON) / `133.9 ms` (13-table catalog) / `141.5 ms` (CLI) | `179.5 ms` (9 metadata properties) |
-| Read all 91 tables (`891,795` rows) into Arrow / Polars | `142.1 ms` to PyArrow / `154.8 ms` to Polars | `1,317.8 ms` to PyArrow (`881.2 ms` to pandas) |
-| Read `Adventure_Works_DW_2020.pbix` `Sales` (`121,253` rows, 16 cols) | `39.4 ms` to Polars (`34.0 ms` reading 1 column) | `327.0 ms` to pandas |
-| Peak memory across all 91 sample tables | `99.2 MiB` to `110.6 MiB` | `300.3 MiB` |
-| Stream a 10 GiB `.pbix` archive under a 512 MiB memory limit | `22.6` to `22.7 MiB` CLI peak memory (`0.9` to `26.0 ms`) | `MemoryError` (unless `on_disk=True` writes a 10 GiB temp file) |
+| Export all `38.3M` rows (`NYCTaxi_38M.pbix`, `292.34 MB`) | `4.85 s` DuckDB / `5.60 s` PyArrow / `5.75 s` Polars / `9.85 s` Zstd Parquet | `32.65 s` PyArrow / `35.10 s` pandas / `35.89 s` Zstd Parquet |
+| Project 1 or 2 columns on `38.31M`-row `FactTrips` | `1.56 s` (1 col, `21.18x`) / `1.76 s` (2 cols, `17.05x`) to Polars | `33.11 s` (1 col) / `30.07 s` (2 cols) |
+| Peak memory on `38.3M`-row `NYCTaxi_38M.pbix` | `94.5 MiB` (`inspect`) / `122.2 MiB` (1-col Parquet) / `571.6 MiB` (all Parquet) | `12,716.0 MiB` (`12.42 GiB`, `get_table`) |
+| Export all `21.7M` rows (`Weather_22M.pbix`, `345.64 MB`) | `3.88 s` Polars / `4.49 s` DuckDB / `4.68 s` PyArrow / `9.56 s` Zstd Parquet | `13.42 s` pandas / `16.01 s` PyArrow / `19.86 s` Zstd Parquet |
+| Project 1 or 2 columns on `21.68M`-row `FactWeather` | `1.11 s` (1 col, `11.04x`) / `1.16 s` (2 cols, `10.48x`) to Polars | `12.25 s` (1 col) / `12.11 s` (2 cols) |
+| Peak memory on `21.7M`-row `Weather_22M.pbix` | `86.3 MiB` (`inspect`) / `135.0 MiB` (1-col Parquet) / `586.6 MiB` (all Parquet) | `6,532.5 MiB` (`6.38 GiB`, `get_table`) |
+| CI corpus: read all `91` sample tables (`891,795` rows, `11` `.pbix` files) | `142.1 ms` PyArrow / `154.8 ms` Polars (`99.2` to `110.6 MiB` RSS) | `1,317.8 ms` PyArrow / `881.2 ms` pandas (`300.3 MiB` RSS) |
+| Stream a `10 GiB` `.pbix` archive under a `512 MiB` memory limit | `22.6` to `22.7 MiB` CLI peak memory (`0.9` to `26.0 ms`) | `MemoryError` (unless `on_disk=True` writes a `10 GiB` temp file) |
 
 Full methodology, column-projection timings, and trade-offs (including when `pip install pbixray` is simpler) are in [docs/benchmarks-and-pbixray.md](docs/benchmarks-and-pbixray.md).
 
