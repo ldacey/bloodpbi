@@ -340,7 +340,7 @@ $ bloodpbi audit --jsonl RegionalSales.rdl | head -n 1
 
 ## CLI Reference
 
-Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and `bloodpbi --version` (or `-V`) to print the release version (`bloodpbi 0.4.1`). Subcommands write data or output paths to standard output and write errors prefixed with `bloodpbi:` to standard error.
+Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and `bloodpbi --version` (or `-V`) to print the release version (`bloodpbi 0.4.2`). Subcommands write data or output paths to standard output and write errors prefixed with `bloodpbi:` to standard error.
 
 ### Subcommands
 

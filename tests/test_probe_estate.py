@@ -78,7 +78,7 @@ def test_probe_estate_redacts_all_identifiers_and_errors(
     assert str(tmp_path).lower() not in raw_report_text.lower()
 
     parsed = json.loads(raw_report_text)
-    assert parsed["tool_version"] == "0.4.1"
+    assert parsed["tool_version"] == "0.4.2"
     assert parsed["artifact_count"] == 2
 
     healthy_entry = parsed["artifacts"][0]
