@@ -58,7 +58,7 @@ priv fn write_table(
         return
     }
 
-    std.sys.Fs.make_dir_all(host_parent_or(std.path.host_flavor(), out, "."))?
+    make_folder(host_parent_or(std.path.host_flavor(), out, "."))?
     let staged = std.sys.AtomicFile.create(out, NEW_FILE_MODE)?
     let written = true
     while written {
@@ -69,7 +69,7 @@ priv fn write_table(
             }
         }
     }
-    std.sys.AtomicFile.commit(move staged)?
+    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
 }
 
 /// Streams every chunk of an open table stream to stdout, stopping cleanly on a broken pipe.
@@ -161,7 +161,7 @@ priv fn write_tables(
     let flavor = std.path.host_flavor()
     let extension = format_extension(format)
     let stems = bloodpbi.model.StemPool.new()
-    if !selected.is_empty() { std.sys.Fs.make_dir_all(out_dir)? }
+    if !selected.is_empty() { make_folder(out_dir)? }
 
     for table in selected {
         let out = std.path.join_in(flavor, out_dir, "${stems.unique_stem(table)}.$extension")
@@ -226,7 +226,7 @@ priv fn write_one_model_table(
             }
         }
     }
-    std.sys.AtomicFile.commit(move staged)?
+    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
 }
 
 priv fn write_next_model_chunk(

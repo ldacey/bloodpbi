@@ -1,0 +1,292 @@
+/// Tests that the written files survive a power loss at every step of a command.
+namespace bloodpbi.cli
+
+/// The file a target writes once its command has reported success.
+priv const DONE_MARK: str = "/reported"
+
+/// One output file, with the bytes it had before the command and has after it.
+priv struct OutputFile {
+    path: str
+    before: Option<Vec<u8>> = .None
+    after: Vec<u8>
+}
+
+/// A command line with the files it reads and the files it leaves below a folder.
+priv struct CommandCase {
+    arguments: Vec<str>
+    inputs: Vec<bloodpbi.model.VirtualFile>
+    outputs: Vec<OutputFile>
+    /// A folder that has to hold every output once it exists, or an empty path.
+    whole_folder: str
+}
+
+/// Runs a command and fails as a file operation when the command fails.
+priv fn run_or_fail(arguments: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let command = cli.parse<Command>(arguments.to_vec()) catch { _ => fail std.sys.io(.Invalid, "the command line") }
+        let status = run_command(command) catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            error => fail std.sys.io(.Invalid, error_message(error)),
+        }
+        if status != STATUS_OK { fail std.sys.io(.Invalid, "the exit status") }
+    }
+}
+
+/// The bytes of a file, or None when nothing stands at its path.
+priv fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read(path)?) } else { .None }
+}
+
+/// Whether the disk holds what a command may leave: old or new files at any time, all of them new
+/// once it reported success, and no partly filled folder under its final name.
+priv fn holds_valid_outputs(case: CommandCase) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_done = std.sys.Fs.exists(DONE_MARK)?
+    let needs_all = is_done || !case.whole_folder.is_empty() && std.sys.Fs.exists(case.whole_folder)?
+    for output in case.outputs {
+        let found = read_if_present(output.path)?
+        let is_new = if found is .Some(bytes) { bytes == output.after } else { false }
+        if !is_new && (needs_all || found != output.before) { return false }
+    }
+    true
+}
+
+/// Whether a second run after the power came back leaves every output new. A whole folder needs no
+/// second run.
+priv fn can_finish(case: CommandCase) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !case.whole_folder.is_empty() && std.sys.Fs.exists(case.whole_folder)? { return true }
+
+    run_or_fail(case.arguments)?
+    for output in case.outputs {
+        if std.sys.Fs.read(output.path)? != output.after { return false }
+    }
+    true
+}
+
+/// Runs one command on a simulated disk and marks the disk when the command reports success.
+priv layer CommandTarget(case: CommandCase): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        put_files(case.inputs)?
+    }
+    fn run() fails { std.sys.IoError } {
+        run_or_fail(case.arguments)?
+        std.sys.Fs.write(DONE_MARK, b"yes")?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        holds_valid_outputs(case)? && can_finish(case)?
+    }
+}
+
+priv fn put_files(files: [bloodpbi.model.VirtualFile]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        std.sys.Fs.make_dir_all(host_parent_or(.Posix, file.path, "/"))?
+        std.sys.Fs.write(file.path, file.bytes)?
+        sync_parents(file.path)?
+    }
+}
+
+/// Flushes every folder above a path, so that an input never gets lost.
+priv fn sync_parents(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = host_parent_or(.Posix, path, "")
+    while !folder.is_empty() {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        folder = host_parent_or(.Posix, folder, "")
+    }
+}
+
+/// Every file below a folder, or the file itself.
+priv fn list_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    if std.sys.Fs.stat(path)?.kind is .File { return [path.clone()] }
+
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(path)? {
+        files.append_move(list_files(std.path.join(path, entry.name))?)
+    }
+    files
+}
+
+/// Runs a command without faults to learn which files it leaves below a path.
+priv fn learn_case(
+    arguments: [str],
+    inputs: [bloodpbi.model.VirtualFile],
+    out: str,
+    whole_folder: str,
+) -> CommandCase fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        put_files(inputs)?
+        let before = [(path.clone(), std.sys.Fs.read(path)?) for path in list_files(out)?]
+        run_or_fail(arguments)?
+        let outputs: Vec<OutputFile> = []
+        for path in list_files(out)? {
+            let output = OutputFile { path: path.clone(), after: std.sys.Fs.read(path)? }
+            for old in before {
+                if old.0 == path { output.before = .Some(old.1.clone()) }
+            }
+            outputs.push(output)
+        }
+        CommandCase { arguments: arguments.to_vec(), inputs: inputs.to_vec(), outputs, whole_folder: whole_folder.clone() }
+    }
+}
+
+/// Cuts the power at every step of a command and checks the disk after each cut.
+priv fn check_sweep(output_count: u64) needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let sweep = std.sim.sim_fs_cut_sweep()?
+    assert sweep.baseline()
+    assert output_count > 0 && sweep.edges() > output_count
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+}
+
+/// The files of a project on disk, below the folder /work.
+priv fn project_files() -> Vec<bloodpbi.model.VirtualFile> {
+    let visual = r#"{"name":"v1","visual":{"visualType":"card","query":{"queryState":{"Values":{"projections":[{"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Amt"}},"queryRef":"Sales.Amt","nativeQueryRef":"Amt"}]}}}}}"#
+    [
+        input_file("/work/map.json", r#"{"tables":{"Sales":"FactSales"},"fields":[{"kind":"column","from_table":"Sales","from_name":"Amt","to_name":"Amount"}],"dataset_reference":{"by_path":"../Gold.SemanticModel"}}"#),
+        input_file("/work/A.Report/definition.pbir", r#"{"datasetReference":{"byPath":{"path":"../A.SemanticModel"}}}"#),
+        input_file("/work/A.Report/definition/report.json", "{}"),
+        input_file("/work/A.Report/definition/pages/p1/page.json", r#"{"name":"p1","displayName":"Overview"}"#),
+        input_file("/work/A.Report/definition/pages/p1/visuals/v1/visual.json", visual),
+        input_file("/work/A.Report/definition/pages/p1/visuals/v2/visual.json", visual),
+    ]
+}
+
+priv fn input_file(path: str, text: str) -> bloodpbi.model.VirtualFile {
+    bloodpbi.model.VirtualFile { path: path.clone(), bytes: std.bytes.of_str(text) }
+}
+
+test "single file outputs survive a power loss at every step" {
+    let inputs = [input_file("/sales.bim", SALES_MODEL), input_file("/out/old.bim", "older"), input_file("/out/old.vpax", "older")]
+    for case in [
+        (["convert-bim", "--out", "/out/old.bim", "/sales.bim"], "/out/old.bim"),
+        (["convert-bim", "--out", "/new/deep/model.bim", "/sales.bim"], "/new"),
+        (["export-vpax", "--out", "/out/old.vpax", "/sales.bim"], "/out/old.vpax"),
+        (["export-vpax", "--out", "/new/deep/model.vpax", "/sales.bim"], "/new"),
+    ] {
+        let learned = learn_case(case.0, inputs, case.1, "")?
+        provide { std.sim.SimDisk(), std.sys.SimFs, CommandTarget(learned.clone()) } {
+            check_sweep(learned.outputs.len())?
+        }
+    }
+}
+
+test "exported tables survive a power loss at every step" {
+    let model = bloodpbi.testfixtures.build_rows_model() catch { _ => return assert false }
+    let inputs = [bloodpbi.model.VirtualFile { path: "/sales.abf", bytes: model }, input_file("/out/Readings.parquet", "older")]
+    for case in [
+        (["export-table", "--table", "Readings", "--out", "/out/Readings.parquet", "--batch-rows", "5", "/sales.abf"].to_vec(), "/out"),
+        (["export-table", "--table", "Readings", "--out", "/new/deep/readings.arrow", "/sales.abf"].to_vec(), "/new"),
+        (["export-tables", "--out-dir", "/out", "/sales.abf"].to_vec(), "/out"),
+        (["export-tables", "--out-dir", "/new/deep", "--format", "ipc", "/sales.abf"].to_vec(), "/new"),
+    ] {
+        let learned = learn_case(case.0, inputs, case.1, "")?
+        provide { std.sim.SimDisk(), std.sys.SimFs, CommandTarget(learned.clone()) } {
+            check_sweep(learned.outputs.len())?
+        }
+    }
+}
+
+test "an exported catalog survives a power loss at every step" {
+    let inputs = [input_file("/sales.bim", SALES_MODEL)]
+    let learned = learn_case(["export-catalog", "--out-dir", "/new/catalog", "/sales.bim"], inputs, "/new", "")?
+    assert learned.outputs.len() == bloodpbi.export.CATALOG_TABLE_NAMES.len()
+    provide { std.sim.SimDisk(), std.sys.SimFs, CommandTarget(learned.clone()) } {
+        check_sweep(learned.outputs.len())?
+    }
+}
+
+test "a definition folder appears only when it is whole" {
+    let model = [input_file("/sales.bim", SALES_MODEL)]
+    for case in [
+        (["convert-tmdl", "--out-dir", "/new/A.SemanticModel", "/sales.bim"].to_vec(), model.to_vec(), "/new/A.SemanticModel"),
+        (["rewrite-report", "--map", "/work/map.json", "--out-dir", "/new/B.Report", "/work/A.Report"].to_vec(), project_files(), "/new/B.Report"),
+    ] {
+        let learned = learn_case(case.0, case.1, "/new", "${case.2}/definition")?
+        provide { std.sim.SimDisk(), std.sys.SimFs, CommandTarget(learned.clone()) } {
+            check_sweep(learned.outputs.len())?
+        }
+    }
+}
+
+test "a report rewritten in place holds whole files and a second run finishes it" {
+    let arguments = ["rewrite-report", "--map", "/work/map.json", "--in-place", "/work/A.Report"]
+    let learned = learn_case(arguments, project_files(), "/work/A.Report", "")?
+    provide { std.sim.SimDisk(), std.sys.SimFs, CommandTarget(learned.clone()) } {
+        check_sweep(3)?
+    }
+}
+
+/// Writes without a flush, which a sweep has to catch.
+priv layer UnflushedTarget(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        put_files([input_file("/out/a.txt", "older")])?
+    }
+    fn run() fails { std.sys.IoError } {
+        std.sys.Fs.write_atomic("/out/a.txt", "newer")?
+        std.sys.Fs.write(DONE_MARK, b"yes")?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let text = std.sys.Fs.read("/out/a.txt")?
+        text == b"newer" || text == b"older" && !std.sys.Fs.exists(DONE_MARK)?
+    }
+}
+
+test "a sweep catches a command that reports an unflushed file" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, UnflushedTarget() } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && !sweep.passed()
+        assert sweep.first_bad() == (0, true)
+    }
+}
+
+/// Whether nothing but inputs and outputs stands below a folder.
+priv fn holds_no_leftovers(case: CommandCase, folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in list_files(folder)? {
+        let is_known = case.outputs.any({ output => output.path == path }) || case.inputs.any({ input => input.path == path })
+        if !is_known { return false }
+    }
+    true
+}
+
+test "a write error leaves whole files and nothing staged" {
+    let cases = [
+        learn_case(["convert-bim", "--out", "/out/old.bim", "/sales.bim"], [input_file("/sales.bim", SALES_MODEL), input_file("/out/old.bim", "older")], "/out", "")?,
+        learn_case(["convert-tmdl", "--out-dir", "/out", "/sales.bim"], [input_file("/sales.bim", SALES_MODEL)], "/out", "/out/definition")?,
+        learn_case(["rewrite-report", "--map", "/work/map.json", "--out-dir", "/out", "/work/A.Report"], project_files(), "/out", "/out/definition")?,
+    ]
+    for case in cases {
+        let refused: u64 = 0
+        for fault in 1..40 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                put_files(case.inputs)?
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: fault, space: 0 })
+                let outcome = try run_or_fail(case.arguments)
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if outcome.is_err() { refused += 1 }
+                assert holds_valid_outputs(case)?
+                assert holds_no_leftovers(case, "/out")?
+            }
+        }
+        assert refused > 0 && refused < 39
+    }
+}
+
+/// Refuses to flush one folder, which tells whether a command flushes it.
+priv layer UnflushableFolder(folder: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if dir.view_of() == std.bytes.of_str(folder) { fail std.sys.io(.Invalid, folder) }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "a new folder is flushed in the folder above it" {
+    for case in [("/", true), ("/new", true), ("/new/deep", false), ("/old", false)] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/old")?
+            provide { UnflushableFolder(case.0) } {
+                assert (try make_folder("/new/deep")).is_err() == case.1
+                assert (try make_folder("/old")).is_ok()
+            }
+        }
+    }
+}

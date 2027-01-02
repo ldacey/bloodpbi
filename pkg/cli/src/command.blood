@@ -159,16 +159,13 @@ priv fn run_command(
             if out == "-" {
                 let _ = write_stdout_chunk(bytes)?
             } else {
-                std.sys.Fs.make_dir_all(host_parent_or(std.path.host_flavor(), out, "."))?
-                std.sys.Fs.write_atomic(out, bytes)?
+                write_output(out, bytes)?
                 print_line(out)?
             }
         }
         .ConvertTmdl { out_dir, path } => {
             let .Some(model) = load_artifact(path)?.semantic_model else { fail .NoModel { path: path.clone() } }
-            let definition = std.path.join_in(std.path.host_flavor(), out_dir, "definition")
-            if std.sys.Fs.exists(definition)? { fail .OutputExists { path: definition } }
-            write_files(out_dir, bloodpbi.tmdl.emit(model))?
+            write_definition(out_dir, bloodpbi.tmdl.emit(model))?
         }
         .ConvertBim { out, path } => {
             let .Some(model) = load_artifact(path)?.semantic_model else { fail .NoModel { path: path.clone() } }
@@ -176,9 +173,7 @@ priv fn run_command(
             if out == "-" {
                 print_text(text)?
             } else {
-                let flavor = std.path.host_flavor()
-                std.sys.Fs.make_dir_all(host_parent_or(flavor, out, "."))?
-                std.sys.Fs.write_atomic(out, std.bytes.of_str(text))?
+                write_output(out, text)?
                 print_line(out)?
             }
         }
@@ -197,9 +192,7 @@ priv fn run_command(
                 cause => fail .RewriteReport { path: report_folder.clone(), cause }
             }
             if out_dir is .Some(target_dir) {
-                let definition = std.path.join_in(std.path.host_flavor(), target_dir, "definition")
-                if std.sys.Fs.exists(definition)? { fail .OutputExists { path: definition } }
-                write_files(target_dir, rewritten)?
+                write_definition(target_dir, rewritten)?
             } else {
                 write_changed_files(report_folder, original, rewritten)?
             }
@@ -228,40 +221,6 @@ priv fn export_catalog(
         files.push(bloodpbi.model.VirtualFile { path: "$table.${format_extension(format)}", bytes })
     }
     files
-}
-
-/// Writes files below a folder, which is made when it is missing, and prints the path of each one.
-priv fn write_files(
-    out_dir: str,
-    files: [bloodpbi.model.VirtualFile],
-) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let flavor = std.path.host_flavor()
-    let written = ""
-    for file in files {
-        let path = join_host_relative(flavor, out_dir, file.path)
-        std.sys.Fs.make_dir_all(host_parent_or(flavor, path, "."))?
-        std.sys.Fs.write_atomic(path, file.bytes)?
-        written.push("$path\n")
-    }
-    print_text(written)?
-}
-
-/// Writes only files whose bytes changed in place and prints each modified path.
-priv fn write_changed_files(
-    out_dir: str,
-    original: [bloodpbi.model.VirtualFile],
-    rewritten: [bloodpbi.model.VirtualFile],
-) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let flavor = std.path.host_flavor()
-    let written = ""
-    for index in 0..rewritten.len() {
-        if index < original.len() && rewritten[index].bytes == original[index].bytes { continue }
-        let path = join_host_relative(flavor, out_dir, rewritten[index].path)
-        std.sys.Fs.make_dir_all(host_parent_or(flavor, path, "."))?
-        std.sys.Fs.write_atomic(path, rewritten[index].bytes)?
-        written.push("$path\n")
-    }
-    if !written.is_empty() { print_text(written)? }
 }
 
 priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
