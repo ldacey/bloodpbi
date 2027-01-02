@@ -373,6 +373,32 @@ test "reads PBIR visuals with every reference origin" {
     }
 }
 
+test "reads the PBIR roles that show items with no data" {
+    let projection = "{\"queryRef\":\"Sales.Region\"}"
+    let flagged = "{\"queryRef\":\"Sales.Year\",\"showAll\":true}"
+    let state = "{\"Rows\":{\"showAll\":true,\"projections\":[$flagged,$projection]},"
+    state.push("\"Columns\":{\"projections\":[$projection,$flagged,$flagged]},")
+    state.push("\"Values\":{\"showAll\":false,\"projections\":[$projection]},")
+    state.push("\"Tooltips\":{\"showAll\":\"true\",\"projections\":[{\"showAll\":1}]},\"Empty\":null}")
+    let visual = "{\"name\":\"v1\",\"visual\":{\"visualType\":\"pivotTable\",\"query\":{\"queryState\":$state}}}"
+    let report = parse_pbir([
+        json_file("definition/report.json", "{}"),
+        json_file("definition/pages/p1/page.json", "{\"name\":\"p1\"}"),
+        json_file("definition/pages/p1/visuals/v1/visual.json", visual),
+    ])?
+    assert report.pages[0].visuals[0].show_all_roles == ["Rows", "Columns"]
+}
+
+test "reads the layout roles that show items with no data" {
+    let config = "{\"singleVisual\":{\"visualType\":\"pivotTable\",\"showAllRoles\":[\"Rows\",7,\"Rows\"],\"projectionShowAll\":{\"Columns\":true,\"Values\":false,\"Rows\":true}}}"
+    let transforms = "{\"projectionShowAll\":{\"Category\":true,\"Columns\":true,\"Y\":\"true\"}}"
+    let layout = single_visual(config, ",\"dataTransforms\":${quoted(transforms)}")
+    assert parse_layout(layout)?.pages[0].visuals[0].show_all_roles == ["Rows", "Columns", "Category"]
+
+    let odd = "{\"singleVisual\":{\"showAllRoles\":\"Rows\",\"projectionShowAll\":[true]}}"
+    assert parse_layout(single_visual(odd, ""))?.pages[0].visuals[0].show_all_roles == []
+}
+
 test "file order does not change a PBIR report" {
     let files = pbir_files()
     let expected = parse(files)?

@@ -510,6 +510,87 @@ def test_diff_detects_visual_z_assets_calculations_and_extension_measures(
     ]
 
 
+def test_inspect_lists_pbir_roles_that_show_items_with_no_data(
+    library: BloodPbiLibrary,
+    command_line_path: Path,
+    tmp_path: Path,
+) -> None:
+    """CLI and C ABI inspect list the roles of a PBIR pivotTable that show items with no data.
+
+    Args:
+        library: Open C11 shared library.
+        command_line_path: Compiled CLI binary path.
+        tmp_path: Pytest temporary directory.
+    """
+
+    def build_projection(property_name: str) -> dict[str, Any]:
+        """Builds one column projection.
+
+        Args:
+            property_name: Column name in the Sales table.
+        """
+        return {
+            "field": {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": property_name}},
+            "queryRef": f"Sales.{property_name}",
+        }
+
+    visual = {
+        "name": "v1",
+        "position": {"x": 10, "y": 20, "width": 200, "height": 100, "z": 0},
+        "visual": {
+            "visualType": "pivotTable",
+            "query": {
+                "queryState": {
+                    "Rows": {"showAll": True, "projections": [build_projection("Region")]},
+                    "Columns": {"projections": [build_projection("Year") | {"showAll": True}]},
+                    "Values": {"showAll": False, "projections": [build_projection("Amount")]},
+                }
+            },
+        },
+    }
+    page_directory = tmp_path / "definition" / "pages" / "p1"
+    visual_directory = page_directory / "visuals" / "v1"
+    visual_directory.mkdir(parents=True)
+    (tmp_path / "definition" / "report.json").write_text("{}", encoding="utf-8")
+    (page_directory / "page.json").write_text(json.dumps({"name": "p1"}), encoding="utf-8")
+    (visual_directory / "visual.json").write_text(json.dumps(visual), encoding="utf-8")
+
+    inspected = read_program_json(command_line_path, "inspect", tmp_path)
+    assert inspected["report"] == inspect_artifact(library, tmp_path)["report"]
+    inspected_visual = inspected["report"]["pages"][0]["visuals"][0]
+    assert inspected_visual["visual_type"] == "pivotTable"
+    assert inspected_visual["show_all_roles"] == ["Rows", "Columns"]
+
+
+def test_inspect_matches_legacy_show_all_roles_of_a_desktop_report(command_line_path: Path) -> None:
+    """Inspect lists the same show-all roles as the layout part that Power BI Desktop wrote.
+
+    Args:
+        command_line_path: Compiled CLI binary path.
+    """
+    sample_path = SAMPLES_DIRECTORY / "Sales_and_Returns_201912.pbix"
+    with zipfile.ZipFile(sample_path) as archive:
+        layout = json.loads(archive.read("Report/Layout").decode("utf-16-le"))
+
+    expected = {}
+    for section in layout["sections"]:
+        for container in section["visualContainers"]:
+            config = json.loads(container["config"])
+            roles = config.get("singleVisual", {}).get("showAllRoles", [])
+            if roles:
+                expected[(section["name"], config["name"])] = roles
+    assert sorted(expected.values()) == [["Category"], ["Category"], ["Rows"]]
+
+    inspected = read_program_json(command_line_path, "inspect", sample_path)
+    actual = {
+        (page["id"], visual["id"]): visual["show_all_roles"]
+        for page in inspected["report"]["pages"]
+        for visual in page["visuals"]
+        if visual["show_all_roles"]
+    }
+    assert actual == expected
+
+
 def test_pages_catalog_captures_blank_pages_and_non_additive_page_bytes(
     library: BloodPbiLibrary,
     command_line_path: Path,

@@ -588,6 +588,7 @@ priv fn changed_visual_properties(before: bloodpbi.model.Visual, after: bloodpbi
         ("is_hidden", before.is_hidden == after.is_hidden),
         ("is_unhidden_by_bookmark", before.is_unhidden_by_bookmark == after.is_unhidden_by_bookmark),
         ("field_refs", before.field_refs == after.field_refs),
+        ("show_all_roles", before.show_all_roles == after.show_all_roles),
         ("calculations", same_calculations),
     ])
 }

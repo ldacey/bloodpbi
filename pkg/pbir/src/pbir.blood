@@ -325,6 +325,7 @@ priv fn read_visual(
     }
     add_filter_config(mut list, root, path, .VisualFilter)?
     visual.field_refs = finish_refs(list, path)?
+    visual.show_all_roles = list.show_all_roles
     visual.calculations = list.calculations
     visual
 }
@@ -342,14 +343,16 @@ priv fn add_visual_fields(node: std.json.DocNode, mut list: RefList) {
     add_node(mut list, property(node, "visualContainerObjects"), mut names, .Formatting, "")
 }
 
-/// Adds the projections and field parameters of every visual role.
+/// Adds the projections, field parameters and show-all setting of every visual role.
 priv fn add_query_state(state: std.json.DocNode, mut names: QueryNames, mut list: RefList) {
     let roles = state.fields()
     while roles.next(state) is .Some(role) {
         let role_name = role.key_str()
+        if is_flag_set(role.value, "showAll") { add_show_all_role(mut list, role_name) }
         if property(role.value, "projections") is .Some(projections) {
             let entries = projections.elems()
             while entries.next(projections) is .Some(entry) {
+                if is_flag_set(entry, "showAll") { add_show_all_role(mut list, role_name) }
                 add_state_projection(entry, role_name, mut names, mut list)
             }
         }

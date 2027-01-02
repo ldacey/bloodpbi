@@ -22,12 +22,14 @@ priv struct QueryNames {
     used_bytes: u64 = 0
 }
 
-/// Field references and visual calculations in the order found, without repeats.
+/// Field references, visual calculations and show-all roles in the order found, without repeats.
 priv struct RefList {
     refs: Vec<bloodpbi.model.FieldRef>
     seen: std.BTreeSet<str>
     calculations: Vec<bloodpbi.model.VisualCalculation> = []
     seen_calculations: std.BTreeSet<str>
+    show_all_roles: Vec<str> = []
+    seen_show_all_roles: std.BTreeSet<str>
     used_bytes: u64 = 0
 }
 
@@ -52,7 +54,17 @@ priv fn new_query_names() -> QueryNames {
 }
 
 priv fn new_ref_list() -> RefList {
-    RefList { refs: [], seen: std.BTreeSet.new(), seen_calculations: std.BTreeSet.new() }
+    RefList {
+        refs: []
+        seen: std.BTreeSet.new()
+        seen_calculations: std.BTreeSet.new()
+        seen_show_all_roles: std.BTreeSet.new()
+    }
+}
+
+/// Records a visual role that shows items with no data.
+priv fn add_show_all_role(mut list: RefList, role: str) {
+    if !role.is_empty() && list.seen_show_all_roles.insert(role.clone()) { list.show_all_roles.push(role.clone()) }
 }
 
 /// The references of a finished list, or a failure when the input held too many.

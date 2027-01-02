@@ -590,6 +590,21 @@ test "visuals catalog exports z coordinate and measures catalog merges extension
     assert thin_measures.row_count == 2
 }
 
+test "inspect lists the roles of each visual that show items with no data" {
+    let artifact = full_artifact()
+    let report = full_report()
+    report.pages[0].visuals[0].show_all_roles = ["Rows", "Columns"]
+    artifact.report = .Some(report)
+
+    let root = std.json.Cursor.new(to_inspect_json(artifact))
+    let visuals = root.field("report")?.field("pages")?.index(0)?.field("visuals")?
+    let roles = visuals.index(0)?.field("show_all_roles")?
+    assert roles.index(0)?.as_str()? == "Rows"
+    assert roles.index(1)?.as_str()? == "Columns"
+    assert (try roles.index(2)).is_err()
+    assert (try visuals.index(1)?.field("show_all_roles")?.index(0)).is_err()
+}
+
 test "pages catalog emits all 15 columns including blank pages and non-additive page bytes" {
     let shared_ref = bloodpbi.model.FieldRef {
         kind: .Column

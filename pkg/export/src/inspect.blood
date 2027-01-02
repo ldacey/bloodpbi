@@ -322,6 +322,7 @@ priv fn put_report_fields(
             put_flag(mut json, "is_effectively_hidden", visual_attr.is_effectively_hidden)
             put_flag(mut json, "is_unhidden_by_bookmark", visual.is_unhidden_by_bookmark)
             put_field_refs(mut json, visual.field_refs)
+            put_texts(mut json, "show_all_roles", visual.show_all_roles)
             put_objects(mut json, "calculations", visual.calculations) { mut json, calculation =>
                 put_text(mut json, "name", calculation.name)
                 put_text(mut json, "expression", calculation.expression)

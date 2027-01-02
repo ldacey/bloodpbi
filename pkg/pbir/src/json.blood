@@ -51,6 +51,12 @@ priv fn loose_text(object: std.json.DocNode, key: str) -> str {
     node.as_str() ?? ""
 }
 
+/// Whether a property holds true.
+priv fn is_flag_set(object: std.json.DocNode, key: str) -> bool {
+    let .Some(node) = property(object, key) else { return false }
+    node.as_bool() == .Some(true)
+}
+
 /// The text of a string or line-array property, or an empty string for any other value.
 priv fn loose_text_lines(object: std.json.DocNode, key: str) -> str {
     let .Some(node) = property(object, key) else { return "" }

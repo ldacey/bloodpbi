@@ -286,6 +286,7 @@ test "diff detects visual layout metadata, visual calculations, and report exten
     after_report.pages[0].visuals[0].image_path = "Report/StaticResources/RegisteredResources/logo-v2.png"
     after_report.pages[0].visuals[0].text_preview = "Updated Revenue Summary"
     after_report.pages[0].visuals[0].is_unhidden_by_bookmark = true
+    after_report.pages[0].visuals[0].show_all_roles = ["Rows"]
     after_report.pages[0].visuals[0].calculations = [
         bloodpbi.model.VisualCalculation { name: "RunningTotal", expression: "RUNNINGSUM([Amount]) * 2" },
         bloodpbi.model.VisualCalculation { name: "MarginPct", expression: "[Margin] / [Amount]" },
@@ -306,7 +307,7 @@ test "diff detects visual layout metadata, visual calculations, and report exten
     assert change_labels(diff) == [
         "modified measure Sales[ThinMeasure] expression",
         "added measure Sales[AddedThin]",
-        "modified visual v1 image_path,text_preview,z,is_unhidden_by_bookmark,calculations",
+        "modified visual v1 image_path,text_preview,z,is_unhidden_by_bookmark,show_all_roles,calculations",
     ]
     assert diff.changes[0].path == "report/extensions/tables/Sales/measures/ThinMeasure"
     assert diff.changes[1].path == "report/extensions/tables/Sales/measures/AddedThin"

@@ -457,7 +457,7 @@ Objects are listed in fixed `DiffObject.ALL` order (`table`, `column`, `measure`
 | `relationship` | `from_table[from_column] -> to_table[to_column]` | `from_table[from_column] -> to_table[to_column]` | `from_cardinality`, `to_cardinality`, `cross_filter`, `is_active`, `relies_on_referential_integrity` |
 | `role` | `role.name` | `<role_name>` | `name`, `description`, `model_permission`, `table_permissions`, `column_permissions`, `members` |
 | `page` | `page.id` | `<page_id>` | `display_name`, `page_type`, `background_image`, `background_color`, `size`, `is_hidden`, `is_navigation_target`, `field_refs` |
-| `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `image_path`, `text_preview`, `position`, `size`, `z`, `is_hidden`, `is_unhidden_by_bookmark`, `field_refs`, `calculations` |
+| `visual` | `<page.id>\n<visual.id>` | `<visual_id>` | `visual_type`, `title`, `parent_group`, `image_path`, `text_preview`, `position`, `size`, `z`, `is_hidden`, `is_unhidden_by_bookmark`, `field_refs`, `show_all_roles`, `calculations` |
 
 Because measures pair by `measure.name` across tables, moving a measure to a different display table reports one `modified` measure with `changed_properties: ["table"]` rather than a deletion and addition.
 

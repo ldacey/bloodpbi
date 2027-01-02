@@ -156,9 +156,12 @@ priv fn read_container(
             mut nav_builder,
         )
         add_single_visual(single, query.root(), transforms.root(), mut list)
+        add_layout_show_all_roles(single, mut list)
+        add_layout_show_all_roles(transforms.root(), mut list)
     }
     add_filters(mut list, present(filters.root()), join_path(path, "filters"), .VisualFilter)?
     visual.field_refs = finish_refs(list, path)?
+    visual.show_all_roles = list.show_all_roles
     visual.calculations = list.calculations
     visual
 }
@@ -182,6 +185,21 @@ priv fn read_position(
             && layouts.at(0) is .Some(layout)
             && property(layout, "position") is .Some(position) {
             visual.z = f64_or(position, "z", 0.0, join_path(path, "config.layouts[0].position"))?
+        }
+    }
+}
+
+/// Adds the roles that show items with no data, from a showAllRoles list and the flags of a
+/// projectionShowAll object.
+priv fn add_layout_show_all_roles(node: std.json.DocNode, mut list: RefList) {
+    if property(node, "showAllRoles") is .Some(roles) {
+        let entries = roles.elems()
+        while entries.next(roles) is .Some(entry) { add_show_all_role(mut list, entry.as_str() ?? "") }
+    }
+    if property(node, "projectionShowAll") is .Some(roles) {
+        let flags = roles.fields()
+        while flags.next(roles) is .Some(flag) {
+            if flag.value.as_bool() == .Some(true) { add_show_all_role(mut list, flag.key_str()) }
         }
     }
 }

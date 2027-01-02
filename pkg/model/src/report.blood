@@ -27,7 +27,8 @@ pub struct VisualCalculation {
     pub expression: str = ""
 }
 
-/// One visual with its position in page pixels.
+/// One visual with its position in page pixels. show_all_roles names the data roles that show items
+/// with no data.
 @derive(Eq, Show)
 pub struct Visual {
     pub id: str
@@ -44,6 +45,7 @@ pub struct Visual {
     pub is_hidden: bool = false
     pub is_unhidden_by_bookmark: bool = false
     pub field_refs: Vec<FieldRef> = []
+    pub show_all_roles: Vec<str> = []
     pub calculations: Vec<VisualCalculation> = []
 }
 
