@@ -117,6 +117,7 @@ pytest: cabi cli wasm vpax-oracle
         tests/test_benchmark_pbixray.py
         tests/test_benchmark_large_corpus.py
         tests/test_probe_estate.py
+        tests/test_build_wheel.py
     )
     if command -v uv >/dev/null 2>&1; then
         uv run --with pytest --with duckdb --with fsspec --with pyarrow --with polars --with xpress9 --with pbixray pytest -v "${suites[@]}"

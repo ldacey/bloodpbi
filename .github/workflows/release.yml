@@ -311,3 +311,60 @@ jobs:
           else
             gh release create "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --title "bloodpbi ${RELEASE_TAG}" --generate-notes bloodpbi-*.tar.gz bloodpbi-*.zip SHA256SUMS.txt
           fi
+
+  publish-pypi:
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bloodpbi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build and verify binary-only wheels
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p wheelhouse
+          for target in linux-x86_64 linux-arm64 macos-arm64 windows-x86_64; do
+            ext="tar.gz"
+            if [ "${target}" = "windows-x86_64" ]; then
+              ext="zip"
+            fi
+            python3 tools/build_wheel.py \
+              --version "${version}" \
+              --target "${target}" \
+              --archive "release-assets/bloodpbi-${target}.${ext}" \
+              --out-dir wheelhouse
+          done
+          uv venv --python python3 /tmp/wheel-smoke
+          uv pip install --python /tmp/wheel-smoke/bin/python --no-deps --offline wheelhouse/bloodpbi-*-manylinux_2_34_x86_64.whl
+          reported="$(/tmp/wheel-smoke/bin/bloodpbi --version)"
+          if [ "${reported}" != "bloodpbi ${version}" ]; then
+            echo "error: wheel binary reports '${reported}', expected 'bloodpbi ${version}'" >&2
+            exit 1
+          fi
+
+      - name: Publish wheels to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheelhouse
+          skip-existing: true
