@@ -7,4 +7,5 @@ Package {
         Dep { name: "bloodpbi.model" }
         Dep { name: "xml", source: .Blood }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

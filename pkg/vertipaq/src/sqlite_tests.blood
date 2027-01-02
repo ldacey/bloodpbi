@@ -206,20 +206,36 @@ test "a looping overflow page in a real file is refused" {
     assert error.kind is .RepeatedPage
 }
 
+/// Changes a few bytes of a database file, most of them in the headers of its pages, or cuts it.
+priv fn damage_database(source: [u8], mut t: std.Tape) -> Vec<u8> {
+    let bytes = source.to_vec()
+    for _ in 0..1 + t.pick(4) {
+        let at = if t.bool() { t.pick(bytes.len() / 512) * 512 + t.pick(24) } else { t.pick(bytes.len()) }
+        bytes[at] = t.pick(256).to_u8()
+    }
+    if t.pick(3) == 0 { bytes.truncate(t.pick(bytes.len())) }
+    bytes
+}
+
 test "damaged files fail or read without a trap" (seed: u64) {
     let source = basic_database()?
-    let state = seed * 7919 + 17
-    let refused: u64 = 0
-    for step in 0..60 {
-        let bytes = source.clone()
-        for _ in 0..4 {
-            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
-            bytes[state / 7 % bytes.len()] = (state >> 9).to_u8()
-        }
-        let length = if step % 3 == 0 { state % bytes.len() } else { bytes.len() }
-        if !reads_whole(bytes[..length]) { refused += 1 }
-    }
-    assert refused > 0
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a file that reads")
+    reach.expect(.Sometimes, "a refused file")
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 200 }
+    verify.simulate_with("SQLite files", options, mut reach) { mut t, mut rt =>
+        let bytes = damage_database(source, mut t)
+        let is_read = reads_whole(bytes)
+        rt.sometimes("a file that reads", is_read)
+        rt.sometimes("a refused file", !is_read)
+        if open_failure(bytes) is .Some(error) && is_read { return verify.Check.fail("open", .Custom("two answers"), "$error") }
+        verify.Check.Pass
+    }.assert_ok()
+}
+
+test "arbitrary pages never trap the reader" (seed: u64, mut t: std.Tape) {
+    let bytes = damage_database(unpack(UTF16LE_DATABASE, UTF16LE_DATABASE_BYTES)?, mut t)
+    let _ = reads_whole(bytes)
 }
 
 test "varints hold one to nine bytes" {

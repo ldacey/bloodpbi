@@ -489,14 +489,8 @@ test "truncated or altered dataflow inputs never trap" {
     }
 }
 
-@overflow(wrap)
-priv fn next_random(mut state: u64, limit: u64) -> u64 {
-    state = state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
-    (state >> 32) % limit
-}
-
-test "arbitrary dataflow text parses or fails with a typed error" (seed: u64) {
-    let state = seed.wrapping_mul(104_729).wrapping_add(11)
+/// Draws the text of a small document, or the sample document with a few changed bytes.
+priv fn draw_document(mut t: std.Tape) -> Vec<u8> {
     let pieces = [
         "{", "}", "[", "]", ":", ",", "=", ";", "\"", "\n", " ", "//", "/*", "*/",
         "\"entities\"", "\"pbi:mashup\"", "\"document\"", "\"queriesMetadata\"", "\"queryGroups\"",
@@ -504,15 +498,47 @@ test "arbitrary dataflow text parses or fails with a typed error" (seed: u64) {
         "\"int64\"", "\"string\"", "\"relationships\"", "\"fromAttribute\"", "\"toAttribute\"",
         "section", "Section1", "shared", "Sales", "#\"New Users\"", "true", "false", "null", "1",
     ]
-    let refused: u64 = 0
-    for _ in 0..250 {
+    if t.bool() {
         let text = ""
-        for _ in 0..24 {
-            text.push(pieces[next_random(mut state, pieces.len())])
+        for _ in 0..t.pick(24) {
+            text.push(pieces[t.pick(pieces.len())])
         }
-        if failure_of(text) is .Some(_) { refused += 1 }
+        return std.bytes.of_str(text)
     }
-    assert refused > 0
+
+    let bytes = std.bytes.of_str(MODEL_JSON)
+    for _ in 0..t.pick(4) {
+        bytes[t.pick(bytes.len())] = if t.bool() { b"{}[],:\"0;="[t.pick(10)] } else { t.pick(256).to_u8() }
+    }
+    if t.pick(5) == 0 { bytes.truncate(t.pick(bytes.len())) }
+    bytes
+}
+
+test "drawn documents decode or fail inside the text" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a decoded document")
+    reach.expect(.Sometimes, "a refused document")
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 250 }
+    verify.simulate_with("dataflow documents", options, mut reach) { mut t, mut rt =>
+        let bytes = draw_document(mut t)
+        let outcome = try parse_bytes(bytes)
+        rt.sometimes("a decoded document", outcome.is_ok())
+        rt.sometimes("a refused document", outcome.is_err())
+        if outcome is .Err(error) && error.at > bytes.len() { return verify.Check.fail("parse", .Custom("an offset past the text"), "$error") }
+        verify.Check.Pass
+    }.assert_ok()
+}
+
+/// The offset at which the reader refuses a document, or 0 when it does not.
+priv fn refusal_offset(bytes: [u8]) -> u64 {
+    if (try parse_bytes(bytes)) is .Err(error) { error.at } else { 0 }
+}
+
+test "arbitrary text never traps the dataflow reader" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4 {
+        let bytes = if t.pick(5) == 0 { t.bytes(100) } else { draw_document(mut t) }
+        assert refusal_offset(bytes) <= bytes.len()
+    }
 }
 
 test "an omitted loadEnabled is true when the document lists no entities" {

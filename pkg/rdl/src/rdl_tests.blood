@@ -474,35 +474,45 @@ test "parse_bytes fails closed on malformed, truncated, non-RDL and overly deep 
     assert (try parse_bytes("deep.rdl", deep)).err() is .Some(Error { kind: .DepthExceeded, .. })
 }
 
-@overflow(wrap)
-priv fn next_prng(mut state: u64) -> u64 {
-    state = state * 6364136223846793005 + 1442695040888963407
-    state
+/// Draws a report with a few changed bytes, or a cut one.
+priv fn draw_damaged_report(mut t: std.Tape) -> Vec<u8> {
+    let bytes = std.bytes.of_str(RDL_2016_SAMPLE)
+    for _ in 0..t.pick(6) {
+        bytes[t.pick(bytes.len())] = if t.bool() { b"<>/&;\"= \x00"[t.pick(9)] } else { t.pick(256).to_u8() }
+    }
+    if t.pick(5) == 0 { bytes.truncate(t.pick(bytes.len())) }
+    bytes
 }
 
-test "mutated and truncated RDL byte slices fail closed or decode without trapping" (seed: u64) {
-    let source = std.bytes.of_str(RDL_2016_SAMPLE)
-    let state = seed + 1
-    let cut = next_prng(mut state) % source.len()
-    let truncated = source[..cut].to_vec()
-    assert (try parse_bytes("cut.rdl", truncated)).is_err()
+test "a damaged report decodes or fails inside the text" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a decoded report")
+    reach.expect(.Sometimes, "a refused report")
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 150 }
+    verify.simulate_with("RDL reports", options, mut reach) { mut t, mut rt =>
+        let bytes = draw_damaged_report(mut t)
+        let outcome = try parse_bytes("report.rdl", bytes)
+        rt.sometimes("a decoded report", outcome.is_ok())
+        rt.sometimes("a refused report", outcome.is_err())
+        if outcome is .Err(error) {
+            if error.at > bytes.len() { return verify.Check.fail("parse", .Custom("an offset past the text"), "$error") }
+            if error.kind is .NotRdl && is_rdl_bytes(bytes) { return verify.Check.fail("detect", .Custom("a detected file is no report"), "$error") }
+        }
+        if outcome != (try parse_bytes("report.rdl", bytes)) { return verify.Check.fail("parse", .Custom("two answers"), "$bytes") }
+        verify.Check.Pass
+    }.assert_ok()
+}
 
-    let mutated = source.clone()
-    for _ in 0..8 {
-        let value = next_prng(mut state)
-        let at = value % mutated.len()
-        mutated[at] ^= (1 + (value >> 16) % 255).to_u8()
+test "a cut report fails at every length" {
+    let source = std.bytes.of_str(RDL_2016_SAMPLE.trim())
+    for length in 0..source.len() {
+        assert (try parse_bytes("cut.rdl", source[..length])).is_err()
     }
-    let outcome = try parse_bytes("mutated.rdl", mutated)
-    let _ = is_rdl_bytes(mutated)
-    assert outcome.is_ok() || outcome.is_err()
+}
 
-    let random_len = next_prng(mut state) % 128
-    let random_bytes: Vec<u8> = Vec.with_capacity(random_len)
-    for _ in 0..random_len {
-        random_bytes.push((next_prng(mut state) >> 24).to_u8())
-    }
-    let random_outcome = try parse_bytes("random.rdl", random_bytes)
-    let _ = is_rdl_bytes(random_bytes)
-    assert random_outcome.is_ok() || random_outcome.is_err()
+test "arbitrary bytes never trap the RDL decoder" (seed: u64, mut t: std.Tape) {
+    let bytes = if t.bool() { t.bytes(128) } else { draw_damaged_report(mut t) }
+    let failure = (try parse_bytes("any.rdl", bytes)).err()
+    let is_no_report = if failure is .Some(error) { error.kind is .NotRdl } else { false }
+    assert !(is_no_report && is_rdl_bytes(bytes))
 }

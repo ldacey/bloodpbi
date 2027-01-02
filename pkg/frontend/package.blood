@@ -16,5 +16,5 @@ Package {
         Dep { name: "bloodpbi.vertipaq" }
         Dep { name: "zip", source: .Blood }
     ]
-    test_deps: [Dep { name: "bloodpbi.testfixtures" }]
+    test_deps: [Dep { name: "bloodpbi.testfixtures" }, Dep { name: "verify", source: .Blood }]
 }

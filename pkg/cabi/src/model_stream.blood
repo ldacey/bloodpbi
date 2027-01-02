@@ -49,6 +49,17 @@ pub fn model_open_table(
     format: [u8],
     batch_rows: u64,
 ) -> i64 {
+    open_model_table(handle, input, table_name, columns_json, format, batch_rows)
+}
+
+priv fn open_model_table(
+    handle: u64,
+    input: [u8],
+    table_name: [u8],
+    columns_json: [u8],
+    format: [u8],
+    batch_rows: u64,
+) -> i64 {
     let table = read_argument(table_name) catch { failure => return failure_code(failure) }
     let columns = read_column_names(columns_json) catch { failure => return failure_code(failure) }
     let format_name = read_argument(format) catch { failure => return failure_code(failure) }

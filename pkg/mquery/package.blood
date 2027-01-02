@@ -3,4 +3,5 @@ Package {
     name: "bloodpbi.mquery"
     caps: []
     test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

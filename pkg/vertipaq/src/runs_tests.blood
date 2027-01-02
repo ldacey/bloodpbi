@@ -43,6 +43,102 @@ test "every bit width decodes the same in chunks of any size" {
     }
 }
 
+/// Draws groups of equal data IDs that stay within a bit width, with or without NULLs.
+priv fn draw_segment(mut t: std.Tape) -> (BuiltSegment, Vec<u64>) {
+    let width = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21][t.pick(13)]
+    let mask: u64 = (1 << width) - 1
+    let has_nulls = t.pick(3) == 0
+    let lowest = if has_nulls { NULL_DATA_ID + 1 } else { NULL_DATA_ID + 1 + t.pick(1000) }
+    let ids: Vec<u64> = []
+    for _ in 0..1 + t.pick(30) {
+        let id = if has_nulls && t.pick(3) == 0 { NULL_DATA_ID } else { lowest + t.pick(if has_nulls { mask } else { mask + 1 }) }
+        for _ in 0..1 + t.pick(6) {
+            ids.push(id)
+        }
+    }
+    (build_segment(ids, width), ids)
+}
+
+/// Walks a drawn segment with reads and skips of drawn sizes.
+priv fn check_drawn_walk(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
+    let (built, ids) = draw_segment(mut t)
+    let cursor = RunCursor {}
+    while cursor.row < ids.len() {
+        let start = cursor.row
+        let count = t.pick(ids.len() - start + 1)
+        let is_skip = t.pick(4) == 0
+        let part: Vec<u32> = []
+        let failure = if is_skip {
+            (try skip_rows(built.bytes, built.segment, mut cursor, count)).err()
+        } else {
+            (try append_data_ids(built.bytes, built.segment, mut cursor, count, mut part)).err()
+        }
+        if failure is .Some(error) { return verify.Check.fail("walk", .Custom("a refused segment"), "$error at row $start") }
+        if cursor.row != start + count { return verify.Check.fail("walk", .Custom("another row"), "row ${cursor.row} after $start+$count") }
+        if !is_skip && [id.to_u64() for id in part] != ids[start..start + count] {
+            return verify.Check.fail("walk", .Custom("other data IDs"), "$part at row $start of $ids")
+        }
+        reach.sometimes("a skip", is_skip && count > 0)
+        reach.sometimes("a stop inside packed rows", cursor.is_packed && cursor.run_left > 0)
+        reach.sometimes("a stop inside a run", !cursor.is_packed && cursor.run_left > 0)
+        if count == 0 && t.pick(4) == 0 { break }
+    }
+    reach.sometimes("a segment with NULLs", built.segment.has_nulls)
+    verify.Check.Pass
+}
+
+test "reads and skips of any size give the rows of the segment" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    for name in ["a skip", "a stop inside packed rows", "a stop inside a run", "a segment with NULLs"] {
+        reach.expect(.Sometimes, name)
+    }
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 300 }
+    verify.simulate_with("segment walks", options, mut reach, { mut t, mut rt => check_drawn_walk(mut t, mut rt) }).assert_ok()
+}
+
+/// Draws a segment whose bytes or description no longer fit its rows.
+priv fn draw_damaged_segment(mut t: std.Tape) -> BuiltSegment {
+    let (built, _) = draw_segment(mut t)
+    for _ in 0..t.pick(4) {
+        built.bytes[t.pick(built.bytes.len())] = t.pick(256).to_u8()
+    }
+    match t.pick(6) {
+        0 => { built.segment.row_count = t.pick(400) }
+        1 => { built.segment.packed_row_count = t.pick(400) }
+        2 => { built.segment.bit_width = [0u64, 1, 8, 21, 32][t.pick(5)] }
+        3 => { built.segment.has_nulls = !built.segment.has_nulls }
+        4 => { built.segment.min_data_id = MAX_DATA_ID - t.pick(50) }
+        _ => {}
+    }
+    built
+}
+
+test "a damaged segment reads the same or fails in chunks of any size" (seed: u64) {
+    verify.compare(
+        verify.TrialOptions { seed: seed + 1, trials: 400, name: "damaged segments" },
+        { mut t => draw_damaged_segment(mut t) },
+        { built => (try read_in_chunks(built, 3)).ok() },
+        { built => (try read_in_chunks(built, 1000)).ok() },
+    )
+}
+
+test "damaged descriptions and files never trap a reader" (seed: u64, mut t: std.Tape) {
+    let segments = [draw_segment(mut t).0, draw_segment(mut t).0]
+    let description = describe_segments(segments)
+    let file = join_segments(segments)
+    for _ in 0..1 + t.pick(4) {
+        description[t.pick(description.len())] = t.pick(256).to_u8()
+        file[t.pick(file.len())] = t.pick(256).to_u8()
+    }
+    if t.bool() { description.truncate(t.pick(description.len() + 1)) }
+    assert (try read_segments(description)).is_err() || (try list_segments(description)).is_ok()
+    let parts = (try split_segments(file.clone(), segments.len())).ok() ?? [file.clone()]
+    assert parts.fold(0, { total, part => total + part.len() }) == file.len()
+    let combined = pack_idfx(file, description)
+    let data = (try split_idfx_data(combined.clone())).ok() ?? []
+    assert combined.view_of().starts_with(data)
+}
+
 test "32-bit data IDs reach the largest one" {
     let ids: Vec<u64> = [3, 0xFFFF_FFFF, 3, 70_000]
     assert [id.to_u64() for id in read_in_chunks(build_segment(ids, 32), 3)?] == ids

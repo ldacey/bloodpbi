@@ -77,6 +77,101 @@ test "a cursor reads entries in any order from both sources" {
     }
 }
 
+/// Draws the files of a backup and one of the forms that store it.
+priv fn draw_backup(mut t: std.Tape) -> (Vec<bloodpbi.model.VirtualFile>, Vec<u8>) {
+    let files: Vec<bloodpbi.model.VirtualFile> = []
+    for index in 0..1 + t.pick(6) {
+        let bytes: Vec<u8> = [((index * 7 + position) % 251).to_u8() for position in 0..t.pick(6000)]
+        files.push(bloodpbi.model.VirtualFile { path: "T ($index).tbl/$index.idf", bytes })
+    }
+    let image = bloodpbi.testfixtures.build_uncompressed_abf(files)
+    let chunk_bytes = 500 + t.pick(4000)
+    let stored = match t.pick(3) {
+        0 => image,
+        1 => bloodpbi.testfixtures.build_literal_stream(image, chunk_bytes, .SingleThreaded),
+        _ => bloodpbi.testfixtures.build_literal_stream(image, chunk_bytes, .MultiThreaded),
+    }
+    (files, stored)
+}
+
+/// Reads drawn entries and ends of entries with one cursor.
+priv fn check_drawn_entries(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
+    let (files, bytes) = draw_backup(mut t)
+    let limits = Limits { max_image_bytes: CAP, tail_bytes: [0u64, 700, 9_000, CAP][t.pick(4)] }
+    let catalog = Catalog.open(bytes, limits) catch {
+        Error { kind, at } => return verify.Check.fail("open", .Custom("a refused backup"), "$kind at $at"),
+        bloodpbi.xpress9.Error { kind, at } => return verify.Check.fail("open", .Custom("a refused stream"), "$kind at $at"),
+    }
+    let cursor = catalog.cursor()
+    for _ in 0..1 + t.pick(10) {
+        let index = t.pick(files.len())
+        let want = files[index].bytes
+        reach.sometimes("an entry in memory", catalog.is_entry_cached(index))
+        reach.sometimes("an entry of the stream", !catalog.is_entry_cached(index))
+
+        let most = if t.bool() { std.u64.MAX } else { t.pick(want.len() + 2) }
+        let got = if most == std.u64.MAX {
+            (try { cursor.read_entry(catalog, index, bytes)? }).ok()
+        } else {
+            (try { cursor.read_entry_tail_at(catalog, index, most, { at, count => bytes[at..at + count].to_vec() })? }).ok()
+        }
+        let start = want.len() - std.num.min(want.len(), most)
+        if got != .Some(want[start..].to_vec()) { return verify.Check.fail("read", .Custom("other bytes"), "entry $index, the last $most bytes") }
+    }
+    verify.Check.Pass
+}
+
+test "drawn entries read the same from memory and from the stream" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "an entry in memory")
+    reach.expect(.Sometimes, "an entry of the stream")
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 60 }
+    verify.simulate_with("catalog entries", options, mut reach, { mut t, mut rt => check_drawn_entries(mut t, mut rt) }).assert_ok()
+}
+
+/// Draws a backup with a few changed bytes, most of them in its manifests.
+priv fn draw_damaged_backup(mut t: std.Tape) -> Vec<u8> {
+    let (_, bytes) = draw_backup(mut t)
+    for _ in 0..t.pick(4) {
+        let from_end = bytes.len() - 1 - t.pick(std.num.min(bytes.len(), 3000))
+        let at = if t.pick(3) == 0 { t.pick(bytes.len()) } else { from_end }
+        bytes[at] = if t.bool() { '0' + t.pick(10).to_u8() } else { t.pick(256).to_u8() }
+    }
+    if t.pick(5) == 0 { bytes.truncate(t.pick(bytes.len())) }
+    bytes
+}
+
+/// The answer of an opened backup as text. A stream that does not decode has one shared refusal,
+/// because a selected backup reads the header before the blocks behind it.
+priv fn show_outcome(bytes: [u8], is_whole: bool) -> str {
+    let is_stream = bloodpbi.xpress9.detect_stream(bytes).is_some()
+    let is_broken = is_stream && (try bloodpbi.xpress9.decompress_stream(bytes, CAP)).is_err()
+    try {
+        let backup = if is_whole { open(bytes, CAP)? } else { open_selected(bytes, NO_TAIL, { _ => true })? }
+        "${backup.object_name} ${backup.entries}"
+    } catch {
+        Error { kind, at } => if is_broken { "a broken stream" } else { "$kind at $at" },
+        bloodpbi.xpress9.Error { kind, at } => if is_broken { "a broken stream" } else { "$kind at $at" },
+    }
+}
+
+test "a damaged backup opens selected as it opens whole" (seed: u64) {
+    verify.compare(
+        verify.TrialOptions { seed: seed + 1, trials: 150, name: "damaged backups" },
+        { mut t => draw_damaged_backup(mut t) },
+        { bytes => show_outcome(bytes, false) },
+        { bytes => show_outcome(bytes, true) },
+    )
+}
+
+test "arbitrary bytes never trap the backup reader" (seed: u64, mut t: std.Tape) {
+    let signature = stream_signature()
+    signature.push_bytes(t.bytes(300))
+    assert show_outcome(signature, false) == show_outcome(signature, true)
+    let elements = (try read_elements(t.bytes(60), 0)).ok()
+    assert elements is .None || elements != .Some([])
+}
+
 test "a catalog reads each entry with its own compression" {
     let stored: Vec<u8> = b"\x18\x00\x0A\x00\xFF\xFF\xFF\x7Fa\x07\x00\x21\x07\x00"
     let image = bloodpbi.testfixtures.build_uncompressed_abf([bloodpbi.model.VirtualFile { path: "a.xml", bytes: stored }])

@@ -1,0 +1,77 @@
+/// Tests the TMSL reader and emitter with drawn models and damaged documents.
+namespace bloodpbi.tmsl
+
+/// An object in place of any other text.
+priv fn canonical_json(text: str) -> str {
+    if text.is_empty() { "" } else { "{\"path\":[1]}" }
+}
+
+/// Gives a model the one form that TMSL keeps of embedded JSON: compact objects, and no JSON text in
+/// place of an object.
+priv fn canonical_model(move model: bloodpbi.model.SemanticModel) -> bloodpbi.model.SemanticModel {
+    for table in mut model.tables {
+        for column in mut table.columns {
+            if column.kind is .RowNumber { column.kind = .Data }
+            for property in mut column.extended_properties {
+                if property.kind == "json" { property.value = "{\"version\":1}" }
+            }
+        }
+    }
+    for source in mut model.data_sources {
+        source.address_json = canonical_json(source.address_json)
+        source.credential_json = canonical_json(source.credential_json)
+        source.options_json = canonical_json(source.options_json)
+    }
+    for culture in mut model.cultures {
+        if culture.linguistic_metadata.contains("\"") { culture.linguistic_metadata = "{\"Version\":\"1.0.0\"}" }
+    }
+    model
+}
+
+test "generated models round trip" (seed: u64) {
+    verify.property(seed: seed + 1, trials: 100) { mut t =>
+        let model = canonical_model(bloodpbi.testfixtures.random_model(mut t))
+        let text = emit(model)
+        let .Some(decoded) = (try parse(text)).ok() else { return false }
+        decoded == model && emit(decoded) == text
+    }
+}
+
+/// Draws a document with a few changed bytes, or a cut one.
+priv fn draw_damaged(source: str, mut t: std.Tape) -> Vec<u8> {
+    let bytes = std.bytes.of_str(source)
+    for _ in 0..t.pick(4) {
+        bytes[t.pick(bytes.len())] = if t.bool() { b"{}[],:\"0e-"[t.pick(10)] } else { t.pick(256).to_u8() }
+    }
+    if t.pick(4) == 0 { bytes.truncate(t.pick(bytes.len() + 1)) }
+    bytes
+}
+
+test "a damaged document reads to a model that round trips or fails inside the text" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a read model")
+    reach.expect(.Sometimes, "a refused document")
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 150 }
+    verify.simulate_with("TMSL documents", options, mut reach) { mut t, mut rt =>
+        let bytes = draw_damaged(DATABASE, mut t)
+        match try parse_bytes(bytes) {
+            .Ok(parsed) => {
+                rt.sometimes("a read model", true)
+                let model = canonical_model(move parsed)
+                let text = emit(model)
+                if (try parse(text)).ok() != .Some(move model) { return verify.Check.fail("emit", .Custom("another model"), text) }
+            }
+            .Err(error) => {
+                rt.sometimes("a refused document", true)
+                if error.at > bytes.len() { return verify.Check.fail("parse", .Custom("an offset past the text"), "$error") }
+            }
+        }
+        verify.Check.Pass
+    }.assert_ok()
+}
+
+test "arbitrary bytes never trap the reader" (seed: u64, mut t: std.Tape) {
+    let bytes = if t.bool() { t.bytes(200) } else { draw_damaged(DATABASE, mut t) }
+    let offset = if (try parse_bytes(bytes)) is .Err(error) { error.at } else { 0 }
+    assert offset <= bytes.len()
+}

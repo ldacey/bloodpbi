@@ -1,0 +1,277 @@
+/// Draws semantic models for the round trips of the model formats.
+namespace bloodpbi.testfixtures
+
+priv fn random_text(mut t: std.Tape, alphabet: [str]) -> str {
+    let text = ""
+    for _ in 0..t.pick(7) {
+        text.push(alphabet[t.pick(alphabet.len())])
+    }
+    text
+}
+
+priv const TEXT_PIECES: [str; 17] = [
+    " ", "\t", "\n", "\r", "\"", "'", "```", "=", ":", ".", "//", "///", "a", "B1", "\u{E9}", "ref", "source",
+]
+
+priv const NAME_PIECES: [str; 12] = [" ", "\t", "\r", "\"", "'", "`", "=", ":", ".", "x", "Y_2", "\u{1F600}"]
+
+priv fn random_annotation(mut t: std.Tape) -> bloodpbi.model.Annotation {
+    bloodpbi.model.Annotation {
+        name: random_text(mut t, NAME_PIECES)
+        value: random_text(mut t, TEXT_PIECES)
+    }
+}
+
+priv fn random_table(mut t: std.Tape, index: u64) -> bloodpbi.model.Table {
+    let ext_kind = if t.pick(2) == 0 { "json" } else { "string" }
+    let column = bloodpbi.model.Column {
+        name: random_text(mut t, NAME_PIECES)
+        kind: bloodpbi.model.ColumnKind.ALL[t.pick(4)]
+        data_type: bloodpbi.model.DataType.ALL[t.pick(10)]
+        source_column: random_text(mut t, TEXT_PIECES)
+        expression: random_text(mut t, TEXT_PIECES)
+        description: random_text(mut t, TEXT_PIECES)
+        format_string: random_text(mut t, TEXT_PIECES)
+        display_folder: random_text(mut t, TEXT_PIECES)
+        data_category: random_text(mut t, TEXT_PIECES)
+        summarize_by: random_text(mut t, TEXT_PIECES)
+        sort_by_column: random_text(mut t, NAME_PIECES)
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        is_hidden: t.pick(2) == 0
+        is_key: t.pick(2) == 0
+        is_nullable: t.pick(2) == 0
+        group_by_columns: [random_text(mut t, NAME_PIECES)]
+        extended_properties: [bloodpbi.model.ExtendedProperty {
+            kind: ext_kind
+            name: random_text(mut t, NAME_PIECES)
+            value: random_text(mut t, TEXT_PIECES)
+        }]
+        annotations: [random_annotation(mut t)]
+    }
+    let measure = bloodpbi.model.Measure {
+        name: random_text(mut t, NAME_PIECES)
+        expression: random_text(mut t, TEXT_PIECES)
+        description: random_text(mut t, TEXT_PIECES)
+        format_string: random_text(mut t, TEXT_PIECES)
+        format_string_expression: random_text(mut t, TEXT_PIECES)
+        display_folder: random_text(mut t, TEXT_PIECES)
+        data_type: bloodpbi.model.DataType.ALL[t.pick(10)]
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        is_hidden: t.pick(2) == 0
+        annotations: [random_annotation(mut t)]
+    }
+    let partition_kind = bloodpbi.model.PartitionKind.ALL[t.pick(8)]
+    let is_policy_range = partition_kind is .PolicyRange
+    let partition = bloodpbi.model.Partition {
+        name: random_text(mut t, NAME_PIECES)
+        kind: partition_kind
+        mode: bloodpbi.model.StorageMode.ALL[t.pick(6)]
+        expression: random_text(mut t, TEXT_PIECES)
+        data_source: random_text(mut t, NAME_PIECES)
+        entity_name: random_text(mut t, TEXT_PIECES)
+        schema_name: random_text(mut t, TEXT_PIECES)
+        expression_source: random_text(mut t, NAME_PIECES)
+        policy_start: if is_policy_range { random_text(mut t, TEXT_PIECES) } else { "" }
+        policy_end: if is_policy_range { random_text(mut t, TEXT_PIECES) } else { "" }
+        policy_granularity: if is_policy_range { random_text(mut t, TEXT_PIECES) } else { "" }
+        query_group: random_text(mut t, NAME_PIECES)
+        annotations: [random_annotation(mut t)]
+    }
+    let level = bloodpbi.model.HierarchyLevel {
+        name: random_text(mut t, NAME_PIECES)
+        column: random_text(mut t, NAME_PIECES)
+        ordinal: t.pick(3)
+    }
+    let hierarchy = bloodpbi.model.Hierarchy {
+        name: random_text(mut t, NAME_PIECES)
+        levels: [level]
+        description: random_text(mut t, TEXT_PIECES)
+        display_folder: random_text(mut t, TEXT_PIECES)
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        is_hidden: t.pick(2) == 0
+        annotations: [random_annotation(mut t)]
+    }
+    let item = bloodpbi.model.CalculationItem {
+        name: random_text(mut t, NAME_PIECES)
+        expression: random_text(mut t, TEXT_PIECES)
+        format_string_expression: random_text(mut t, TEXT_PIECES)
+        description: random_text(mut t, TEXT_PIECES)
+        ordinal: t.pick(5).to_i64() - 2
+        annotations: [random_annotation(mut t)]
+    }
+    let has_group = t.pick(2) == 0
+    let calculation_group: Option<bloodpbi.model.CalculationGroup> = if has_group {
+        .Some(bloodpbi.model.CalculationGroup {
+            precedence: t.pick(5).to_i64() - 2
+            description: random_text(mut t, TEXT_PIECES)
+            multiple_or_empty_selection_expression: random_text(mut t, TEXT_PIECES)
+            multiple_or_empty_selection_format_string_expression: random_text(mut t, TEXT_PIECES)
+            multiple_or_empty_selection_description: random_text(mut t, TEXT_PIECES)
+            no_selection_expression: random_text(mut t, TEXT_PIECES)
+            no_selection_format_string_expression: random_text(mut t, TEXT_PIECES)
+            no_selection_description: random_text(mut t, TEXT_PIECES)
+        })
+    } else {
+        .None
+    }
+    let refresh_policy: Option<bloodpbi.model.RefreshPolicy> = if t.pick(2) == 0 {
+        .Some(bloodpbi.model.RefreshPolicy {
+            policy_type: "basic"
+            rolling_window_granularity: random_text(mut t, TEXT_PIECES)
+            rolling_window_periods: t.pick(5).to_i64() - 2
+            incremental_granularity: random_text(mut t, TEXT_PIECES)
+            incremental_periods: t.pick(5).to_i64() - 2
+            incremental_periods_offset: t.pick(5).to_i64() - 2
+            polling_expression: random_text(mut t, TEXT_PIECES)
+            source_expression: random_text(mut t, TEXT_PIECES)
+        })
+    } else {
+        .None
+    }
+    bloodpbi.model.Table {
+        name: "$index${random_text(mut t, NAME_PIECES)}"
+        columns: [column]
+        measures: [measure]
+        partitions: [partition]
+        hierarchies: [hierarchy]
+        calculation_items: if has_group { [item] } else { [] }
+        calculation_group
+        refresh_policy
+        description: random_text(mut t, TEXT_PIECES)
+        data_category: random_text(mut t, TEXT_PIECES)
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        is_hidden: t.pick(2) == 0
+        is_private: t.pick(2) == 0
+        annotations: [random_annotation(mut t)]
+    }
+}
+
+/// Draws a semantic model with every kind of object and with names and texts that need quoting.
+///
+/// Args:
+///     t: The tape to draw from.
+pub fn random_model(mut t: std.Tape) -> bloodpbi.model.SemanticModel {
+    let relationship = bloodpbi.model.Relationship {
+        name: random_text(mut t, NAME_PIECES)
+        from_table: random_text(mut t, NAME_PIECES)
+        from_column: random_text(mut t, NAME_PIECES)
+        to_table: random_text(mut t, NAME_PIECES)
+        to_column: random_text(mut t, NAME_PIECES)
+        from_cardinality: bloodpbi.model.Cardinality.ALL[t.pick(3)]
+        to_cardinality: bloodpbi.model.Cardinality.ALL[t.pick(3)]
+        cross_filter: bloodpbi.model.CrossFilter.ALL[t.pick(3)]
+        is_active: t.pick(2) == 0
+        relies_on_referential_integrity: t.pick(2) == 0
+        annotations: [random_annotation(mut t)]
+    }
+    let permission = bloodpbi.model.TablePermission {
+        table: random_text(mut t, NAME_PIECES)
+        filter_expression: random_text(mut t, TEXT_PIECES)
+        metadata_permission: random_text(mut t, TEXT_PIECES)
+    }
+    let column_permission = bloodpbi.model.ColumnPermission {
+        table: random_text(mut t, NAME_PIECES)
+        column: random_text(mut t, NAME_PIECES)
+        metadata_permission: random_text(mut t, TEXT_PIECES)
+    }
+    let roles = [bloodpbi.model.Role {
+        name: "$index${random_text(mut t, NAME_PIECES)}"
+        description: random_text(mut t, TEXT_PIECES)
+        model_permission: random_text(mut t, TEXT_PIECES)
+        table_permissions: [permission.clone()]
+        column_permissions: [column_permission.clone()]
+        members: [bloodpbi.model.RoleMember {
+            name: "n${random_text(mut t, NAME_PIECES)}"
+            member_id: random_text(mut t, TEXT_PIECES)
+            identity_provider: random_text(mut t, TEXT_PIECES)
+            member_type: random_text(mut t, TEXT_PIECES)
+        }]
+        annotations: [random_annotation(mut t)]
+    } for index in 0..t.pick(4)]
+    let expression = bloodpbi.model.SharedExpression {
+        name: random_text(mut t, NAME_PIECES)
+        expression: random_text(mut t, TEXT_PIECES)
+        description: random_text(mut t, TEXT_PIECES)
+        query_group: random_text(mut t, NAME_PIECES)
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        annotations: [random_annotation(mut t)]
+    }
+    let data_source_kind = if t.pick(2) == 0 { "provider" } else { "structured" }
+    let data_source = bloodpbi.model.DataSource {
+        name: "ds_${random_text(mut t, NAME_PIECES)}"
+        kind: data_source_kind
+        description: random_text(mut t, TEXT_PIECES)
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        connection_string: random_text(mut t, TEXT_PIECES)
+        provider: random_text(mut t, TEXT_PIECES)
+        impersonation_mode: random_text(mut t, TEXT_PIECES)
+        protocol: random_text(mut t, TEXT_PIECES)
+        address_json: random_text(mut t, TEXT_PIECES)
+        credential_json: random_text(mut t, TEXT_PIECES)
+        options_json: random_text(mut t, TEXT_PIECES)
+        context_expression: random_text(mut t, TEXT_PIECES)
+        annotations: [random_annotation(mut t)]
+    }
+    let perspectives = [bloodpbi.model.Perspective {
+        name: "p$index${random_text(mut t, NAME_PIECES)}"
+        description: random_text(mut t, TEXT_PIECES)
+        tables: [bloodpbi.model.PerspectiveTable {
+            table: random_text(mut t, NAME_PIECES)
+            include_all: t.pick(2) == 0
+            columns: [random_text(mut t, NAME_PIECES)]
+            measures: [random_text(mut t, NAME_PIECES)]
+            hierarchies: [random_text(mut t, NAME_PIECES)]
+            annotations: [random_annotation(mut t)]
+        }]
+        annotations: [random_annotation(mut t)]
+    } for index in 0..t.pick(3)]
+    let translation_value = random_text(mut t, TEXT_PIECES)
+    let cultures = [bloodpbi.model.Culture {
+        name: "c$index${random_text(mut t, NAME_PIECES)}"
+        linguistic_metadata: if t.pick(2) == 0 {
+            random_text(mut t, TEXT_PIECES)
+        } else {
+            "{\n  \"Version\": \"1.0.0\",\n  \"Entities\": {}\n}"
+        }
+        translations: if translation_value.is_empty() {
+            []
+        } else {
+            [bloodpbi.model.ObjectTranslation {
+                object_kind: "table"
+                table: random_text(mut t, NAME_PIECES)
+                property: "caption"
+                value: translation_value.clone()
+            }]
+        }
+        annotations: [random_annotation(mut t)]
+    } for index in 0..t.pick(3)]
+    let function = bloodpbi.model.DaxFunction {
+        name: "fn_${random_text(mut t, NAME_PIECES)}"
+        expression: random_text(mut t, TEXT_PIECES)
+        description: random_text(mut t, TEXT_PIECES)
+        lineage_tag: random_text(mut t, TEXT_PIECES)
+        annotations: [random_annotation(mut t)]
+    }
+    bloodpbi.model.SemanticModel {
+        name: random_text(mut t, NAME_PIECES)
+        description: random_text(mut t, TEXT_PIECES)
+        culture: random_text(mut t, TEXT_PIECES)
+        compatibility_level: t.pick(1700)
+        default_data_source_version: random_text(mut t, TEXT_PIECES)
+        default_mode: bloodpbi.model.StorageMode.ALL[t.pick(6)]
+        tables: [random_table(mut t, index) for index in 0..t.pick(4)]
+        relationships: [relationship]
+        roles
+        expressions: [expression]
+        data_sources: [data_source]
+        perspectives
+        cultures
+        functions: [function]
+        query_groups: [bloodpbi.model.QueryGroup {
+            folder: "g$index${random_text(mut t, NAME_PIECES)}"
+            description: random_text(mut t, TEXT_PIECES)
+            annotations: [random_annotation(mut t)]
+        } for index in 0..t.pick(3)]
+        annotations: [random_annotation(mut t)]
+    }
+}

@@ -192,3 +192,64 @@ test "the default limits accept deep nesting without exhausting the stack" {
     assert type_of(nested) == .Value
     assert type_of("(1+$nested)") == .Undecided
 }
+
+priv const TOKENS: [str; 48] = [
+    "1", "null", "\"text\"", "x", "Source", "#table", "(", ")", "{", "}", "[", "]", ",", "=", "=>", "let", "in", "if", "then", "else",
+    "each", "_", "try", "otherwise", "error", "type", "table", "text", "as", "meta", "and", "+", "&", "??", "@", "..", "...", "..",
+    "Table.FromRows", "Table.SelectRows", "List.First", "Text.Upper", "Record.Field", "#\"Other Query\"", "0xFF", ";", "<>", "not",
+]
+
+/// Draws the tokens of an expression. Most of them come from a few whole expressions.
+priv fn draw_tokens(mut t: std.Tape) -> Vec<str> {
+    let samples: [str; 8] = [
+        "Text.Upper ( \"text\" )",
+        "let x = 1 , y = x + 2 in y & null",
+        "let Source = #table ( { \"A\" } , { { 1 } } ) in Source",
+        "if x then #table ( { } , { } ) else null",
+        "let f = ( t as table ) => t in f ( null )",
+        "try Table.SelectRows ( Source , each [ A ] = 1 ) otherwise error \"text\"",
+        "{ 1 .. 2 } { 0 }",
+        "[ A = #table ( { } , { } ) , B = 1 ] [ A ]",
+    ]
+    let tokens = if t.pick(4) == 0 { [] } else { samples[t.pick(samples.len())].split(" ") }
+    for _ in 0..(if t.bool() { 0 } else { t.pick(12) }) {
+        let token = TOKENS[t.pick(TOKENS.len())].clone()
+        if !tokens.is_empty() && t.bool() {
+            tokens[t.pick(tokens.len())] = token
+        } else {
+            tokens.push(token)
+        }
+    }
+    tokens
+}
+
+test "comments and line breaks between tokens do not change a result type" (seed: u64) {
+    verify.compare(
+        verify.TrialOptions { seed: seed + 1, trials: 300, name: "M trivia" },
+        { mut t => draw_tokens(mut t) },
+        { tokens => type_of(std.text.join(tokens, " /* table */\n// let\n")) },
+        { tokens => type_of(std.text.join(tokens, " ")) },
+    )
+}
+
+test "drawn queries reach every result type" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    for kind in [ResultType.Table, ResultType.Value, ResultType.Undecided] {
+        reach.expect(.Sometimes, "$kind")
+    }
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 300 }
+    verify.simulate_with("M queries", options, mut reach) { mut t, mut rt =>
+        let first = std.text.join(draw_tokens(mut t), " ")
+        let second = std.text.join(draw_tokens(mut t), " ")
+        let limits = Limits { query_tokens: 1 + t.pick(40), total_tokens: 1 + t.pick(80), depth: 1 + t.pick(20) }
+        let bounded = last_type([("Source", first.clone()), ("x", second.clone())], limits)
+        let free = last_type([("Source", first.clone()), ("x", second.clone())], Limits {})
+        for kind in [ResultType.Table, ResultType.Value, ResultType.Undecided] {
+            rt.sometimes("$kind", free == kind)
+        }
+        if !(bounded is .Undecided) && bounded != free {
+            return verify.Check.fail("limits", .Custom("another type under a limit"), "$first | $second")
+        }
+        verify.Check.Pass
+    }.assert_ok()
+}

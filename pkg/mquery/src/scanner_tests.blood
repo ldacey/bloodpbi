@@ -86,16 +86,22 @@ test "a field name keeps spaces, keywords and digits" {
     assert next_token(text, mut at)?.kind == .Equal
 }
 
-test "every text scans to its end or fails" (seed: u64) {
-    let alphabet = ["a", ".", "1", "\"", "#", "(", ")", "/", "*", " ", "é", "\u{A0}", "=", ">", "!", "0x", "e+", ","]
-    let state = seed + 1
+/// Draws a text that is rich in the first characters of tokens.
+priv fn draw_text(mut t: std.Tape) -> str {
+    let alphabet = ["a", ".", "1", "\"", "#", "(", ")", "/", "*", " ", "é", "\u{A0}", "=", ">", "!", "0x", "e+", ",", "\n"]
     let text = ""
-    for _index in 0..200 {
-        state = state * 1103515245 % 2147483648 + 12345
-        text.push(alphabet[state / 65536 % alphabet.len()])
+    for _ in 0..t.pick(200) {
+        text.push(alphabet[t.pick(alphabet.len())])
     }
+    text
+}
 
-    let at: u64 = 0
-    let is_scanned = scan_to_end(text, mut at)
-    assert at <= text.len() && (!is_scanned || at == text.len())
+test "every text scans to its end or fails" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let text = if t.pick(4) == 0 { t.utf8(60) } else { draw_text(mut t) }
+        let at: u64 = 0
+        let is_scanned = scan_to_end(text, mut at)
+        assert at <= text.len() && (!is_scanned || at == text.len())
+        if scan_failure(text) is .Some(failure) { assert failure.at <= text.len() }
+    }
 }

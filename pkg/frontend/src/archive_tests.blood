@@ -509,23 +509,25 @@ test "a directory cannot claim more than its limits" {
         == .Some(.Archive { path: "", cause: .AggregateTooLarge { used: 0, size, limit: MAX_DIRECTORY_BYTES } })
 }
 
+/// Whether an altered archive fails, or gives the files of the original in the same way as the zip
+/// package and the decoder that reads through a callback.
+priv fn gives_same_parts(altered: [u8], files: [bloodpbi.model.VirtualFile]) -> bool {
+    if (try open_archive(altered)) is .Ok(archive) {
+        if [file.bytes.clone() for file in archive.files] != [file.bytes.clone() for file in files] { return false }
+        if (try zip.Archive.from_bytes(altered)).is_err() { return false }
+    }
+    decode_at_result("a.pbix", altered) == (try decode("a.pbix", altered))
+}
+
 test "altered archives give the parts of the zip package or fail" (seed: u64) {
-    let state = seed + 3
     let files = [text_file("Version", "1.28"), text_file("Report/Layout", LAYOUT), text_file("DataModelSchema", MODEL_TMSL)]
     for method in [zip.Method.Stored, zip.Method.Deflated] {
         let source = archive_with(files, method)?
         assert open_archive(source)?.files == files
-        for _ in 0..300 {
+        verify.property(seed: seed + 1, trials: 300) { mut t =>
             let altered = source.clone()
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
-            altered[(state >> 33) % altered.len()] ^= (1 + (state >> 20) % 255).to_u8()
-            let opened = try open_archive(altered)
-            let is_listed = (try zip.Archive.from_bytes(altered)).is_ok()
-            if opened is .Ok(archive) {
-                assert [file.bytes.clone() for file in archive.files] == [file.bytes.clone() for file in files]
-                assert is_listed
-            }
-            assert decode_at_result("a.pbix", altered) == (try decode("a.pbix", altered))
+            altered[t.pick(altered.len())] ^= (1 + t.pick(255)).to_u8()
+            gives_same_parts(altered, files)
         }
     }
 }

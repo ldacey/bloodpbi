@@ -8,5 +8,5 @@ Package {
         Dep { name: "bloodpbi.xpress9" }
         Dep { name: "xml", source: .Blood }
     ]
-    test_deps: [Dep { name: "bloodpbi.testfixtures" }]
+    test_deps: [Dep { name: "bloodpbi.testfixtures" }, Dep { name: "verify", source: .Blood }]
 }

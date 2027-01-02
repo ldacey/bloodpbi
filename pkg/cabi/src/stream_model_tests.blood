@@ -1,0 +1,226 @@
+/// Tests that the handles of the streams follow one model in every order of calls.
+namespace bloodpbi.cabi
+
+/// What the last call on a handle answered.
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer {
+    Nothing
+    Opened
+    Wrote
+    /// The size of the chunk that did not fit
+    TooShort
+    Ended
+    Refused
+    Closed
+}
+
+/// Where a handle stands. Table 0 stands for none, and the others count from 1.
+@derive(Copy, Eq, Hash, Show)
+priv struct StreamPlace {
+    is_open: bool = true
+    table: u64 = 0
+    next_chunk: u64 = 0
+    answer: Answer = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+priv enum StreamCall {
+    OpenTable(u64)
+    ReadWhole
+    /// A buffer that lacks one byte
+    ReadShort
+    /// Another input than the one the handle was opened with
+    ReadOther
+    Close
+}
+
+/// The order of chunks a handle has to keep. Only a session can change its table.
+priv struct StreamModel {
+    chunk_counts: Vec<u64>
+    is_session: bool
+}
+
+priv fn StreamModel.start(model: StreamModel) -> StreamPlace {
+    StreamPlace { table: if model.is_session { 0 } else { 1 } }
+}
+
+impl verify.Model<StreamPlace, StreamCall> for StreamModel {
+    fn init(m: StreamModel, mut out: Vec<StreamPlace>) { out.push(m.start()) }
+
+    fn actions(m: StreamModel, _s: StreamPlace, mut out: Vec<StreamCall>) {
+        if m.is_session {
+            for table in 1..=m.chunk_counts.len() {
+                out.push(.OpenTable(table))
+            }
+        }
+        for call in [StreamCall.ReadWhole, .ReadShort, .ReadOther, .Close] {
+            out.push(call)
+        }
+    }
+
+    fn step(m: StreamModel, s: StreamPlace, a: StreamCall) -> Option<StreamPlace> {
+        let place = s
+        if !s.is_open {
+            place.answer = .Refused
+            return .Some(place)
+        }
+        let has_chunk = s.table > 0 && s.next_chunk < m.chunk_counts[s.table - 1]
+        match a {
+            .OpenTable(table) => { place = StreamPlace { table, answer: .Opened } }
+            .ReadOther => { place.answer = .Refused }
+            .Close => {
+                place.is_open = false
+                place.answer = .Closed
+            }
+            .ReadWhole | .ReadShort if s.table == 0 => { place.answer = .Refused }
+            .ReadWhole | .ReadShort if !has_chunk => { place.answer = .Ended }
+            .ReadShort => { place.answer = .TooShort }
+            .ReadWhole => {
+                place.next_chunk += 1
+                place.answer = .Wrote
+            }
+        }
+        .Some(place)
+    }
+
+    fn check(m: StreamModel, s: StreamPlace, mut broken: Vec<verify.FailureId>) {
+        let is_past = s.table > 0 && s.next_chunk > m.chunk_counts[s.table - 1]
+        if is_past { broken.push(verify.FailureId.invariant("read", .Custom("a chunk past the end"))) }
+    }
+}
+
+impl verify.Named<StreamCall> for StreamModel {
+    fn action_name(_m: StreamModel, a: StreamCall) -> str { "$a" }
+}
+
+/// A way to break the handle that the model has to notice.
+@derive(Copy, Eq, Show)
+priv enum StreamFault {
+    Nothing
+    /// A chunk that did not fit is lost.
+    LosesPending
+    /// A closed handle stays open.
+    StaysOpen
+}
+
+priv const STREAM_TABLES: [str; 2] = ["Readings", "Pending"]
+
+/// A handle under test and the chunks that it has to give.
+priv struct StreamSubject {
+    input: Vec<u8>
+    chunks: Vec<Vec<Vec<u8>>>
+    is_session: bool
+    fault: StreamFault
+    handle: u64 = 0
+    place: StreamPlace = StreamPlace {}
+}
+
+priv fn stream_subject(is_session: bool, fault: StreamFault) -> StreamSubject fails { std.Malformed, std.compress.deflate.Error } {
+    let input = load_model()?
+    let chunks = [read_all(open_result("", input, table, "", "ipc", 5).unwrap_or(0), input) for table in STREAM_TABLES]
+    StreamSubject { input, chunks, is_session, fault }
+}
+
+priv fn StreamSubject.close_handle(subject: StreamSubject) -> bool {
+    if subject.is_session { std.hot.try_box_drop<ModelSession>(subject.handle) } else { std.hot.try_box_drop<TableSession>(subject.handle) }
+}
+
+/// Reads with a buffer of this size and gives the code and the written bytes.
+priv fn StreamSubject.read_into(subject: StreamSubject, input: [u8], room: u64) -> (i64, Vec<u8>) {
+    let out: Vec<u8> = Vec.filled(room, 0xEE)
+    let code = if subject.is_session {
+        write_model_next(subject.handle, input, mut out)
+    } else {
+        write_next(subject.handle, input, mut out)
+    }
+    (code, out)
+}
+
+/// The chunk the handle has to give next, or no bytes at the end.
+priv fn StreamSubject.next_bytes(subject: StreamSubject) -> Vec<u8> {
+    if subject.place.table == 0 { return [] }
+    subject.chunks[subject.place.table - 1].get_cloned(subject.place.next_chunk) ?? []
+}
+
+impl verify.Sut<StreamPlace, StreamCall> for StreamSubject {
+    fn reset(mut sut: StreamSubject) {
+        let _ = sut.close_handle()
+        sut.handle = if sut.is_session { open_model_handle("", sut.input).unwrap_or(0) } else { open_readings(sut.input, "ipc", 5) }
+        sut.place = StreamPlace { table: if sut.is_session { 0 } else { 1 } }
+    }
+
+    fn apply(mut sut: StreamSubject, a: StreamCall) fails { verify.Refused } {
+        let wanted = sut.next_bytes()
+        match a {
+            .OpenTable(table) => {
+                let rows = open_model_table(sut.handle, sut.input, STREAM_TABLES[table - 1], "", "ipc", 5)
+                if rows >= 0 {
+                    sut.place = StreamPlace { table, answer: .Opened }
+                } else {
+                    sut.place.answer = .Refused
+                }
+            }
+            .Close => {
+                let is_closed = if sut.fault is .StaysOpen { true } else { sut.close_handle() }
+                sut.place.answer = if is_closed { .Closed } else { .Refused }
+                if is_closed { sut.place.is_open = false }
+            }
+            .ReadOther => {
+                let (code, out) = sut.read_into(sut.input[1..], LARGE_BUFFER_BYTES)
+                if code != -1 || !out.all({ byte => byte == 0xEE }) { fail verify.Refused {} }
+                sut.place.answer = .Refused
+            }
+            .ReadWhole => {
+                let (code, out) = sut.read_into(sut.input, LARGE_BUFFER_BYTES)
+                sut.place.answer = if code < 0 { .Refused } else if code == 0 { .Ended } else { .Wrote }
+                if code > 0 {
+                    if out[..code.to_u64()] != wanted { fail verify.Refused {} }
+                    sut.place.next_chunk += 1
+                }
+            }
+            .ReadShort => {
+                let (code, out) = sut.read_into(sut.input, wanted.len().saturating_sub(1))
+                sut.place.answer = if code == 0 { .Ended } else if code <= -RESIZE_BASE { .TooShort } else { .Refused }
+                let is_right_size = code != resize_result(wanted.len())
+                if sut.place.answer is .TooShort && (is_right_size || !out.all({ byte => byte == 0xEE })) { fail verify.Refused {} }
+                if sut.place.answer is .TooShort && sut.fault is .LosesPending { let _ = sut.read_into(sut.input, LARGE_BUFFER_BYTES) }
+            }
+        }
+    }
+
+    fn observe(sut: StreamSubject) -> StreamPlace { sut.place }
+}
+
+/// Checks one kind of handle against the model, and that the model notices two broken handles.
+priv fn check_streams(is_session: bool) needs { std.test.Asserts } fails { std.Malformed, std.compress.deflate.Error } {
+    let subject = stream_subject(is_session, .Nothing)?
+    let model = StreamModel { chunk_counts: [chunks.len() for chunks in subject.chunks], is_session }
+    let spec = verify.spec<StreamModel, StreamPlace, StreamCall>(move model)
+    let space = spec.explore(verify.ExploreOptions { name: "stream places" })
+    spec.conform(space, mut subject, verify.ConformOptions { name: "stream places" })
+    let _ = subject.close_handle()
+
+    let checks: Vec<verify.BreakVerdict> = []
+    for fault in [StreamFault.LosesPending, .StaysOpen] {
+        let broken = stream_subject(is_session, fault)?
+        checks.push(verify.breaks("$fault", spec.try_conform(space, mut broken, verify.ConformOptions {}), verify.BreakOptions {}))
+        let _ = broken.close_handle()
+    }
+    verify.assert_all_break(checks)
+}
+
+test "a table stream keeps its place in every order of calls" {
+    check_streams(false)?
+}
+
+test "a model session keeps its place in every order of calls" {
+    check_streams(true)?
+}
+
+test "arbitrary input never opens a stream" (seed: u64) {
+    verify.property(seed: seed + 1, trials: 60) { mut t =>
+        let hint = ["", "abf", "pbix", "files_json"][t.pick(4)]
+        let input = if t.bool() { t.bytes(120) } else { std.bytes.of_str(t.utf8(60)) }
+        open_result(hint, input, "Readings", "", "ipc", 0).is_err()
+    }
+}

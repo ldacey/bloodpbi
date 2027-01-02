@@ -560,311 +560,60 @@ test "expressions keep whitespace, fences and carriage returns" {
     }
 }
 
-/// A small deterministic number source for generated models.
-priv fn next_random(mut state: u64, limit: u64) -> u64 {
-    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
-    (state >> 33) % limit
+test "generated models round trip" (seed: u64) {
+    verify.property(seed: seed + 1, trials: 200) { mut t =>
+        let model = bloodpbi.testfixtures.random_model(mut t)
+        let files = emit(model)
+        let .Some(decoded) = (try parse(files)).ok() else { return false }
+        decoded == model && emit(decoded) == files
+    }
 }
 
-priv fn random_text(mut state: u64, alphabet: [str]) -> str {
+priv const SOURCE_PIECES: [str; 23] = [
+    "\n", "\n\t", "\n\t\t", "table", "measure", "column", "partition", "source", "model", "ref", "role", " ", "\t",
+    "=", ":", "'", "\"", "```", "//", "///", "x", "hierarchy", "level",
+]
+
+/// Draws a text of a few objects, each with a line of syntax that may or may not belong to it.
+priv fn draw_source(mut t: std.Tape) -> str {
     let text = ""
-    for _ in 0..next_random(mut state, 7) {
-        text.push(alphabet[next_random(mut state, alphabet.len())])
+    for _ in 0..t.pick(30) {
+        if t.pick(6) == 0 { text.push("\ntable T${t.pick(3)}\n\tmeasure M${t.pick(3)} = ") }
+        text.push(SOURCE_PIECES[t.pick(SOURCE_PIECES.len())])
     }
     text
 }
 
-priv const TEXT_PIECES: [str; 17] = [
-    " ", "\t", "\n", "\r", "\"", "'", "```", "=", ":", ".", "//", "///", "a", "B1", "\u{E9}", "ref", "source",
-]
-
-priv const NAME_PIECES: [str; 12] = [" ", "\t", "\r", "\"", "'", "`", "=", ":", ".", "x", "Y_2", "\u{1F600}"]
-
-priv fn random_annotation(mut state: u64) -> bloodpbi.model.Annotation {
-    bloodpbi.model.Annotation {
-        name: random_text(mut state, NAME_PIECES)
-        value: random_text(mut state, TEXT_PIECES)
-    }
+test "drawn text parses to a model that round trips or fails at a line" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a parsed model")
+    reach.expect(.Sometimes, "a refused text")
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 400 }
+    verify.simulate_with("TMDL texts", options, mut reach) { mut t, mut rt =>
+        let text = draw_source(mut t)
+        match try parse_text(text) {
+            .Ok(model) => {
+                rt.sometimes("a parsed model", true)
+                if (try parse(emit(model))).ok() != .Some(model) { return verify.Check.fail("emit", .Custom("another model"), text) }
+            }
+            .Err(error) => {
+                rt.sometimes("a refused text", true)
+                let line_count = text.split("\n").len()
+                if error.line > line_count || error.line == 0 && !error.path.is_empty() {
+                    return verify.Check.fail("parse", .Custom("no line of the text"), "$error in $text")
+                }
+            }
+        }
+        verify.Check.Pass
+    }.assert_ok()
 }
 
-priv fn random_table(mut state: u64, index: u64) -> bloodpbi.model.Table {
-    let ext_kind = if next_random(mut state, 2) == 0 { "json" } else { "string" }
-    let column = bloodpbi.model.Column {
-        name: random_text(mut state, NAME_PIECES)
-        kind: bloodpbi.model.ColumnKind.ALL[next_random(mut state, 4)]
-        data_type: bloodpbi.model.DataType.ALL[next_random(mut state, 10)]
-        source_column: random_text(mut state, TEXT_PIECES)
-        expression: random_text(mut state, TEXT_PIECES)
-        description: random_text(mut state, TEXT_PIECES)
-        format_string: random_text(mut state, TEXT_PIECES)
-        display_folder: random_text(mut state, TEXT_PIECES)
-        data_category: random_text(mut state, TEXT_PIECES)
-        summarize_by: random_text(mut state, TEXT_PIECES)
-        sort_by_column: random_text(mut state, NAME_PIECES)
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        is_hidden: next_random(mut state, 2) == 0
-        is_key: next_random(mut state, 2) == 0
-        is_nullable: next_random(mut state, 2) == 0
-        group_by_columns: [random_text(mut state, NAME_PIECES)]
-        extended_properties: [bloodpbi.model.ExtendedProperty {
-            kind: ext_kind
-            name: random_text(mut state, NAME_PIECES)
-            value: random_text(mut state, TEXT_PIECES)
-        }]
-        annotations: [random_annotation(mut state)]
+test "arbitrary text never traps the parser" (seed: u64, mut t: std.Tape) {
+    for _ in 0..10 {
+        let text = if t.pick(3) == 0 { t.utf8(40) } else { draw_source(mut t) }
+        let line = if failure_of(text) is .Some(error) { error.line } else { 0 }
+        assert line <= text.split("\n").len()
     }
-    let measure = bloodpbi.model.Measure {
-        name: random_text(mut state, NAME_PIECES)
-        expression: random_text(mut state, TEXT_PIECES)
-        description: random_text(mut state, TEXT_PIECES)
-        format_string: random_text(mut state, TEXT_PIECES)
-        format_string_expression: random_text(mut state, TEXT_PIECES)
-        display_folder: random_text(mut state, TEXT_PIECES)
-        data_type: bloodpbi.model.DataType.ALL[next_random(mut state, 10)]
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        is_hidden: next_random(mut state, 2) == 0
-        annotations: [random_annotation(mut state)]
-    }
-    let partition_kind = bloodpbi.model.PartitionKind.ALL[next_random(mut state, 8)]
-    let is_policy_range = partition_kind is .PolicyRange
-    let partition = bloodpbi.model.Partition {
-        name: random_text(mut state, NAME_PIECES)
-        kind: partition_kind
-        mode: bloodpbi.model.StorageMode.ALL[next_random(mut state, 6)]
-        expression: random_text(mut state, TEXT_PIECES)
-        data_source: random_text(mut state, NAME_PIECES)
-        entity_name: random_text(mut state, TEXT_PIECES)
-        schema_name: random_text(mut state, TEXT_PIECES)
-        expression_source: random_text(mut state, NAME_PIECES)
-        policy_start: if is_policy_range { random_text(mut state, TEXT_PIECES) } else { "" }
-        policy_end: if is_policy_range { random_text(mut state, TEXT_PIECES) } else { "" }
-        policy_granularity: if is_policy_range { random_text(mut state, TEXT_PIECES) } else { "" }
-        query_group: random_text(mut state, NAME_PIECES)
-        annotations: [random_annotation(mut state)]
-    }
-    let level = bloodpbi.model.HierarchyLevel {
-        name: random_text(mut state, NAME_PIECES)
-        column: random_text(mut state, NAME_PIECES)
-        ordinal: next_random(mut state, 3)
-    }
-    let hierarchy = bloodpbi.model.Hierarchy {
-        name: random_text(mut state, NAME_PIECES)
-        levels: [level]
-        description: random_text(mut state, TEXT_PIECES)
-        display_folder: random_text(mut state, TEXT_PIECES)
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        is_hidden: next_random(mut state, 2) == 0
-        annotations: [random_annotation(mut state)]
-    }
-    let item = bloodpbi.model.CalculationItem {
-        name: random_text(mut state, NAME_PIECES)
-        expression: random_text(mut state, TEXT_PIECES)
-        format_string_expression: random_text(mut state, TEXT_PIECES)
-        description: random_text(mut state, TEXT_PIECES)
-        ordinal: next_random(mut state, 5).to_i64() - 2
-        annotations: [random_annotation(mut state)]
-    }
-    let has_group = next_random(mut state, 2) == 0
-    let calculation_group: Option<bloodpbi.model.CalculationGroup> = if has_group {
-        .Some(bloodpbi.model.CalculationGroup {
-            precedence: next_random(mut state, 5).to_i64() - 2
-            description: random_text(mut state, TEXT_PIECES)
-            multiple_or_empty_selection_expression: random_text(mut state, TEXT_PIECES)
-            multiple_or_empty_selection_format_string_expression: random_text(mut state, TEXT_PIECES)
-            multiple_or_empty_selection_description: random_text(mut state, TEXT_PIECES)
-            no_selection_expression: random_text(mut state, TEXT_PIECES)
-            no_selection_format_string_expression: random_text(mut state, TEXT_PIECES)
-            no_selection_description: random_text(mut state, TEXT_PIECES)
-        })
-    } else {
-        .None
-    }
-    let refresh_policy: Option<bloodpbi.model.RefreshPolicy> = if next_random(mut state, 2) == 0 {
-        .Some(bloodpbi.model.RefreshPolicy {
-            policy_type: "basic"
-            rolling_window_granularity: random_text(mut state, TEXT_PIECES)
-            rolling_window_periods: next_random(mut state, 5).to_i64() - 2
-            incremental_granularity: random_text(mut state, TEXT_PIECES)
-            incremental_periods: next_random(mut state, 5).to_i64() - 2
-            incremental_periods_offset: next_random(mut state, 5).to_i64() - 2
-            polling_expression: random_text(mut state, TEXT_PIECES)
-            source_expression: random_text(mut state, TEXT_PIECES)
-        })
-    } else {
-        .None
-    }
-    bloodpbi.model.Table {
-        name: "$index${random_text(mut state, NAME_PIECES)}"
-        columns: [column]
-        measures: [measure]
-        partitions: [partition]
-        hierarchies: [hierarchy]
-        calculation_items: if has_group { [item] } else { [] }
-        calculation_group
-        refresh_policy
-        description: random_text(mut state, TEXT_PIECES)
-        data_category: random_text(mut state, TEXT_PIECES)
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        is_hidden: next_random(mut state, 2) == 0
-        is_private: next_random(mut state, 2) == 0
-        annotations: [random_annotation(mut state)]
-    }
-}
-
-priv fn random_model(mut state: u64) -> bloodpbi.model.SemanticModel {
-    let relationship = bloodpbi.model.Relationship {
-        name: random_text(mut state, NAME_PIECES)
-        from_table: random_text(mut state, NAME_PIECES)
-        from_column: random_text(mut state, NAME_PIECES)
-        to_table: random_text(mut state, NAME_PIECES)
-        to_column: random_text(mut state, NAME_PIECES)
-        from_cardinality: bloodpbi.model.Cardinality.ALL[next_random(mut state, 3)]
-        to_cardinality: bloodpbi.model.Cardinality.ALL[next_random(mut state, 3)]
-        cross_filter: bloodpbi.model.CrossFilter.ALL[next_random(mut state, 3)]
-        is_active: next_random(mut state, 2) == 0
-        relies_on_referential_integrity: next_random(mut state, 2) == 0
-        annotations: [random_annotation(mut state)]
-    }
-    let permission = bloodpbi.model.TablePermission {
-        table: random_text(mut state, NAME_PIECES)
-        filter_expression: random_text(mut state, TEXT_PIECES)
-        metadata_permission: random_text(mut state, TEXT_PIECES)
-    }
-    let column_permission = bloodpbi.model.ColumnPermission {
-        table: random_text(mut state, NAME_PIECES)
-        column: random_text(mut state, NAME_PIECES)
-        metadata_permission: random_text(mut state, TEXT_PIECES)
-    }
-    let roles = [bloodpbi.model.Role {
-        name: "$index${random_text(mut state, NAME_PIECES)}"
-        description: random_text(mut state, TEXT_PIECES)
-        model_permission: random_text(mut state, TEXT_PIECES)
-        table_permissions: [permission.clone()]
-        column_permissions: [column_permission.clone()]
-        members: [bloodpbi.model.RoleMember {
-            name: "n${random_text(mut state, NAME_PIECES)}"
-            member_id: random_text(mut state, TEXT_PIECES)
-            identity_provider: random_text(mut state, TEXT_PIECES)
-            member_type: random_text(mut state, TEXT_PIECES)
-        }]
-        annotations: [random_annotation(mut state)]
-    } for index in 0..next_random(mut state, 4)]
-    let expression = bloodpbi.model.SharedExpression {
-        name: random_text(mut state, NAME_PIECES)
-        expression: random_text(mut state, TEXT_PIECES)
-        description: random_text(mut state, TEXT_PIECES)
-        query_group: random_text(mut state, NAME_PIECES)
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        annotations: [random_annotation(mut state)]
-    }
-    let data_source_kind = if next_random(mut state, 2) == 0 { "provider" } else { "structured" }
-    let data_source = bloodpbi.model.DataSource {
-        name: "ds_${random_text(mut state, NAME_PIECES)}"
-        kind: data_source_kind
-        description: random_text(mut state, TEXT_PIECES)
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        connection_string: random_text(mut state, TEXT_PIECES)
-        provider: random_text(mut state, TEXT_PIECES)
-        impersonation_mode: random_text(mut state, TEXT_PIECES)
-        protocol: random_text(mut state, TEXT_PIECES)
-        address_json: random_text(mut state, TEXT_PIECES)
-        credential_json: random_text(mut state, TEXT_PIECES)
-        options_json: random_text(mut state, TEXT_PIECES)
-        context_expression: random_text(mut state, TEXT_PIECES)
-        annotations: [random_annotation(mut state)]
-    }
-    let perspectives = [bloodpbi.model.Perspective {
-        name: "p$index${random_text(mut state, NAME_PIECES)}"
-        description: random_text(mut state, TEXT_PIECES)
-        tables: [bloodpbi.model.PerspectiveTable {
-            table: random_text(mut state, NAME_PIECES)
-            include_all: next_random(mut state, 2) == 0
-            columns: [random_text(mut state, NAME_PIECES)]
-            measures: [random_text(mut state, NAME_PIECES)]
-            hierarchies: [random_text(mut state, NAME_PIECES)]
-            annotations: [random_annotation(mut state)]
-        }]
-        annotations: [random_annotation(mut state)]
-    } for index in 0..next_random(mut state, 3)]
-    let translation_value = random_text(mut state, TEXT_PIECES)
-    let cultures = [bloodpbi.model.Culture {
-        name: "c$index${random_text(mut state, NAME_PIECES)}"
-        linguistic_metadata: if next_random(mut state, 2) == 0 {
-            random_text(mut state, TEXT_PIECES)
-        } else {
-            "{\n  \"Version\": \"1.0.0\",\n  \"Entities\": {}\n}"
-        }
-        translations: if translation_value.is_empty() {
-            []
-        } else {
-            [bloodpbi.model.ObjectTranslation {
-                object_kind: "table"
-                table: random_text(mut state, NAME_PIECES)
-                property: "caption"
-                value: translation_value.clone()
-            }]
-        }
-        annotations: [random_annotation(mut state)]
-    } for index in 0..next_random(mut state, 3)]
-    let function = bloodpbi.model.DaxFunction {
-        name: "fn_${random_text(mut state, NAME_PIECES)}"
-        expression: random_text(mut state, TEXT_PIECES)
-        description: random_text(mut state, TEXT_PIECES)
-        lineage_tag: random_text(mut state, TEXT_PIECES)
-        annotations: [random_annotation(mut state)]
-    }
-    bloodpbi.model.SemanticModel {
-        name: random_text(mut state, NAME_PIECES)
-        description: random_text(mut state, TEXT_PIECES)
-        culture: random_text(mut state, TEXT_PIECES)
-        compatibility_level: next_random(mut state, 1700)
-        default_data_source_version: random_text(mut state, TEXT_PIECES)
-        default_mode: bloodpbi.model.StorageMode.ALL[next_random(mut state, 6)]
-        tables: [random_table(mut state, index) for index in 0..next_random(mut state, 4)]
-        relationships: [relationship]
-        roles
-        expressions: [expression]
-        data_sources: [data_source]
-        perspectives
-        cultures
-        functions: [function]
-        query_groups: [bloodpbi.model.QueryGroup {
-            folder: "g$index${random_text(mut state, NAME_PIECES)}"
-            description: random_text(mut state, TEXT_PIECES)
-            annotations: [random_annotation(mut state)]
-        } for index in 0..next_random(mut state, 3)]
-        annotations: [random_annotation(mut state)]
-    }
-}
-
-test "generated models round trip" (seed: u64) {
-    let state = seed.wrapping_mul(7919).wrapping_add(17)
-    for _ in 0..200 {
-        let model = random_model(mut state)
-        let files = emit(model)
-        assert parse(files)? == model
-        assert emit(parse(files)?) == files
-    }
-}
-
-test "arbitrary text parses or fails with a typed error" (seed: u64) {
-    let state = seed.wrapping_mul(104_729).wrapping_add(3)
-    let pieces = [
-        "table", "measure", "column", "partition", "source", "model", "ref", "role", " ", "\t", "\n", "\n\t", "\n\t\t",
-        "=", ":", "'", "\"", "```", "//", "///", "x", "hierarchy", "level", "calculationGroup",
-    ]
-    let refused: u64 = 0
-    for _ in 0..500 {
-        let text = ""
-        for _ in 0..40 {
-            text.push(pieces[next_random(mut state, pieces.len())])
-        }
-        if failure_of(text) is .Some(error) {
-            assert error.path.is_empty() || error.line > 0
-            refused += 1
-        }
-    }
-    assert refused > 0
 }
 
 test "policy range bounds keep their time zone" {

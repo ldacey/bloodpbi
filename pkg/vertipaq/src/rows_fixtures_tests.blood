@@ -2,6 +2,7 @@
 namespace bloodpbi.vertipaq
 
 /// One encoded segment with the description its .idfmeta file gives.
+@derive(Show)
 priv struct BuiltSegment {
     segment: Segment
     bytes: Vec<u8>
