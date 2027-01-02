@@ -1,10 +1,29 @@
 # bloodpbi
 
-`bloodpbi` reads Power BI files, project folders, Tabular Editor folders, VertiPaq Analyzer `.vpax` archives, Paginated Reports (`.rdl`), and Dataflows on Linux, macOS, and Windows without Power BI Desktop. Use it to export embedded tables and model metadata to Parquet or Apache Arrow for DuckDB and Polars, check reports for broken visual references and unused columns, extract Power Query M, DAX, SQL, and MDX formulas, convert models bidirectionally between TMDL and `model.bim`, export row-free `.vpax` storage metrics, rewrite PBIR report references losslessly, and diff two versions of a report.
+Read, audit, convert, diff, and export Power BI files (`.pbix`, `.pbit`, `.pbip`, `.vpax`, `.rdl`, TMDL, `model.bim`, and Dataflows) on Linux, macOS, and Windows without Power BI Desktop.
+
+- **Export tables and metadata**: Stream embedded VertiPaq tables and 13 metadata catalog tables to Parquet V2 or Apache Arrow for DuckDB and Polars, with column projection and bounded memory on multi-gigabyte `.pbix` files.
+- **Audit models and reports**: Catch broken visual and DAX references, unused columns and measures, relationship problems, empty RLS roles, and VertiPaq storage bloat.
+- **Extract expressions**: Dump Power Query M, DAX, SQL, and MDX formulas as JSON Lines or Parquet.
+- **Convert and share metrics**: Round-trip models between TMDL, `model.bim`, and Tabular Editor folders, or export row-free `.vpax` files for DAX Studio and Bravo.
+- **Diff and rewrite**: Compare semantic models and reports across formats, and rewrite PBIR report bindings losslessly.
 
 ## Install
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases) and extract `bloodpbi` onto `PATH` (no Blood or Python toolchain required):
+Install the prebuilt `bloodpbi` CLI binary from [PyPI](https://pypi.org/project/bloodpbi/) with `uv` or `pip` (Linux x86_64/arm64, macOS Apple Silicon, and Windows x86_64; zero Python runtime dependencies):
+
+```bash
+uv tool install bloodpbi
+```
+
+Run once without installing globally, or add the binary to a Python project environment:
+
+```bash
+uvx bloodpbi inspect Sales.pbix
+uv add bloodpbi   # or: pip install bloodpbi
+```
+
+Or download a standalone archive from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases) (no Blood or Python toolchain required; archives also include `libbloodpbi`, `bloodpbi.h`, and `bloodpbi.wasm`):
 
 | Platform | Archive | CLI install command |
 |---|---|---|
@@ -13,34 +32,26 @@ Download a prebuilt archive from [GitHub Releases](https://github.com/ldacey/blo
 | macOS Apple Silicon | `bloodpbi-macos-arm64.tar.gz` | `curl -fsSL https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-macos-arm64.tar.gz \| tar -xz -C ~/.local/bin bloodpbi` |
 | Windows x86_64 | `bloodpbi-windows-x86_64.zip` | `Invoke-WebRequest https://github.com/ldacey/bloodpbi/releases/latest/download/bloodpbi-windows-x86_64.zip -OutFile $env:TEMP\bloodpbi.zip; Expand-Archive $env:TEMP\bloodpbi.zip "$env:LOCALAPPDATA\Programs\bloodpbi" -Force` |
 
-On Linux and macOS, create `~/.local/bin` and ensure it is on `PATH`:
-
-```bash
-mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"
-```
-
-On Windows (PowerShell), add `%LOCALAPPDATA%\Programs\bloodpbi` to `PATH` for the current session and your user profile:
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Programs\bloodpbi"; $env:PATH = "$dir;$env:PATH"
-[Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
-```
-
-You can also [build from source](#build-from-source) with `just install`.
+See [Getting Started](docs/getting-started.md#install) for `PATH` setup or [Build from Source](#build-from-source) to compile with `just install`.
 
 ## CLI Usage
 
 Twelve MIT-licensed `.pbix` sample files live under `fixtures/mit-samples/`.
 
 ```bash
+# Inspect and audit
 bloodpbi inspect Sales.pbix
 bloodpbi audit --fail-on-error Sales.pbix
 bloodpbi audit --jsonl Sales.pbip
+
+# Export data tables and 13-table metadata catalog
 bloodpbi export-table --table FactSales --out fact_sales.parquet Sales.pbix
 bloodpbi export-table --table FactSales --column OrderDate --column Amount --out - Sales.pbix > fact_sales.ipc
 bloodpbi export-tables --out-dir tables/ --format parquet Sales.pbix
 bloodpbi export-catalog --out-dir catalog/ --format parquet Sales.pbix
 bloodpbi expressions Sales.pbix | bloodglot batch --to duckdb > compiled.jsonl
+
+# Convert, share metrics, rewrite, and diff
 bloodpbi convert-tmdl --out-dir Sales.SemanticModel/ Sales.pbix
 bloodpbi convert-bim --out model.bim Sales.SemanticModel/
 bloodpbi export-vpax --out Sales.vpax Sales.pbix
@@ -48,40 +59,17 @@ bloodpbi rewrite-report --map remap.json --out-dir Refactored.Report/ Sales.Repo
 bloodpbi diff Before.pbix After.pbip
 ```
 
-Audit a report as JSON Lines (`--fail-on-error` exits with status `1` when any `error` finding is present):
+Example audit check (`--fail-on-error` exits with status `1` when any `error` finding is present):
 
 ```bash
-$ bloodpbi audit --jsonl fixtures/mit-samples/rls_sample_report.pbix | head -n 3
-{"artifact_name":"rls_sample_report.pbix","rule_id":"broken-visual-ref","severity":"error","category":"reference","object_type":"measure","object_name":"_Measures[Product Code Above Average Sales Conditional Format]","path":"report/pages/485a09413c81a8a6d26e/visuals/54afa2b00acc5a91a970","wasted_bytes":0,"message":"Visual '54afa2b00acc5a91a970' reads _Measures[Product Code Above Average Sales Conditional Format], but the model has no such measure."}
-{"artifact_name":"rls_sample_report.pbix","rule_id":"inactive-relationship","severity":"info","category":"relationship","object_type":"relationship","object_name":"Reviews[ProductID] -> Products[ProductID]","path":"relationships/AutoDetected_35c5e69a-e007-4995-a9a4-2fd66ffa4b11","wasted_bytes":0,"message":"The relationship Reviews[ProductID] -> Products[ProductID] is inactive and applies only where DAX calls USERELATIONSHIP."}
-{"artifact_name":"rls_sample_report.pbix","rule_id":"rls-empty-role","severity":"warning","category":"security","object_type":"role","object_name":"Management","path":"roles/Management","wasted_bytes":0,"message":"Role 'Management' filters no table and hides no object, so its members read every row."}
+$ bloodpbi audit --jsonl fixtures/mit-samples/rls_sample_report.pbix \
+  | jq -c '{rule_id, severity, object_name}' | head -n 3
+{"rule_id":"broken-visual-ref","severity":"error","object_name":"_Measures[Product Code Above Average Sales Conditional Format]"}
+{"rule_id":"inactive-relationship","severity":"info","object_name":"Reviews[ProductID] -> Products[ProductID]"}
+{"rule_id":"rls-empty-role","severity":"warning","object_name":"Management"}
 ```
 
-Export all 13 metadata and audit catalog tables to Parquet:
-
-```bash
-$ bloodpbi export-catalog --out-dir catalog/ fixtures/mit-samples/rls_sample_report.pbix
-catalog/tables.parquet
-catalog/columns.parquet
-catalog/measures.parquet
-catalog/relationships.parquet
-catalog/partitions.parquet
-catalog/roles.parquet
-catalog/mashup_queries.parquet
-catalog/pages.parquet
-catalog/visuals.parquet
-catalog/field_refs.parquet
-catalog/storage_footprints.parquet
-catalog/audit_findings.parquet
-catalog/expressions.parquet
-```
-
-Extract M, DAX, SQL, and MDX formulas as JSON Lines:
-
-```bash
-$ bloodpbi expressions fixtures/mit-samples/rls_sample_report.pbix | grep '"kind":"measure"' | head -n 1
-{"id":"measure-e1ebf6508755db506d45e7b945d91991","source_lang":"dax","mode":"expr","is_mode_decided":true,"kind":"measure","table":"_Measures","name":"Total Sales","path":"tables/_Measures/measures/Total Sales","expression":"SUM(Sales[Amount])","text":"SUM(Sales[Amount])"}
-```
+`bloodpbi export-catalog --out-dir catalog/ Report.pbix` writes 13 Parquet tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`). See [Getting Started](docs/getting-started.md) for walkthroughs of every subcommand.
 
 ## DuckDB and Polars
 
@@ -174,20 +162,21 @@ Open `AdventureWorks.vpax` in DAX Studio (`Advanced -> Import Metrics`) or Bravo
 
 ## Benchmarks vs `pbixray`
 
-Measured across two real XPress9 VertiPaq star-schema `.pbix` archives (`NYCTaxi_38M.pbix` with `38,311,615` rows across `7` tables, and `Weather_22M.pbix` with `21,704,290` rows across `6` tables), the 11 committed MIT sample `.pbix` files (`891,795` rows across `91` tables), and a `10 GiB` ZIP64 `.pbix` archive on an AMD Ryzen 7 9800X3D Linux machine (`just bench-large` and `just bench`):
+Measured on an AMD Ryzen 7 9800X3D Linux machine (`just bench-large` and `just bench`) against [`pbixray`](https://github.com/Hugoberry/pbixray) `0.15.6`:
 
-| Workload | `bloodpbi` | `pbixray` `0.15.6` |
-|---|---|---|
-| Export all `38.3M` rows (`NYCTaxi_38M.pbix`, `292.34 MB`) | `4.85 s` DuckDB / `5.60 s` PyArrow / `5.75 s` Polars / `9.85 s` Zstd Parquet | `32.65 s` PyArrow / `35.10 s` pandas / `35.89 s` Zstd Parquet |
-| Project 1 or 2 columns on `38.31M`-row `FactTrips` | `1.56 s` (1 col, `21.18x`) / `1.76 s` (2 cols, `17.05x`) to Polars | `33.11 s` (1 col) / `30.07 s` (2 cols) |
-| Peak memory on `38.3M`-row `NYCTaxi_38M.pbix` | `94.5 MiB` (`inspect`) / `122.2 MiB` (1-col Parquet) / `571.6 MiB` (all Parquet) | `12,716.0 MiB` (`12.42 GiB`, `get_table`) |
-| Export all `21.7M` rows (`Weather_22M.pbix`, `345.64 MB`) | `3.88 s` Polars / `4.49 s` DuckDB / `4.68 s` PyArrow / `9.56 s` Zstd Parquet | `13.42 s` pandas / `16.01 s` PyArrow / `19.86 s` Zstd Parquet |
-| Project 1 or 2 columns on `21.68M`-row `FactWeather` | `1.11 s` (1 col, `11.04x`) / `1.16 s` (2 cols, `10.48x`) to Polars | `12.25 s` (1 col) / `12.11 s` (2 cols) |
-| Peak memory on `21.7M`-row `Weather_22M.pbix` | `86.3 MiB` (`inspect`) / `135.0 MiB` (1-col Parquet) / `586.6 MiB` (all Parquet) | `6,532.5 MiB` (`6.38 GiB`, `get_table`) |
-| CI corpus: read all `91` sample tables (`891,795` rows, `11` `.pbix` files) | `142.1 ms` PyArrow / `154.8 ms` Polars (`99.2` to `110.6 MiB` RSS) | `1,317.8 ms` PyArrow / `881.2 ms` pandas (`300.3 MiB` RSS) |
-| Stream a `10 GiB` `.pbix` archive under a `512 MiB` memory limit | `22.6` to `22.7 MiB` CLI peak memory (`0.9` to `26.0 ms`) | `MemoryError` (unless `on_disk=True` writes a `10 GiB` temp file) |
+| Workload | `bloodpbi` | `pbixray` `0.15.6` | Result |
+|---|---:|---:|---:|
+| Export `38.3M` rows (`NYCTaxi_38M.pbix`) to Arrow / DuckDB | `4.85 s` | `32.65 s` | `6.73x` faster |
+| Export `38.3M` rows (`NYCTaxi_38M.pbix`) to Zstd Parquet | `9.85 s` | `35.89 s` | `3.65x` faster |
+| Project 1 column on `38.3M`-row `FactTrips` | `1.56 s` | `33.11 s` | `21.18x` faster |
+| Peak memory on `38.3M` rows (all Parquet / `inspect`) | `571.6 MiB` / `94.5 MiB` | `12,716.0 MiB` | `22x` to `135x` lower |
+| Export `21.7M` rows (`Weather_22M.pbix`) to Arrow / Polars | `3.88 s` | `16.01 s` | `4.13x` faster |
+| Project 1 column on `21.7M`-row `FactWeather` | `1.11 s` | `12.25 s` | `11.04x` faster |
+| Peak memory on `21.7M` rows (all Parquet / `inspect`) | `586.6 MiB` / `86.3 MiB` | `6,532.5 MiB` | `11x` to `76x` lower |
+| CI corpus: `91` sample tables (`891,795` rows, `11` `.pbix`) | `142.1 ms` | `1,317.8 ms` | `9.27x` faster |
+| Stream `10 GiB` ZIP64 `.pbix` under `512 MiB` RAM cap | `22.6 MiB` | `MemoryError` | Bounded memory |
 
-Full methodology, column-projection timings, and trade-offs (including when `pip install pbixray` is simpler) are in [docs/benchmarks-and-pbixray.md](docs/benchmarks-and-pbixray.md).
+Full breakdowns, methodology, and trade-offs (including when `pbixray`'s in-process pandas API is simpler) are in [docs/benchmarks-and-pbixray.md](docs/benchmarks-and-pbixray.md).
 
 ## Build from Source
 

@@ -33,7 +33,12 @@ Every column across all thirteen catalog tables is non-nullable (`nullable = fal
 | `Float64` | `Float64` | `DOUBLE` | IEEE 754 64-bit floating-point using Zstd `DATA_PAGE_V2` with `RLE_DICTIONARY` or `PLAIN` fallback |
 | `Boolean` | `Boolean` | `BOOLEAN` | Bit-packed booleans using Zstd `DATA_PAGE_V2` with `PLAIN` encoding |
 
-Catalog Parquet files write `FileMetaData.version = 2` with `TypeDefinedOrder` `column_orders`, `DATA_PAGE_V2` pages capped at `20,480` rows or `1,048,576` bytes (`1 MiB`), Zstd (`CODEC_ZSTD = 6`) compression, column and page `Statistics` (with `64`-byte valid UTF-8 truncation on string bounds), `ColumnIndex` and `OffsetIndex` page indexes, and a single row group when `row_count > 0` (or `0` row groups with the full schema preserved when `row_count == 0`). Catalog Arrow IPC streams write one schema message followed by one `RecordBatch` (preserving all columns even when `row_count == 0`) and the end-of-stream marker.
+Catalog file formatting:
+
+- **Parquet V2**: `FileMetaData.version = 2` with `TypeDefinedOrder` `column_orders` and Zstd (`CODEC_ZSTD = 6`) compression.
+- **Data pages**: `DATA_PAGE_V2` pages capped at `20,480` rows or `1 MiB` (`1,048,576` bytes), in a single row group when `row_count > 0` (`0` row groups with full schema preserved when `row_count == 0`).
+- **Indexes and statistics**: Column and page `Statistics` (64-byte valid UTF-8 string truncation), plus `ColumnIndex` and `OffsetIndex` page indexes.
+- **Arrow IPC**: One schema message, one `RecordBatch` (preserving all columns even when `row_count == 0`), and the end-of-stream marker.
 
 ### 1. `tables`
 

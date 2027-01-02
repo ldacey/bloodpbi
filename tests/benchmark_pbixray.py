@@ -1173,10 +1173,11 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
 
-    for entry in workload_1["results"].values():
+    for key, entry in workload_1["results"].items():
+        speedup = "baseline" if key.startswith("pbixray_") else f"{entry['speedup_vs_pbixray']:.2f}x"
         lines.append(
             f"| {entry['label']} | {entry['median_ms']:.2f} | {entry['min_ms']:.2f} | "
-            f"{entry['max_ms']:.2f} | {entry['throughput_mb_per_s']:.2f} | {entry['speedup_vs_pbixray']:.2f}x |"
+            f"{entry['max_ms']:.2f} | {entry['throughput_mb_per_s']:.2f} | {speedup} |"
         )
 
     lines.extend(
@@ -1188,19 +1189,16 @@ def format_markdown_report(report: dict[str, Any]) -> str:
                 f"{workload_2['row_count']:,} rows)"
             ),
             "",
-            (
-                "| Implementation | Median (ms) | Min (ms) | Max (ms) | Rows/s | "
-                "vs pbixray (pandas) | vs pbixray (Arrow) |"
-            ),
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Implementation | Median (ms) | Min (ms) | Max (ms) | Rows/s | vs pbixray (Arrow) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
 
-    for entry in workload_2["results"].values():
+    for key, entry in workload_2["results"].items():
+        comparison = "baseline" if key.startswith("pbixray_") else f"{entry['speedup_vs_pbixray_arrow']:.2f}x"
         lines.append(
             f"| {entry['label']} | {entry['median_ms']:.2f} | {entry['min_ms']:.2f} | "
-            f"{entry['max_ms']:.2f} | {entry['rows_per_second']:,} | "
-            f"{entry['speedup_vs_pbixray_pandas']:.2f}x | {entry['speedup_vs_pbixray_arrow']:.2f}x |"
+            f"{entry['max_ms']:.2f} | {entry['rows_per_second']:,} | {comparison} |"
         )
 
     lines.extend(

@@ -14,7 +14,7 @@ Never unzip `.pbix` or `.pbit` archives by hand, never write ad-hoc UTF-16LE par
 
 ## 1. Pick the Right Command First
 
-Check `command -v bloodpbi` first (or `./build/bloodpbi` inside a `bloodpbi` checkout, building with `just release` before large `.pbix` runs).
+Check `command -v bloodpbi` first (install with `uv tool install bloodpbi`, run one-off with `uvx bloodpbi`, or use `./build/bloodpbi` inside a `bloodpbi` checkout after building with `just release`).
 
 | Task | Fastest Path | Avoid |
 |---|---|---|

@@ -1,9 +1,9 @@
 # C Library and WebAssembly
 
-In addition to the `bloodpbi` CLI, `just release` (and every GitHub Release archive) ships two embeddable library targets:
+In addition to the `bloodpbi` CLI, `just release` and each GitHub Release archive ship two embeddable library targets:
 
-- **C11 shared library (`libbloodpbi.so` on Linux, `libbloodpbi.dylib` on macOS, `bloodpbi.dll` on Windows, and `bloodpbi.h`)**: exports 26 `bloodpbi_*` functions for JSON inspection, 13-table catalog export, offline `.vpax` export, TMDL and TMSL `model.bim` conversion, lossless PBIR report rewriting, semantic model diffing, streaming table cursors, and zero-copy Apache Arrow C Streams (`struct ArrowArrayStream`).
-- **WebAssembly module (`bloodpbi.wasm`)**: compiled for `wasm32-unknown-unknown` with zero host imports so browser apps, Web Workers, and Node.js services can decode Power BI files in memory and feed `duckdb-wasm` or Arrow JS.
+- **C11 shared library** (`libbloodpbi.so`, `libbloodpbi.dylib`, `bloodpbi.dll`, and `bloodpbi.h`): 26 `bloodpbi_*` functions for JSON inspection, 13-table catalogs, `.vpax`, TMDL and `model.bim` conversion, PBIR rewriting, diffs, streaming cursors, and zero-copy `ArrowArrayStream`.
+- **WebAssembly module** (`bloodpbi.wasm`): `wasm32-unknown-unknown` with zero host imports for browsers, Web Workers, and Node.js.
 
 For standard CLI, Parquet, DuckDB, and Polars usage without FFI code, see [DuckDB and Polars](duckdb-and-polars.md).
 

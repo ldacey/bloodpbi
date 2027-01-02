@@ -183,7 +183,9 @@ def query_sales_with_duckdb(parquet_path: Path) -> polars.DataFrame:
 
 ## Querying the 13-Table Report Catalog
 
-`export-catalog` writes thirteen flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into one folder. Unset text columns hold `""` instead of `NULL`, and every table starts with `artifact_name` so you can export dozens of reports into `catalog/<report_slug>/` and query `catalog/*/audit_findings.parquet` across all of them at once.
+`export-catalog` writes 13 flat metadata and audit tables (`tables`, `columns`, `measures`, `relationships`, `partitions`, `roles`, `mashup_queries`, `pages`, `visuals`, `field_refs`, `storage_footprints`, `audit_findings`, and `expressions`) into one folder.
+
+Unset text columns hold `""` instead of `NULL`, and every table starts with `artifact_name`. Export multiple reports into `catalog/<report_slug>/` to query `catalog/*/audit_findings.parquet` across an entire estate at once.
 
 ```bash
 bloodpbi export-catalog \
@@ -628,7 +630,9 @@ def inspect_dax_and_visibility_findings(catalog_directory: Path) -> polars.DataF
 
 ### 7. Inventory Report Pages, Unreachable Hidden Pages, and Page Byte Attribution
 
-Query `pages.parquet` to inventory every report page (including zero-visual blank pages), identify unreachable hidden pages (`is_hidden` with `page_type = ''` and `NOT is_navigation_target`), and rank pages by exclusive and total reachable VertiPaq bytes (`exclusive_bytes` and `footprint_bytes`). Because columns shared across visuals on the same page count once at page grain, `pages.exclusive_bytes` captures page-only column weight even when every visual on that page reports `exclusive_bytes = 0`.
+Query `pages.parquet` to list every report page (including blank pages), find unreachable hidden pages (`is_hidden` with `page_type = ''` and `NOT is_navigation_target`), and rank pages by VertiPaq footprint.
+
+Columns shared across visuals on the same page count once at page grain, so `pages.exclusive_bytes` captures page-only column weight even when every visual on that page reports `exclusive_bytes = 0`.
 
 DuckDB SQL:
 

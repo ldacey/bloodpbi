@@ -1107,8 +1107,13 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         "| --- | ---: | ---: | ---: |",
     ]
 
-    for entry in metadata["results"].values():
-        speedup = f"{entry['speedup_vs_pbixray']:.2f}x" if "speedup_vs_pbixray" in entry else "-"
+    for key, entry in metadata["results"].items():
+        if key.startswith("pbixray_"):
+            speedup = "baseline"
+        elif "speedup_vs_pbixray" in entry:
+            speedup = f"{entry['speedup_vs_pbixray']:.2f}x"
+        else:
+            speedup = "-"
         lines.append(
             f"| {entry['label']} | {entry['median_ms']:.2f} | {entry['throughput_mb_per_s']:.2f} | {speedup} |"
         )
@@ -1118,21 +1123,25 @@ def format_markdown_report(report: dict[str, Any]) -> str:
             "",
             f"## Full Export ({full_export['row_count']:,} rows)",
             "",
-            "| Runner | Median (ms) | Rows/s | vs pbixray (pandas) | vs pbixray (Arrow) | vs pbixray (Parquet) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
+            "| Runner | Median (ms) | Rows/s | vs pbixray |",
+            "| --- | ---: | ---: | ---: |",
         ]
     )
 
-    for entry in full_export["results"].values():
+    for key, entry in full_export["results"].items():
         if entry.get("status") != "ok":
-            lines.append(f"| {entry['label']} | {entry.get('status', 'failed')} | - | - | - | - |")
+            lines.append(f"| {entry['label']} | {entry.get('status', 'failed')} | - | - |")
             continue
-        vs_pandas = f"{entry['speedup_vs_pbixray_pandas']:.2f}x" if "speedup_vs_pbixray_pandas" in entry else "-"
-        vs_arrow = f"{entry['speedup_vs_pbixray_arrow']:.2f}x" if "speedup_vs_pbixray_arrow" in entry else "-"
-        vs_parquet = f"{entry['speedup_vs_pbixray_parquet']:.2f}x" if "speedup_vs_pbixray_parquet" in entry else "-"
+        if key.startswith("pbixray_"):
+            comparison = "baseline"
+        elif key == "bloodpbi_cli_zstd_parquet" and "speedup_vs_pbixray_parquet" in entry:
+            comparison = f"{entry['speedup_vs_pbixray_parquet']:.2f}x vs Parquet"
+        elif "speedup_vs_pbixray_arrow" in entry:
+            comparison = f"{entry['speedup_vs_pbixray_arrow']:.2f}x vs Arrow"
+        else:
+            comparison = "-"
         lines.append(
-            f"| {entry['label']} | {entry['median_ms']:.2f} | {entry['rows_per_second']:,} | "
-            f"{vs_pandas} | {vs_arrow} | {vs_parquet} |"
+            f"| {entry['label']} | {entry['median_ms']:.2f} | {entry['rows_per_second']:,} | {comparison} |"
         )
 
     lines.extend(

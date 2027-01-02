@@ -4,7 +4,20 @@ This guide covers installing `bloodpbi`, running each CLI subcommand on the samp
 
 ## Install
 
-Download a prebuilt archive (`bloodpbi-linux-x86_64.tar.gz`, `bloodpbi-linux-arm64.tar.gz`, `bloodpbi-macos-arm64.tar.gz`, or `bloodpbi-windows-x86_64.zip`) from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases).
+Install the prebuilt `bloodpbi` CLI binary from [PyPI](https://pypi.org/project/bloodpbi/) with `uv` or `pip` (Linux x86_64/arm64, macOS Apple Silicon, and Windows x86_64; zero Python runtime dependencies):
+
+```bash
+uv tool install bloodpbi
+```
+
+To run `bloodpbi` without installing globally, or add the executable inside a Python project environment:
+
+```bash
+uvx bloodpbi --version
+uv add bloodpbi   # or: pip install bloodpbi
+```
+
+Or download a standalone archive (`bloodpbi-linux-x86_64.tar.gz`, `bloodpbi-linux-arm64.tar.gz`, `bloodpbi-macos-arm64.tar.gz`, or `bloodpbi-windows-x86_64.zip`) from [GitHub Releases](https://github.com/ldacey/bloodpbi/releases) (no Blood or Python toolchain required; archives also include `libbloodpbi`, `bloodpbi.h`, and `bloodpbi.wasm`).
 
 On Linux or macOS, extract `bloodpbi` into `~/.local/bin`:
 
@@ -329,14 +342,14 @@ $ bloodpbi audit --jsonl RegionalSales.rdl | head -n 1
 
 ### Tabular Editor (`model.bim`, `SaveToFolder`, and TMDL)
 
-1. **Open `.pbix` models offline in Tabular Editor**: Run `bloodpbi convert-bim --out model.bim Report.pbix` (or `bloodpbi convert-tmdl --out-dir Report.SemanticModel Report.pbix`) to extract the semantic model without opening Power BI Desktop on Windows.
-2. **Audit and compile Tabular Editor `Save to Folder` projects**: Point any `bloodpbi` command (`inspect`, `audit --fail-on-error`, `expressions`, `export-catalog`, `convert-bim`, `convert-tmdl`, or `diff`) directly at a Tabular Editor `database.json` directory (or a `.pbip` project whose `*.SemanticModel` folder uses `database.json`). `bloodpbi` automatically assembles flat (`tables/<Table>.json`) and deeply split (`tables/<Table>/<Table>.json` plus `columns/`, `measures/`, `partitions/`, `hierarchies/`, and `calculationItems/`, alongside top-level `relationships/`, `roles/`, `expressions/`, `dataSources/`, `perspectives/`, `cultures/`, and `functions/`) JSON trees.
-3. **Preserve full model metadata**: Round-trips across `model.bim`, Tabular Editor `Save to Folder`, and `definition/*.tmdl` preserve calculation groups, field parameters, incremental refresh policies, legacy and M data sources, perspectives, culture translations, annotations, and DAX user-defined functions.
+1. **Open `.pbix` models offline in Tabular Editor**: Run `bloodpbi convert-bim --out model.bim Report.pbix` (or `convert-tmdl`) to extract the semantic model without Power BI Desktop.
+2. **Audit and compile `Save to Folder` projects**: Point any `bloodpbi` command at a Tabular Editor `database.json` directory or `.pbip` folder. `bloodpbi` automatically reads both flat (`tables/<Table>.json`) and deeply split (`columns/`, `measures/`, `partitions/`, `hierarchies/`, `calculationItems/`, `relationships/`, `roles/`, `cultures/`, `functions/`) JSON trees.
+3. **Preserve full model metadata**: Round-trips across `model.bim`, `Save to Folder`, and `definition/*.tmdl` keep calculation groups, field parameters, incremental refresh policies, data sources, perspectives, culture translations, annotations, and DAX user-defined functions.
 
 ### DAX Studio, VertiPaq Analyzer, and Bravo (`.vpax`)
 
-1. **Export row-free `.vpax` snapshots in CI or on Linux/macOS**: Run `bloodpbi export-vpax --out Model.vpax Report.pbix` on a `.pbix` or `.abf` backup to write the `.vpax` layout that DAX Studio (`Advanced -> Import Metrics`) and Bravo (`Analyze Model`) import, or archive `.vpax` snapshots per build and compare storage growth with `bloodpbi diff Before.vpax After.vpax`.
-2. **Inspect physical VertiPaq encoding and segment compression**: Both `bloodpbi inspect` (`storage.tables[].columns[]`) and `bloodpbi export-catalog` (`storage_footprints`) report actual physical `VALUE` versus `HASH` encoding alongside `encoding_hint`, `segment_count`, `partition_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, and `has_nulls`. On `Adventure_Works_DW_2020.pbix`, for example, `Product[Standard Cost]` and `Product[List Price]` carry `encoding_hint: "Default"` in model metadata while `physical_encoding` shows `"VALUE"`.
+1. **Export row-free `.vpax` snapshots**: Run `bloodpbi export-vpax --out Model.vpax Report.pbix` on any `.pbix` or `.abf` file to open metrics in DAX Studio (`Advanced -> Import Metrics`) or Bravo (`Analyze Model`), or diff snapshots over time with `bloodpbi diff Before.vpax After.vpax`.
+2. **Inspect physical VertiPaq encoding**: Both `inspect` and `export-catalog` (`storage_footprints`) report physical `VALUE` vs `HASH` encoding alongside `encoding_hint`, `segment_count`, `max_bit_width`, `packed_row_count`, `rle_row_count`, and `has_nulls`. On `Adventure_Works_DW_2020.pbix`, `Product[Standard Cost]` shows `encoding_hint: "Default"` in model metadata while `physical_encoding` is `"VALUE"`.
 
 ## CLI Reference
 
@@ -368,7 +381,11 @@ Run `bloodpbi --help` or `bloodpbi <subcommand> --help` to print usage text, and
 
 ## Supported Input Formats
 
-`bloodpbi` detects formats automatically from file headers, extensions, and folder structure. Single `.pbix`, `.pbit`, and `.abf` files up to 64 GiB stream only the required file ranges without loading the entire archive into memory, while other single-file formats are capped at 1 GiB and project folders are capped at 4 GiB (`65,535` files).
+`bloodpbi` detects formats automatically from file headers, extensions, and folder layout:
+
+- **Streaming archives (up to 64 GiB)**: Single `.pbix`, `.pbit`, and `.abf` files read only the needed byte ranges without buffering the whole file.
+- **Other single files**: Capped at 1 GiB.
+- **Project folders**: Capped at 4 GiB and `65,535` files.
 
 | Format | Canonical `kind` | Supported Parts |
 |---|---|---|
