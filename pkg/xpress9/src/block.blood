@@ -57,12 +57,23 @@ priv fn decode_block(
     if output.len() > max_output_bytes || max_output_bytes - output.len() < header.original_bytes {
         fail Error { kind: .OutputTooLarge, at }
     }
+    decode_body(bytes, at, header, session.start, mut output)?
+}
+
+/// Decodes the block behind a header that joined its session, and returns the offset after it.
+priv fn decode_body(
+    bytes: [u8],
+    at: u64,
+    header: BlockHeader,
+    session_start: u64,
+    mut output: Vec<u8>,
+) -> u64 fails { Error } {
     let end = at + header.encoded_bytes()
     let block = bytes[at..end]
 
     let cursor = new_cursor()
     let tables = read_tables(block, header, at, mut cursor)?
-    decode_symbols(block, header, tables, session.start, at, header.original_bytes, 0, mut cursor, mut output)?
+    decode_symbols(block, header, tables, session_start, at, header.original_bytes, 0, mut cursor, mut output)?
     require_block_end(header, cursor, at)?
     end
 }

@@ -1,0 +1,272 @@
+/// Tests that a cursor follows a model of its places and the whole decoder, with shrinking inputs.
+namespace bloodpbi.xpress9
+
+const MODEL_CAP: u64 = 10_000_000
+
+/// The model stream: two sessions of two blocks with four bytes each.
+const BLOCK_SIZE: u64 = 4
+const SESSION_SIZE: u64 = 8
+const MODEL_OUTPUT: str = "abcdefghijklmnop"
+
+/// Where a cursor stands: one more than its session, or 0 without one, and the end of its output.
+@derive(Copy, Eq, Hash, Show)
+priv struct CursorPlace {
+    session: u64 = 0
+    output_end: u64 = 0
+}
+
+/// A cursor that reads every range of the model stream.
+@derive(Copy)
+priv struct CursorModel {}
+
+impl verify.Model<CursorPlace, ByteRange> for CursorModel {
+    fn init(_m: CursorModel, mut out: Vec<CursorPlace>) { out.push(CursorPlace {}) }
+
+    fn actions(_m: CursorModel, _s: CursorPlace, mut out: Vec<ByteRange>) {
+        for offset in 0..=MODEL_OUTPUT.len() {
+            for size in 0..=MODEL_OUTPUT.len() - offset {
+                out.push(ByteRange { offset, size })
+            }
+        }
+    }
+
+    fn step(_m: CursorModel, s: CursorPlace, a: ByteRange) -> Option<CursorPlace> {
+        let place = s
+        let next = a.offset
+        let end = a.offset + a.size
+        while next < end {
+            let session = next / SESSION_SIZE + 1
+            if place.session != session { place = CursorPlace { session, output_end: (session - 1) * SESSION_SIZE } }
+            while place.output_end <= next {
+                place.output_end += BLOCK_SIZE
+            }
+            next = std.num.min(end, place.output_end)
+        }
+        .Some(place)
+    }
+
+    fn check(_m: CursorModel, s: CursorPlace, mut broken: Vec<verify.FailureId>) {
+        let is_inside = s.session == 0 || (s.output_end - 1) / SESSION_SIZE + 1 == s.session
+        if !is_inside { broken.push(verify.FailureId.invariant("read", .Custom("the output ends in another session"))) }
+    }
+}
+
+impl verify.Named<ByteRange> for CursorModel {
+    fn action_name(_m: CursorModel, a: ByteRange) -> str { "read ${a.offset}+${a.size}" }
+}
+
+/// A way to break the cursor that the model has to notice.
+@derive(Copy, Eq, Show)
+priv enum CursorFault {
+    Nothing
+    /// Every read starts its session again.
+    ForgetsPlace
+    /// The window holds other bytes than the stream.
+    KeepsStaleWindow
+}
+
+/// The cursor under test on the model stream.
+priv struct CursorSubject {
+    stream: Vec<u8>
+    cursor: StreamCursor
+    fault: CursorFault
+}
+
+priv fn model_subject(fault: CursorFault) -> CursorSubject fails { Error } {
+    let sessions = [[literal_block("abcd"), literal_block("efgh")].to_vec(), [literal_block("ijkl"), literal_block("mnop")].to_vec()]
+    let stream = bloodpbi.testfixtures.build_stream(sessions, .MultiThreaded)
+    let cursor = open_cursor(stream, MODEL_CAP)?
+    CursorSubject { stream, cursor, fault }
+}
+
+priv fn literal_block(text: str) -> bloodpbi.testfixtures.BlockBuilder {
+    let block = bloodpbi.testfixtures.new_block()
+    for index in 0..text.len() {
+        bloodpbi.testfixtures.push_literal(mut block, text.byte(index))
+    }
+    block
+}
+
+impl verify.Sut<CursorPlace, ByteRange> for CursorSubject {
+    fn reset(mut sut: CursorSubject) { sut.cursor = StreamCursor.new(sut.cursor.index.clone()) }
+
+    fn apply(mut sut: CursorSubject, a: ByteRange) fails { verify.Refused } {
+        let part = sut.cursor.read(sut.stream, a) catch { _ => fail verify.Refused {} }
+        let expected: [u8] = MODEL_OUTPUT[a.offset..a.offset + a.size]
+        if part != expected { fail verify.Refused {} }
+
+        match sut.fault {
+            .Nothing => {}
+            .ForgetsPlace => { sut.cursor.session = .None }
+            .KeepsStaleWindow => {
+                for index in 0..sut.cursor.window.len() {
+                    sut.cursor.window[index] ^= 1
+                }
+            }
+        }
+    }
+
+    fn observe(sut: CursorSubject) -> CursorPlace {
+        let .Some(place) = sut.cursor.current_position() else { return CursorPlace {} }
+        CursorPlace { session: place.0 + 1, output_end: place.1 }
+    }
+}
+
+test "a cursor moves as its model does for every range from every place" {
+    let spec = verify.spec<CursorModel, CursorPlace, ByteRange>(CursorModel {})
+    let space = spec.explore(verify.ExploreOptions { name: "cursor places" })
+    assert space.states_len() == 5
+
+    let subject = model_subject(.Nothing)?
+    spec.conform(space, mut subject, verify.ConformOptions { name: "cursor places" })
+
+    let forgetful = model_subject(.ForgetsPlace)?
+    let stale = model_subject(.KeepsStaleWindow)?
+    verify.assert_all_break([
+        verify.breaks("forgets its place", spec.try_conform(space, mut forgetful, verify.ConformOptions {}), verify.BreakOptions {}),
+        verify.breaks("keeps a stale window", spec.try_conform(space, mut stale, verify.ConformOptions {}), verify.BreakOptions {}),
+    ])
+}
+
+/// Draws a stream of short blocks whose matches can be longer than a window.
+priv fn draw_stream(mut t: std.Tape) -> Vec<u8> {
+    let kind: bloodpbi.testfixtures.StreamKind = if t.bool() { .MultiThreaded } else { .SingleThreaded }
+    let session_count = if kind is .MultiThreaded { 1 + t.pick(3) } else { 1 }
+    let block_count = 1 + t.pick(5)
+    let sessions: Vec<Vec<bloodpbi.testfixtures.BlockBuilder>> = []
+    for _ in 0..session_count {
+        let session: Vec<bloodpbi.testfixtures.BlockBuilder> = []
+        let session_bytes: u64 = 0
+        for _ in 0..block_count {
+            let block = draw_block(session_bytes, mut t)
+            session_bytes += block.original_bytes
+            session.push(block)
+        }
+        sessions.push(session)
+    }
+    bloodpbi.testfixtures.build_stream(sessions, kind)
+}
+
+priv fn draw_block(session_bytes: u64, mut t: std.Tape) -> bloodpbi.testfixtures.BlockBuilder {
+    let block = bloodpbi.testfixtures.new_block()
+    bloodpbi.testfixtures.push_literal(mut block, t.pick(256).to_u8())
+    for _ in 0..t.pick(7) {
+        let reach = std.num.min(session_bytes + block.original_bytes, WINDOW_BYTES)
+        if t.pick(3) == 0 {
+            bloodpbi.testfixtures.push_literal(mut block, t.pick(256).to_u8())
+        } else {
+            let extra = if t.bool() { t.pick(60_000) } else { t.pick(40) }
+            bloodpbi.testfixtures.push_match(mut block, 1 + t.pick(reach), 3 + extra)
+        }
+    }
+    block
+}
+
+priv fn draw_range(output_bytes: u64, mut t: std.Tape) -> ByteRange {
+    let offset = t.pick(output_bytes + 1)
+    let most = if t.bool() { 100_000 } else { 50 }
+    ByteRange { offset, size: t.pick(std.num.min(output_bytes - offset, most) + 1) }
+}
+
+/// The place in a campaign report that a seek plan stands for.
+priv fn plan_name(plan: SeekPlan) -> str {
+    match plan {
+        .InActiveWindow => "a read inside the window",
+        .ContinueForward { .. } => "a read that goes on",
+        .Jump { .. } => "a read that jumps",
+    }
+}
+
+const CHECKPOINT_JUMP: str = "a jump to a checkpoint"
+
+/// Reads drawn ranges with one cursor and compares each with the whole output.
+priv fn check_drawn_reads(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
+    let stream = draw_stream(mut t)
+    let output = decompress_stream(stream, MODEL_CAP) catch { error => return verify.Check.fail("decode", .Custom("a valid stream"), "$error") }
+    let index = StreamIndex.open(stream, MODEL_CAP) catch { error => return verify.Check.fail("index", .Custom("a valid stream"), "$error") }
+
+    let cap = t.pick(4) * WINDOW_BYTES
+    let cursor = StreamCursor.new(move index)
+    cursor.checkpoints = StreamCheckpoints.with_spacing(cap, 1 + t.pick(WINDOW_BYTES))
+    let none = StreamCheckpoints.new(0)
+    for _ in 0..1 + t.pick(10) {
+        let range = draw_range(output.len(), mut t)
+        let before = cursor.decoded_bytes()
+        let plan = cursor.plan_seek(range.offset, none)
+        let part = cursor.read(stream, range) catch { error => return verify.Check.fail("read", .Custom("a refused range"), "$range: $error") }
+        if part != output[range.offset..range.offset + range.size] {
+            return verify.Check.fail("read", .Custom("other bytes than the whole decoder"), "$range")
+        }
+        if cursor.checkpoints.stored_bytes() > cap { return verify.Check.fail("read", .Custom("checkpoints past their limit"), "$range") }
+        if range.size == 0 { continue }
+
+        let .Some(chosen) = plan else { return verify.Check.fail("plan", .Custom("no plan for a byte of the output"), "$range") }
+        for name in ["a read inside the window", "a read that goes on", "a read that jumps"] {
+            reach.sometimes(name, plan_name(chosen) == name)
+        }
+        if range.size == 1 && chosen is .InActiveWindow && cursor.decoded_bytes() != before {
+            return verify.Check.fail("plan", .Custom("a byte of the window was decoded again"), "$range")
+        }
+        if chosen is .Jump { from, .. } {
+            let is_start = cursor.index.sessions.any({ session => session.output.offset == from })
+            reach.sometimes(CHECKPOINT_JUMP, !is_start)
+        }
+    }
+    verify.Check.Pass
+}
+
+test "drawn reads equal the whole output however the cursor seeks" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    for name in ["a read inside the window", "a read that goes on", "a read that jumps", CHECKPOINT_JUMP] {
+        reach.expect(.Sometimes, name)
+    }
+    let options = verify.CampaignOptions { seed: seed + 1, trials: 60 }
+    verify.simulate_with("cursor reads", options, mut reach, { mut t, mut rt => check_drawn_reads(mut t, mut rt) }).assert_ok()
+}
+
+/// Draws a stream with a few changed bytes, most of them near the front, or a cut one.
+priv fn draw_damaged_stream(mut t: std.Tape) -> Vec<u8> {
+    let stream = draw_stream(mut t)
+    for _ in 0..t.pick(4) {
+        let span = if t.bool() { std.num.min(stream.len(), 400) } else { stream.len() }
+        stream[t.pick(span)] ^= t.pick(256).to_u8()
+    }
+    if t.pick(4) == 0 { stream.truncate(t.pick(stream.len() + 1)) }
+    stream
+}
+
+/// The failure of a decoder, or one shared failure when the chunks of the stream do not add up. The
+/// index sees such damage before the blocks in front of it.
+priv fn shared_failure(stream: [u8], failure: Option<Error>) -> Option<Error> {
+    if failure.is_some() && (try StreamIndex.open(stream, MODEL_CAP)).is_err() {
+        return .Some(Error { kind: .SizeMismatch, at: 0 })
+    }
+    failure
+}
+
+test "a checked cursor refuses a drawn stream as the whole decoder does" (seed: u64) {
+    verify.compare(
+        verify.TrialOptions { seed: seed + 1, trials: 80, name: "damaged streams" },
+        { mut t => draw_damaged_stream(mut t) },
+        { stream => shared_failure(stream, check_failure(stream, MODEL_CAP)) },
+        { stream => shared_failure(stream, stream_failure_of(stream, MODEL_CAP)) },
+    )
+}
+
+test "arbitrary bytes never trap a decoder" (seed: u64, mut t: std.Tape) {
+    let bytes = banner(if t.bool() { "This backup was created using XPress9 compression." } else { "This backup was created using multithreaded XPrs9." })
+    bytes.push_bytes(t.bytes(200))
+    let whole = stream_failure_of(bytes, 100_000)
+    assert shared_failure(bytes, check_failure(bytes, 100_000)) == shared_failure(bytes, whole)
+}
+
+test "a block larger than its chunk is refused before it decodes" {
+    let block = literal_block("a")
+    bloodpbi.testfixtures.push_match(mut block, 5, 3)
+    let stream = bloodpbi.testfixtures.build_stream([[block].to_vec()], .SingleThreaded)
+    assert stream_failure_of(stream, MODEL_CAP) is .Some(Error { kind: .BadMatch, .. })
+
+    stream.put_u32_le(BANNER_BYTES, 1)
+    assert stream_failure_of(stream, MODEL_CAP) == .Some(Error { kind: .SizeMismatch, at: BANNER_BYTES })
+    assert check_failure(stream, MODEL_CAP) == stream_failure_of(stream, MODEL_CAP)
+}

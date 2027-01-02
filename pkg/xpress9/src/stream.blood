@@ -146,7 +146,9 @@ priv fn decode_chunk(
     let target = output.len() + chunk.original_bytes
     let next = chunk.body
     while next < chunk.end {
-        next = decode_block(bytes[..chunk.end], next, max_output_bytes, mut session, mut output)?
+        let header = join_block(bytes[next..chunk.end], next, chunk.end - next, mut session)?
+        if header.original_bytes > target - output.len() { fail Error { kind: .SizeMismatch, at } }
+        next = decode_body(bytes[..chunk.end], next, header, session.start, mut output)?
     }
     if output.len() != target { fail Error { kind: .SizeMismatch, at } }
     chunk.end
